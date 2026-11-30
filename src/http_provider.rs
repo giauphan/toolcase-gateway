@@ -1,9 +1,47 @@
 use crate::http::write_error;
 use crate::omniroute::calculate_retry_delay;
+use std::collections::HashMap;
 use std::io::{self, Write};
 use std::net::TcpStream;
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
+
+type AgentPoolMap = HashMap<(bool, Option<u64>), ureq::Agent>;
+
+fn shared_failover_agent(timeout: Option<Duration>, bypass_proxy: bool) -> ureq::Agent {
+    static AGENT_POOL: OnceLock<Mutex<AgentPoolMap>> = OnceLock::new();
+    let pool = AGENT_POOL.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (bypass_proxy, timeout.map(|d| d.as_millis() as u64));
+
+    if let Ok(mut guard) = pool.lock() {
+        if let Some(agent) = guard.get(&key) {
+            return agent.clone();
+        }
+        let mut builder = ureq::Agent::config_builder()
+            .timeout_global(timeout)
+            .max_redirects(0)
+            .http_status_as_error(false);
+        if bypass_proxy {
+            builder = builder.proxy(None);
+        }
+        let agent = ureq::Agent::new_with_config(builder.build());
+        if guard.len() >= 32 {
+            guard.clear();
+        }
+        guard.insert(key, agent.clone());
+        return agent;
+    }
+
+    let mut builder = ureq::Agent::config_builder()
+        .timeout_global(timeout)
+        .max_redirects(0)
+        .http_status_as_error(false);
+    if bypass_proxy {
+        builder = builder.proxy(None);
+    }
+    ureq::Agent::new_with_config(builder.build())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CandidateKind {
@@ -137,14 +175,7 @@ where
         &ureq::Agent,
     ) -> Result<ureq::http::Response<ureq::Body>, ureq::Error>,
 {
-    let mut agent_builder = ureq::Agent::config_builder()
-        .timeout_global(config.timeout)
-        .max_redirects(0)
-        .http_status_as_error(false);
-    if config.bypass_proxy {
-        agent_builder = agent_builder.proxy(None);
-    }
-    let agent = ureq::Agent::new_with_config(agent_builder.build());
+    let agent = shared_failover_agent(config.timeout, config.bypass_proxy);
     let mut last_status: Option<u16> = None;
 
     for (index, candidate) in candidates.iter().enumerate() {
