@@ -6,6 +6,35 @@ use crate::gateway::modules::PersonalManifest;
 use crate::http::Request;
 use std::io;
 use std::net::TcpStream;
+use std::sync::OnceLock;
+
+fn shared_personal_http_agent(is_loopback: bool) -> &'static ureq::Agent {
+    static LOOPBACK_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    static DEFAULT_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+
+    if is_loopback {
+        LOOPBACK_AGENT.get_or_init(|| {
+            ureq::Agent::new_with_config(
+                ureq::Agent::config_builder()
+                    .timeout_global(Some(DEFAULT_MODULE_TIMEOUT))
+                    .max_redirects(0)
+                    .http_status_as_error(false)
+                    .proxy(None)
+                    .build(),
+            )
+        })
+    } else {
+        DEFAULT_AGENT.get_or_init(|| {
+            ureq::Agent::new_with_config(
+                ureq::Agent::config_builder()
+                    .timeout_global(Some(DEFAULT_MODULE_TIMEOUT))
+                    .max_redirects(0)
+                    .http_status_as_error(false)
+                    .build(),
+            )
+        })
+    }
+}
 
 pub(crate) fn dispatch_local_http(
     client: &mut TcpStream,
@@ -23,14 +52,7 @@ pub(crate) fn dispatch_local_http(
     };
 
     let is_loopback = base_url.contains("127.0.0.1") || base_url.contains("localhost");
-    let mut builder = ureq::Agent::config_builder()
-        .timeout_global(Some(DEFAULT_MODULE_TIMEOUT))
-        .max_redirects(0)
-        .http_status_as_error(false);
-    if is_loopback {
-        builder = builder.proxy(None);
-    }
-    let agent = ureq::Agent::new_with_config(builder.build());
+    let agent = shared_personal_http_agent(is_loopback);
 
     let is_post = request.method.eq_ignore_ascii_case("post");
     let is_get = request.method.eq_ignore_ascii_case("get");
@@ -89,14 +111,7 @@ pub fn execute_http_payload(
     let target_url = format!("{base_url}/{clean_sub}");
 
     let is_loopback = base_url.contains("127.0.0.1") || base_url.contains("localhost");
-    let mut builder = ureq::Agent::config_builder()
-        .timeout_global(Some(DEFAULT_MODULE_TIMEOUT))
-        .max_redirects(0)
-        .http_status_as_error(false);
-    if is_loopback {
-        builder = builder.proxy(None);
-    }
-    let agent = ureq::Agent::new_with_config(builder.build());
+    let agent = shared_personal_http_agent(is_loopback);
 
     let is_post = method.eq_ignore_ascii_case("post");
     let resp = if is_post {
