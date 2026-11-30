@@ -50,18 +50,34 @@ pub(crate) fn spawn_stderr_reader(
     (rx_err, handle)
 }
 
+const INLINE_STDIN_THRESHOLD_BYTES: usize = 32 * 1024;
+
 pub(crate) fn wait_for_module_response(
     mut child: std::process::Child,
     rx: std::sync::mpsc::Receiver<std::io::Result<String>>,
-    writer_handle: std::thread::JoinHandle<()>,
+    writer_handle: Option<std::thread::JoinHandle<()>>,
     reader_handle: std::thread::JoinHandle<()>,
     err_reader_handle: std::thread::JoinHandle<()>,
 ) -> Result<String, (u16, String)> {
     match rx.recv_timeout(DEFAULT_MODULE_TIMEOUT) {
         Ok(Ok(line)) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = writer_handle.join();
+            // Allow graceful exit on stdin EOF so module Drop handlers flush state cleanly;
+            // only fall back to SIGKILL if a child lingers after answering.
+            let mut exited = false;
+            for _ in 0..5 {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    exited = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            if !exited {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            if let Some(handle) = writer_handle {
+                let _ = handle.join();
+            }
             let _ = reader_handle.join();
             let _ = err_reader_handle.join();
             Ok(line)
@@ -69,7 +85,9 @@ pub(crate) fn wait_for_module_response(
         Ok(Err(e)) => {
             let _ = child.kill();
             let _ = child.wait();
-            let _ = writer_handle.join();
+            if let Some(handle) = writer_handle {
+                let _ = handle.join();
+            }
             let _ = reader_handle.join();
             let _ = err_reader_handle.join();
             Err((
@@ -140,11 +158,6 @@ pub fn execute_stdio_payload(
     let mut payload_bytes = serde_json::to_vec(payload).unwrap_or_default();
     payload_bytes.push(b'\n');
 
-    let writer_handle = std::thread::spawn(move || {
-        let _ = stdin.write_all(&payload_bytes);
-        drop(stdin);
-    });
-
     let stdout = child
         .stdout
         .take()
@@ -159,6 +172,17 @@ pub fn execute_stdio_payload(
     });
 
     let (rx_err, err_reader_handle) = spawn_stderr_reader(child.stderr.take());
+
+    let writer_handle = if payload_bytes.len() <= INLINE_STDIN_THRESHOLD_BYTES {
+        let _ = stdin.write_all(&payload_bytes);
+        drop(stdin);
+        None
+    } else {
+        Some(std::thread::spawn(move || {
+            let _ = stdin.write_all(&payload_bytes);
+            drop(stdin);
+        }))
+    };
 
     let response_line = match wait_for_module_response(
         child,
