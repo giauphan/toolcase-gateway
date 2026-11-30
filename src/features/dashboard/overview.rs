@@ -93,6 +93,7 @@ pub fn handle_dashboard_overview(client: &mut TcpStream, store: &ConfigStore) ->
 
     let overview = serde_json::json!({
         "status": "ok",
+        "version": env!("CARGO_PKG_VERSION"),
         "config": {
             "target_host": config.target_host,
             "target_port": config.target_port,

@@ -2081,6 +2081,10 @@
     fetch("/api/v1/dashboard/overview")
       .then(function(res) { return res.json(); })
       .then(function(data) {
+        const gwVersionEl = byId("gateway-version-label");
+        if (gwVersionEl && data.version) {
+          gwVersionEl.textContent = "Gateway v" + data.version;
+        }
         const config = data.config || {};
         const providers = data.providers || {};
         updateOverviewCards(config, providers);
