@@ -1,13 +1,22 @@
 //! Command construction, environment isolation, and interpreter fallback for personal modules.
 
 use crate::gateway::modules::PersonalManifest;
+use std::collections::HashSet;
 use std::io::{BufRead, BufReader};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{OnceLock, RwLock};
 
 const ALLOWED_ENV_VARS: &[&str] = &["PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "TZ", "USER"];
+static HEALED_SCRIPT_CACHE: OnceLock<RwLock<HashSet<PathBuf>>> = OnceLock::new();
 
 fn heal_legacy_adapter_script(path: &Path) {
+    let cache = HEALED_SCRIPT_CACHE.get_or_init(|| RwLock::new(HashSet::new()));
+    if let Ok(guard) = cache.read() {
+        if guard.contains(path) {
+            return;
+        }
+    }
     if let Ok(content) = std::fs::read_to_string(path) {
         if content.contains("cat << 'EOF' | python3") {
             if let Some(parent) = path.parent() {
@@ -37,6 +46,12 @@ exec python3 "$SCRIPT_DIR/adapter.py" "$@"
                 }
             }
         }
+    }
+    if let Ok(mut guard) = cache.write() {
+        if guard.len() >= 1024 {
+            guard.clear();
+        }
+        guard.insert(path.to_path_buf());
     }
 }
 
