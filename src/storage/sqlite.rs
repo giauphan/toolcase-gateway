@@ -5,8 +5,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use super::module_tables::{
+    delete_module_rows_conn, ensure_module_table_conn, init_module_tables_schema,
+    list_module_tables_conn, provision_declared_tables_conn, query_module_rows_conn,
+    upsert_module_row_conn, ModuleTableInfo,
+};
 use super::{DatabaseEngine, StorageError, StorageRepository, StoredAccount, StoredModule};
-use crate::gateway::modules::PersonalManifest;
+use crate::gateway::modules::{ModuleTableDefinition, PersonalManifest};
 
 impl From<rusqlite::Error> for StorageError {
     fn from(err: rusqlite::Error) -> Self {
@@ -120,6 +125,7 @@ impl SqliteStorage {
             CREATE INDEX IF NOT EXISTS idx_accounts_provider ON accounts(provider);
             CREATE INDEX IF NOT EXISTS idx_modules_namespace ON modules(namespace);",
         )?;
+        init_module_tables_schema(&conn)?;
         Ok(())
     }
 
@@ -354,6 +360,7 @@ impl StorageRepository for SqliteStorage {
             "DELETE FROM uninstalled_modules WHERE id = ?1",
             params![manifest.id],
         );
+        provision_declared_tables_conn(&conn, manifest)?;
         Ok(())
     }
 
@@ -388,6 +395,7 @@ impl StorageRepository for SqliteStorage {
             "DELETE FROM uninstalled_modules WHERE id = ?1",
             params![manifest.id],
         );
+        provision_declared_tables_conn(&conn, manifest)?;
         Ok(())
     }
 
@@ -441,5 +449,77 @@ impl StorageRepository for SqliteStorage {
             .map_err(|e| StorageError::Database(e.to_string()))?;
         let _ = conn.execute("DELETE FROM uninstalled_modules WHERE id = ?1", params![id]);
         Ok(())
+    }
+
+    fn ensure_module_table(
+        &self,
+        module_id: &str,
+        table: &ModuleTableDefinition,
+    ) -> Result<String, StorageError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| StorageError::Database(e.to_string()))?;
+        ensure_module_table_conn(&conn, module_id, table)
+    }
+
+    fn list_module_tables(
+        &self,
+        module_id: Option<&str>,
+    ) -> Result<Vec<ModuleTableInfo>, StorageError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| StorageError::Database(e.to_string()))?;
+        list_module_tables_conn(&conn, module_id)
+    }
+
+    fn upsert_module_row(
+        &self,
+        module_id: &str,
+        table_name: &str,
+        row: &serde_json::Value,
+    ) -> Result<(), StorageError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| StorageError::Database(e.to_string()))?;
+        upsert_module_row_conn(&conn, module_id, table_name, row)
+    }
+
+    fn query_module_rows(
+        &self,
+        module_id: &str,
+        table_name: &str,
+        limit: usize,
+    ) -> Result<Vec<serde_json::Value>, StorageError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| StorageError::Database(e.to_string()))?;
+        query_module_rows_conn(&conn, module_id, table_name, limit)
+    }
+
+    fn delete_module_rows(
+        &self,
+        module_id: &str,
+        table_name: &str,
+        key_col: Option<&str>,
+        key_val: Option<&str>,
+    ) -> Result<usize, StorageError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| StorageError::Database(e.to_string()))?;
+        delete_module_rows_conn(&conn, module_id, table_name, key_col, key_val)
+    }
+
+    fn sqlite_db_path(&self) -> Option<PathBuf> {
+        let s = self.db_path.to_string_lossy();
+        if s == ":memory:" || s.is_empty() {
+            None
+        } else {
+            Some(self.db_path.clone())
+        }
     }
 }

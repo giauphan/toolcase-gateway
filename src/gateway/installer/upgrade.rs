@@ -177,6 +177,7 @@ fn preserve_module_configuration(prev_dir: &Path, staging_dir: &Path) -> Result<
             || name_str.ends_with(".sqlite3")
             || name_str.ends_with(".sqlite3-wal")
             || name_str.ends_with(".sqlite3-shm")
+            || name_str == ".state"
             || name_str == "data";
 
         if is_user_data {

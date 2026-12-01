@@ -97,6 +97,37 @@ fn default_true() -> bool {
     true
 }
 
+fn default_column_type() -> String {
+    "TEXT".to_string()
+}
+
+/// Column specification for a module-owned table inside `gateway.db`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModuleTableColumn {
+    pub name: String,
+    #[serde(default = "default_column_type", rename = "type", alias = "col_type")]
+    pub col_type: String,
+    #[serde(default)]
+    pub primary_key: bool,
+    #[serde(default)]
+    pub not_null: bool,
+}
+
+/// Declarative table definition for an out-of-tree personal module.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModuleTableDefinition {
+    pub name: String,
+    #[serde(default)]
+    pub columns: Vec<ModuleTableColumn>,
+}
+
+/// Optional database schema block declared in `module.json` (`"database": { "tables": [...] }`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ModuleDatabaseSchema {
+    #[serde(default)]
+    pub tables: Vec<ModuleTableDefinition>,
+}
+
 /// Manifest for an out-of-tree personal provider module.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersonalManifest {
@@ -129,6 +160,8 @@ pub struct PersonalManifest {
     pub doc_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub doc_content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database: Option<ModuleDatabaseSchema>,
 }
 
 impl Default for PersonalManifest {
@@ -150,6 +183,7 @@ impl Default for PersonalManifest {
             tools: None,
             doc_url: None,
             doc_content: None,
+            database: None,
         }
     }
 }

@@ -60,6 +60,7 @@ fn test_module_namespace_uniqueness_and_collision_prevention() {
         tools: None,
         doc_url: None,
         doc_content: None,
+        database: None,
     };
     assert!(matches!(
         reg.register_personal_module(bad_ns),
@@ -84,6 +85,7 @@ fn test_module_namespace_uniqueness_and_collision_prevention() {
         tools: None,
         doc_url: None,
         doc_content: None,
+        database: None,
     };
     assert!(matches!(
         reg.register_personal_module(reserved_ns),
@@ -107,6 +109,7 @@ fn test_module_namespace_uniqueness_and_collision_prevention() {
         tools: None,
         doc_url: None,
         doc_content: None,
+        database: None,
     };
     assert!(matches!(
         reg.register_personal_module(ui_reserved_ns),
@@ -131,6 +134,7 @@ fn test_module_namespace_uniqueness_and_collision_prevention() {
         tools: None,
         doc_url: None,
         doc_content: None,
+        database: None,
     };
     assert!(reg.register_personal_module(valid_1).is_ok());
 
@@ -152,6 +156,7 @@ fn test_module_namespace_uniqueness_and_collision_prevention() {
         tools: None,
         doc_url: None,
         doc_content: None,
+        database: None,
     };
     assert!(matches!(
         reg.register_personal_module(dup_ns),
@@ -176,6 +181,7 @@ fn test_module_namespace_uniqueness_and_collision_prevention() {
         tools: None,
         doc_url: None,
         doc_content: None,
+        database: None,
     };
     assert!(matches!(
         reg.register_personal_module(overlap_ns),
@@ -282,6 +288,7 @@ fn test_config_store_sqlite_module_hydration_and_toggle_persistence() {
         tools: None,
         doc_url: None,
         doc_content: None,
+        database: None,
     };
     storage.save_module_with_status(&manifest, false).unwrap();
     drop(storage);

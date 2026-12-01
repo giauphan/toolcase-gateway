@@ -277,6 +277,7 @@ mod tests {
             tools: None,
             doc_url: None,
             doc_content: None,
+            database: None,
         };
         let registered = HashMap::new();
         let report = validate_module_manifest_direct(&manifest, &registered).expect("valid report");
@@ -305,6 +306,7 @@ mod tests {
             tools: None,
             doc_url: None,
             doc_content: None,
+            database: None,
         };
         let registered = HashMap::new();
         let err = validate_module_manifest_direct(&manifest, &registered).unwrap_err();
@@ -330,6 +332,7 @@ mod tests {
             tools: None,
             doc_url: None,
             doc_content: None,
+            database: None,
         };
         let registered = HashMap::new();
         let err = validate_module_manifest_direct(&manifest, &registered).unwrap_err();
@@ -355,6 +358,7 @@ mod tests {
             tools: None,
             doc_url: None,
             doc_content: None,
+            database: None,
         };
         let mut registered = HashMap::new();
         registered.insert(
@@ -405,6 +409,7 @@ mod tests {
             tools: None,
             doc_url: None,
             doc_content: None,
+            database: None,
         };
         let registered = HashMap::new();
         let report = validate_module_manifest_direct(&manifest, &registered).unwrap();

@@ -192,6 +192,7 @@ pub fn parse_or_synthesize_manifest_non_destructive(
                 tools: None,
                 doc_url: cat.doc_url,
                 doc_content: cat.doc_content,
+                database: None,
             });
         }
     }
@@ -242,6 +243,7 @@ pub fn parse_or_synthesize_manifest_non_destructive(
         tools: None,
         doc_url: None,
         doc_content: None,
+        database: None,
     })
 }
 

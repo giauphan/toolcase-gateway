@@ -235,6 +235,7 @@ fn test_dashboard_test_module_local_http() {
         tools: None,
         doc_url: None,
         doc_content: None,
+        database: None,
     };
     {
         let reg = store.module_registry();
@@ -319,6 +320,7 @@ fn test_dashboard_test_module_facebook_suite_healthy() {
         tools: None,
         doc_url: None,
         doc_content: None,
+        database: None,
     };
     {
         let reg = store.module_registry();

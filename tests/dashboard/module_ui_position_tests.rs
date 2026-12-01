@@ -194,6 +194,7 @@ fn test_tiktok_creator_studio_adapter_alias_and_config_sync() {
         tools: None,
         doc_url: None,
         doc_content: None,
+        database: None,
     };
 
     store

@@ -324,6 +324,11 @@ fn hydrate_stored_modules(
             let _ = reg.set_module_status(&sm.manifest.id, status);
 
             if let Some(storage) = storage {
+                if let Some(ref db_schema) = sm.manifest.database {
+                    for tbl in &db_schema.tables {
+                        let _ = storage.ensure_module_table(&sm.manifest.id, tbl);
+                    }
+                }
                 if let Some(updated_manifest) = reg.get_personal_manifest(&sm.manifest.id) {
                     let docs_changed = updated_manifest.doc_url != sm.manifest.doc_url
                         || updated_manifest.doc_content != sm.manifest.doc_content;

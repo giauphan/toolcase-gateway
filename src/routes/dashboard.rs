@@ -181,6 +181,31 @@ pub fn dispatch_dashboard_route(
                 crate::features::dashboard::handle_get_module_doc(c, &request.path, store)
             })
         }
+        "/api/v1/dashboard/module-db/tables" => {
+            if request.method.eq_ignore_ascii_case("get") {
+                handle_get(client, request, "dashboard module-db/tables", |c| {
+                    crate::features::dashboard::handle_list_module_tables(c, &request.path, store)
+                })
+            } else {
+                handle_post(client, request, "dashboard module-db/tables", |c, b| {
+                    crate::features::dashboard::handle_create_module_table(c, b, store)
+                })
+            }
+        }
+        "/api/v1/dashboard/module-db/rows" => {
+            if request.method.eq_ignore_ascii_case("get") {
+                handle_get(client, request, "dashboard module-db/rows", |c| {
+                    crate::features::dashboard::handle_query_module_rows(c, &request.path, store)
+                })
+            } else if request.method.eq_ignore_ascii_case("delete") {
+                crate::features::dashboard::handle_delete_module_rows(client, &request.body, store)
+                    .map(|_| Some(200))
+            } else {
+                handle_post(client, request, "dashboard module-db/rows", |c, b| {
+                    crate::features::dashboard::handle_upsert_module_row(c, b, store)
+                })
+            }
+        }
         p if (p.starts_with("/modules/")
             && (p.ends_with("/doc")
                 || p.ends_with("/docs")

@@ -6,12 +6,14 @@ use std::path::{Path, PathBuf};
 pub mod crypto;
 mod db_migration;
 pub mod migration;
+pub mod module_tables;
 pub mod sqlite;
 #[cfg(test)]
 mod sqlite_tests;
 
 pub(crate) use db_migration::resolve_database_engine;
 pub use migration::migrate_legacy_json_files;
+pub use module_tables::{physical_module_table_name, ModuleTableInfo};
 pub use sqlite::SqliteStorage;
 
 /// Domain error occurring during storage repository operations.
@@ -197,6 +199,63 @@ pub trait StorageRepository: Send + Sync {
     /// Clears the uninstalled tombstone when explicitly reinstalled.
     fn clear_module_uninstalled(&self, _id: &str) -> Result<(), StorageError> {
         Ok(())
+    }
+
+    /// Creates or registers a module-scoped table inside `gateway.db`.
+    fn ensure_module_table(
+        &self,
+        _module_id: &str,
+        _table: &crate::gateway::modules::ModuleTableDefinition,
+    ) -> Result<String, StorageError> {
+        Err(StorageError::UnsupportedEngine(
+            "Module tables are not supported by this storage backend".into(),
+        ))
+    }
+
+    /// Lists module-scoped tables registered in `gateway.db`.
+    fn list_module_tables(
+        &self,
+        _module_id: Option<&str>,
+    ) -> Result<Vec<ModuleTableInfo>, StorageError> {
+        Ok(Vec::new())
+    }
+
+    /// Inserts or updates a JSON row inside a module-scoped table in `gateway.db`.
+    fn upsert_module_row(
+        &self,
+        _module_id: &str,
+        _table_name: &str,
+        _row: &serde_json::Value,
+    ) -> Result<(), StorageError> {
+        Err(StorageError::UnsupportedEngine(
+            "Module tables are not supported by this storage backend".into(),
+        ))
+    }
+
+    /// Queries rows from a module-scoped table in `gateway.db`.
+    fn query_module_rows(
+        &self,
+        _module_id: &str,
+        _table_name: &str,
+        _limit: usize,
+    ) -> Result<Vec<serde_json::Value>, StorageError> {
+        Ok(Vec::new())
+    }
+
+    /// Deletes matching rows (or clears table if key is None) from a module-scoped table.
+    fn delete_module_rows(
+        &self,
+        _module_id: &str,
+        _table_name: &str,
+        _key_col: Option<&str>,
+        _key_val: Option<&str>,
+    ) -> Result<usize, StorageError> {
+        Ok(0)
+    }
+
+    /// Returns the filesystem path of the SQLite `gateway.db` if backed by an on-disk SQLite file.
+    fn sqlite_db_path(&self) -> Option<PathBuf> {
+        None
     }
 }
 

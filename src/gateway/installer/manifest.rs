@@ -161,6 +161,7 @@ fn auto_synthesize_manifest(
         tools: None,
         doc_url: None,
         doc_content: None,
+        database: None,
     })
 }
 
