@@ -148,6 +148,39 @@ Instead of authoring, installing, and maintaining dozens of distinct single-purp
 - Disabling the module group (`office-ai-suite`) immediately disables all sub-providers with `503 Service Unavailable`.
 - Sub-providers can also be toggled individually (`set_sub_provider_status`).
 
+### 3.2 Module Database Tables (`gateway.db`)
+
+Starting in **`toolcase-gateway` v0.3.0**, installed modules can declare and persist structured data directly inside Toolcase Gateway's SQLite database (`gateway.db`) instead of relying solely on ephemeral local files:
+
+```json
+{
+  "id": "proxy-guard",
+  "version": "1.20.1",
+  "database": {
+    "tables": [
+      {
+        "name": "metrics",
+        "columns": [
+          { "name": "id", "type": "TEXT", "primary_key": true, "not_null": true },
+          { "name": "total_requests", "type": "INTEGER", "not_null": true },
+          { "name": "saved_bytes", "type": "INTEGER", "not_null": true }
+        ]
+      }
+    ]
+  }
+}
+```
+
+- **Physical Table Namespacing & Registry**: Each declared or API-created table is validated against strict identifier allowlists and created as `mod_<sanitized_module_id>__<table_name>`, tracked in `module_tables`. Core gateway tables (`settings`, `accounts`, `modules`, `uninstalled_modules`, `module_tables`) cannot be overwritten.
+- **Process Environment**: Subprocesses receive `GW_STATE_DIR`, `GW_MODULE_ID`, `GW_MODULE_DB_PATH` (`$GW_STATE_DIR/gateway.db`), and `GW_MODULE_DB_PREFIX` (`mod_<sanitized_id>__`).
+- **Upgrade Preservation**: Upgrades via `upgrade_module` preserve `.env`, `.state`, `data`, `*.db`, `*.sqlite*`, and `config.json`.
+- **Dashboard REST API & UI**:
+  - `GET /api/v1/dashboard/module-db/tables[?module_id=<id>]` — Lists module tables with live row counts.
+  - `POST /api/v1/dashboard/module-db/tables` — Creates and registers a new module table (`{"module_id":"...","name":"...","columns":[...]}`).
+  - `GET /api/v1/dashboard/module-db/rows?module_id=<id>&table=<name>[&limit=50]` — Inspects persisted rows.
+  - `POST /api/v1/dashboard/module-db/rows` & `DELETE /api/v1/dashboard/module-db/rows` — Upserts or deletes rows inside a module-owned table.
+  - Manage visually from `/dashboard#view-modules` under **Module Database Tables (`gateway.db`)**.
+
 ---
 
 ## 4. How to Install Modules
