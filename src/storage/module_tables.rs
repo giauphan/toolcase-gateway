@@ -269,16 +269,42 @@ pub(super) fn list_module_tables_conn(
     let mut out = Vec::with_capacity(mapped.len());
     for (mid, tname, physical, cols_json, created_at) in mapped {
         let columns: Vec<ModuleTableColumn> = serde_json::from_str(&cols_json).unwrap_or_default();
-        let count_sql = format!("SELECT COUNT(*) FROM \"{physical}\"");
-        let row_count: i64 = conn.query_row(&count_sql, [], |r| r.get(0)).unwrap_or(0);
         out.push(ModuleTableInfo {
             module_id: mid,
             table_name: tname,
             physical_table: physical,
             columns,
-            row_count: usize::try_from(row_count.max(0)).unwrap_or(0),
+            row_count: 0,
             created_at,
         });
+    }
+
+    // Batch row counts in a single UNION ALL query per chunk instead of N separate COUNT(*) roundtrips.
+    for chunk in out.chunks_mut(32) {
+        let union_sql: String = chunk
+            .iter()
+            .enumerate()
+            .map(|(idx, info)| {
+                format!(
+                    "SELECT {idx} AS idx, COUNT(*) AS cnt FROM \"{}\"",
+                    info.physical_table
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" UNION ALL ");
+        if let Ok(mut count_stmt) = conn.prepare(&union_sql) {
+            if let Ok(rows) =
+                count_stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))
+            {
+                for (raw_idx, cnt) in rows.flatten() {
+                    if let Ok(idx) = usize::try_from(raw_idx) {
+                        if let Some(item) = chunk.get_mut(idx) {
+                            item.row_count = usize::try_from(cnt.max(0)).unwrap_or(0);
+                        }
+                    }
+                }
+            }
+        }
     }
     Ok(out)
 }

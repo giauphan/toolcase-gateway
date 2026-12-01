@@ -63,13 +63,16 @@ pub(crate) fn wait_for_module_response(
         Ok(Ok(line)) => {
             // Allow graceful exit on stdin EOF so module Drop handlers flush state cleanly;
             // only fall back to SIGKILL if a child lingers after answering.
-            let mut exited = false;
-            for _ in 0..5 {
-                if matches!(child.try_wait(), Ok(Some(_))) {
-                    exited = true;
-                    break;
+            let mut exited = matches!(child.try_wait(), Ok(Some(_)));
+            if !exited {
+                std::thread::yield_now();
+                for delay_us in [250_u64, 500, 1_000, 2_000] {
+                    if matches!(child.try_wait(), Ok(Some(_))) {
+                        exited = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_micros(delay_us));
                 }
-                std::thread::sleep(Duration::from_millis(2));
             }
             if !exited {
                 let _ = child.kill();
