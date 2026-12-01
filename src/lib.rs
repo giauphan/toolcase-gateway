@@ -3,7 +3,6 @@
 
 use std::io::{self, ErrorKind};
 use std::net::TcpListener;
-use std::thread;
 use std::time::Duration;
 
 pub mod api;
@@ -240,6 +239,7 @@ pub fn run() -> io::Result<()> {
     }
     crate::museai::start_cleanup_worker_with_store(store.clone());
     let admission = store.admission();
+    let worker_pool = crate::runtime::WorkerPool::new(16);
     for stream in listener.incoming() {
         let Ok(client) = stream else { continue };
         let Some(conn_guard) = admission.acquire_connection() else {
@@ -257,7 +257,7 @@ pub fn run() -> io::Result<()> {
             let _ = client.set_write_timeout(Some(timeout));
         }
         let store = store.clone();
-        thread::spawn(move || {
+        worker_pool.execute(move || {
             let _guard = conn_guard;
             if let Err(error) = route_request(client, &store) {
                 if !matches!(
