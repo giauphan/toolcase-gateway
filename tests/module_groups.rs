@@ -78,6 +78,7 @@ for line in sys.stdin:
         tools: None,
         doc_url: None,
         doc_content: None,
+        database: None,
     };
 
     let temp_env = std::env::temp_dir().join(format!("suite_env_{}.env", uuid::Uuid::new_v4()));

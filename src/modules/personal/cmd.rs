@@ -91,6 +91,22 @@ fn configure_module_command(
     cmd.env("MODULE_ID", &manifest.id);
     cmd.env("MODULE_NAME", &manifest.name);
     cmd.env("MODULE_NAMESPACE", &manifest.namespace);
+    let state_dir = crate::gateway::installer::get_state_dir();
+    cmd.env("GW_STATE_DIR", &state_dir);
+    cmd.env("GW_MODULE_ID", &manifest.id);
+    cmd.env("GW_MODULE_DB_PATH", state_dir.join("gateway.db"));
+    let sanitized_prefix: String = manifest
+        .id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    cmd.env("GW_MODULE_DB_PREFIX", format!("mod_{sanitized_prefix}__"));
     if let Some(sub_id) = sub_provider_id {
         cmd.env("MODULE_SUB_PROVIDER_ID", sub_id);
     }

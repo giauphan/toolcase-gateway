@@ -132,6 +132,7 @@ fn test_personal_module_registration_and_upgrade_with_docs() {
         tools: None,
         doc_url: Some("https://example.com/docs/doctool".to_string()),
         doc_content: Some("# Documentation Test Tool\n\nCustom guide content.".to_string()),
+        database: None,
     };
 
     guard.register_personal_module(manifest).unwrap();
@@ -163,6 +164,7 @@ fn test_personal_module_registration_and_upgrade_with_docs() {
         tools: None,
         doc_url: None,     // Omitted to test preservation
         doc_content: None, // Omitted to test preservation
+        database: None,
     };
 
     let upgraded = guard.upgrade_personal_module(upgrade_manifest).unwrap();
@@ -205,6 +207,7 @@ fn test_update_module_config_updates_docs() {
             tools: None,
             doc_url: None,
             doc_content: None,
+            database: None,
         };
         guard.register_personal_module(manifest).unwrap();
     }
@@ -329,6 +332,7 @@ fn test_get_module_doc_redirects_for_external_url_without_content_block() {
             tools: None,
             doc_url: Some("https://external-docs.example.com/readme".to_string()),
             doc_content: None,
+            database: None,
         };
         guard.register_personal_module(manifest).unwrap();
     }
@@ -408,6 +412,7 @@ fn test_apply_module_configs_blank_documentation_resets_defaults() {
         tools: None,
         doc_url: Some("https://example.com/custom-doc".to_string()),
         doc_content: Some("# Initial Custom Doc".to_string()),
+        database: None,
     };
 
     {
@@ -482,6 +487,7 @@ fn test_sync_module_config_from_disk_projects_documentation_to_metadata() {
         tools: None,
         doc_url: None,
         doc_content: None,
+        database: None,
     };
 
     {
@@ -560,6 +566,7 @@ fn test_universal_documentation_auto_population_for_all_modules() {
         tools: None,
         doc_url: None,
         doc_content: None,
+        database: None,
     };
 
     {
@@ -598,6 +605,7 @@ fn test_universal_documentation_auto_population_for_all_modules() {
         tools: None,
         doc_url: None,
         doc_content: None,
+        database: None,
     };
 
     {

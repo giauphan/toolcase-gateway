@@ -63,6 +63,7 @@ fn test_example_echo_provider_dispatch_stdio_flow() {
         tools: None,
         doc_url: None,
         doc_content: None,
+        database: None,
     };
 
     let (mut client, mut server) = match create_stream_pair() {
@@ -184,6 +185,7 @@ fn test_personal_module_accepts_structured_json_body() {
         tools: None,
         doc_url: None,
         doc_content: None,
+        database: None,
     };
 
     let (mut client, mut server) = match create_stream_pair() {
@@ -249,6 +251,7 @@ fn test_crashing_module_captures_stderr_message() {
         tools: None,
         doc_url: None,
         doc_content: None,
+        database: None,
     };
 
     let (mut client, mut server) = match create_stream_pair() {
@@ -331,6 +334,7 @@ EOF
         tools: None,
         doc_url: None,
         doc_content: None,
+        database: None,
     };
 
     let (mut client, mut server) = match create_stream_pair() {
@@ -410,6 +414,7 @@ EOF
         tools: None,
         doc_url: None,
         doc_content: None,
+        database: None,
     };
 
     let (mut client, mut server) = match create_stream_pair() {

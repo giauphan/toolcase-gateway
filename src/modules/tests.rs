@@ -69,6 +69,7 @@ pub(super) fn sample_manifest(id: &str, name: &str, namespace: &str) -> Personal
         tools: None,
         doc_url: None,
         doc_content: None,
+        database: None,
     }
 }
 

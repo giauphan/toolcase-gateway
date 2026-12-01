@@ -101,6 +101,7 @@ A module declares its identity and capabilities in `module.json` (also accepted:
 | `config_schema`| `object` | Optional JSON schema for module configuration options. |
 | `group` | `object` | Optional Module Group configuration bundling multiple sub-providers. |
 | `tools` | `array` | Optional MCP tools list (`name`, `description`, `inputSchema`) exposed to AI agents via Toolcase Gateway's MCP server. |
+| `database` | `object` | Optional `{ "tables": [...] }` schema declaring module-scoped SQLite tables (`mod_<id>__<table>`) auto-provisioned inside `gateway.db`. |
 
 ### 3.1 Module Groups (Bundling Multiple Providers)
 

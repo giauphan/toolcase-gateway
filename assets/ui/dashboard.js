@@ -2098,6 +2098,7 @@
         filterModules();
         renderCatalog(allCatalogItems);
         upgradeQueue.syncWithServer();
+        loadModuleDbTables();
       })
       .catch(function(err) {
         if (omniDesc) omniDesc.textContent = "Error loading overview: " + err.message;
@@ -2390,6 +2391,88 @@
     });
   }
 
+  function loadModuleDbTables() {
+    const tbody = byId("module-db-tbody");
+    if (!tbody) return;
+    fetch("/api/v1/dashboard/module-db/tables")
+      .then(function(res) { return res.json(); })
+      .then(function(data) {
+        const tables = data.tables || [];
+        if (!tables.length) {
+          tbody.innerHTML = "<tr><td colspan=\"5\" class=\"empty-hint\">No module database tables registered yet.</td></tr>";
+          return;
+        }
+        tbody.innerHTML = tables.map(function(t) {
+          return "<tr>" +
+            "<td><strong>" + escapeHtml(t.module_id) + "</strong></td>" +
+            "<td>" + escapeHtml(t.table_name) + "</td>" +
+            "<td><code>" + escapeHtml(t.physical_table) + "</code></td>" +
+            "<td><span class=\"pill gray\">" + Number(t.row_count || 0) + "</span></td>" +
+            "<td><button type=\"button\" class=\"btn small module-db-inspect-btn\" data-mod-id=\"" + escapeHtml(t.module_id) + "\" data-tbl-name=\"" + escapeHtml(t.table_name) + "\">Inspect Rows</button></td>" +
+          "</tr>";
+        }).join("");
+        tbody.querySelectorAll(".module-db-inspect-btn").forEach(function(btn) {
+          btn.addEventListener("click", function() {
+            inspectModuleDbRows(btn.getAttribute("data-mod-id"), btn.getAttribute("data-tbl-name"));
+          });
+        });
+      })
+      .catch(function() {
+        tbody.innerHTML = "<tr><td colspan=\"5\" class=\"empty-hint\">Unable to load module tables.</td></tr>";
+      });
+  }
+
+  function inspectModuleDbRows(moduleId, tableName) {
+    const preview = byId("module-db-rows-preview");
+    if (!preview || !moduleId || !tableName) return;
+    fetch("/api/v1/dashboard/module-db/rows?module_id=" + encodeURIComponent(moduleId) + "&table=" + encodeURIComponent(tableName) + "&limit=20")
+      .then(function(res) { return res.json(); })
+      .then(function(data) {
+        preview.classList.remove("u-hidden");
+        preview.textContent = JSON.stringify(data.rows || [], null, 2);
+      })
+      .catch(function(err) {
+        preview.classList.remove("u-hidden");
+        preview.textContent = "Error querying rows: " + err.message;
+      });
+  }
+
+  function initModuleDbSection() {
+    const refreshBtn = byId("module-db-refresh-btn");
+    if (refreshBtn) refreshBtn.addEventListener("click", loadModuleDbTables);
+    const form = byId("module-db-create-form");
+    if (!form) return;
+    form.addEventListener("submit", function(e) {
+      e.preventDefault();
+      const modId = (byId("module-db-mod-id")?.value || "").trim();
+      const tbl = (byId("module-db-table-name")?.value || "").trim();
+      const rawCols = (byId("module-db-columns")?.value || "").trim();
+      const fb = byId("module-db-feedback");
+      const columns = rawCols ? rawCols.split(",").map(function(entry) {
+        const parts = entry.trim().split(":");
+        return {
+          name: (parts[0] || "").trim(),
+          type: (parts[1] || "TEXT").trim(),
+          primary_key: (parts[2] || "").trim().toLowerCase() === "pk"
+        };
+      }).filter(function(c) { return c.name.length > 0; }) : [];
+      postJson("/api/v1/dashboard/module-db/tables", { module_id: modId, table: tbl, columns: columns })
+        .then(function(res) {
+          if (res.ok && res.json.ok) {
+            if (fb) fb.textContent = "Created table " + res.json.physical_table + " in gateway.db.";
+            if (byId("module-db-table-name")) byId("module-db-table-name").value = "";
+            if (byId("module-db-columns")) byId("module-db-columns").value = "";
+            loadModuleDbTables();
+          } else if (fb) {
+            fb.textContent = res.json.message || "Failed to create module table.";
+          }
+        })
+        .catch(function(err) {
+          if (fb) fb.textContent = "Error: " + err.message;
+        });
+    });
+  }
+
   // App Shell Console Facade
   const GatewayConsole = {
     syncHashNavigation: function() {
@@ -2406,6 +2489,7 @@
       initModuleActionDialog();
       initCatalogGrid();
       initCustomInstallForm();
+      initModuleDbSection();
       initOmniRouteForm();
       initMuseForm();
       initJevConfigForm();

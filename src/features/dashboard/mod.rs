@@ -1,5 +1,6 @@
 mod accounts;
 mod jev;
+mod module_db;
 mod module_ui;
 mod modules;
 mod muse;
@@ -7,6 +8,10 @@ mod overview;
 mod service;
 
 pub use jev::handle_update_jev_config;
+pub use module_db::{
+    handle_create_module_table, handle_delete_module_rows, handle_list_module_tables,
+    handle_query_module_rows, handle_upsert_module_row,
+};
 pub use module_ui::{
     handle_get_module_config, handle_module_config_page, handle_module_config_page_for_id,
     handle_set_module_position, handle_update_module_config,

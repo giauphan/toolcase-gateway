@@ -234,12 +234,18 @@ fn test_dashboard_upgrade_module_resolves_catalog_and_addon_source() {
             tools: None,
             doc_url: None,
             doc_content: None,
+            database: None,
         };
         guard.register_personal_module(manifest).unwrap();
         let installed_dir = toolcase_gateway::gateway::installer::get_state_dir()
             .join("modules")
             .join("facebook-suite");
-        (prev, installed_dir.exists())
+        let existed = installed_dir.exists();
+        if !existed {
+            let _ = fs::create_dir_all(&installed_dir);
+            let _ = fs::write(installed_dir.join("module.json"), "{}");
+        }
+        (prev, existed)
     };
 
     // 3. Upgrade facebook-suite with payload without explicit source
@@ -338,6 +344,7 @@ fn test_dashboard_upgrade_module_with_nonexistent_local_dir() {
             tools: None,
             doc_url: None,
             doc_content: None,
+            database: None,
         };
         guard.register_personal_module(manifest).unwrap();
     }

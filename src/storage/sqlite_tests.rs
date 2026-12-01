@@ -48,6 +48,7 @@ fn test_sqlite_storage_lifecycle_and_migration() {
         tools: None,
         doc_url: None,
         doc_content: None,
+        database: None,
     };
     storage.save_module(&manifest).unwrap();
     let modules = storage.get_modules().unwrap();
@@ -144,6 +145,7 @@ fn test_sqlite_module_enabled_status_lifecycle() {
         tools: None,
         doc_url: None,
         doc_content: None,
+        database: None,
     };
 
     // 1. Save module with status false (disabled)
@@ -488,6 +490,125 @@ fn test_blocked_checkpoint_keeps_cleanup_pending() {
         .find(|account| account.id == "blocked_acc")
         .expect("account must remain readable");
     assert_eq!(account.key, "sk-blocked-secret");
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_module_tables_create_upsert_query_delete_and_manifest_provisioning() {
+    use crate::gateway::modules::{ModuleDatabaseSchema, ModuleTableColumn, ModuleTableDefinition};
+
+    let temp_dir = std::env::temp_dir().join(format!("test_mod_tables_{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&temp_dir).unwrap();
+    let db_path = temp_dir.join("gateway.db");
+    let storage = SqliteStorage::open(DatabaseEngine::Sqlite(db_path), &temp_dir).unwrap();
+
+    // 1. Declarative module.json database provisioning via save_module
+    let manifest = PersonalManifest {
+        id: "proxy-guard".into(),
+        name: "Proxy Guard".into(),
+        short_name: None,
+        version: "1.20.0".into(),
+        namespace: "/custom/proxy-guard".into(),
+        entrypoint: "run.sh".into(),
+        protocol: "stdio-stream".into(),
+        capabilities: vec!["traffic_optimization".into()],
+        icon: None,
+        config_schema: None,
+        permissions: vec![],
+        group: None,
+        source: None,
+        tools: None,
+        doc_url: None,
+        doc_content: None,
+        database: Some(ModuleDatabaseSchema {
+            tables: vec![ModuleTableDefinition {
+                name: "metrics".into(),
+                columns: vec![
+                    ModuleTableColumn {
+                        name: "id".into(),
+                        col_type: "TEXT".into(),
+                        primary_key: true,
+                        not_null: true,
+                    },
+                    ModuleTableColumn {
+                        name: "total_requests".into(),
+                        col_type: "INTEGER".into(),
+                        primary_key: false,
+                        not_null: false,
+                    },
+                    ModuleTableColumn {
+                        name: "payload_json".into(),
+                        col_type: "TEXT".into(),
+                        primary_key: false,
+                        not_null: true,
+                    },
+                ],
+            }],
+        }),
+    };
+    storage.save_module(&manifest).unwrap();
+
+    let tables = storage.list_module_tables(Some("proxy-guard")).unwrap();
+    assert_eq!(tables.len(), 1);
+    assert_eq!(tables[0].physical_table, "mod_proxy_guard__metrics");
+    assert_eq!(tables[0].row_count, 0);
+
+    // 2. Save & update data via upsert_module_row + query_module_rows
+    storage
+        .upsert_module_row(
+            "proxy-guard",
+            "metrics",
+            &serde_json::json!({
+                "id": "current",
+                "total_requests": 42,
+                "payload_json": "{\"blocked\":30}"
+            }),
+        )
+        .unwrap();
+    storage
+        .upsert_module_row(
+            "proxy-guard",
+            "metrics",
+            &serde_json::json!({
+                "id": "current",
+                "total_requests": 99,
+                "payload_json": "{\"blocked\":75}"
+            }),
+        )
+        .unwrap();
+
+    let rows = storage
+        .query_module_rows("proxy-guard", "metrics", 10)
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["total_requests"], 99);
+
+    // 3. Reject invalid SQL identifier / injection attempts fail-closed
+    let bad_tbl = ModuleTableDefinition {
+        name: "users; DROP TABLE modules;--".into(),
+        columns: vec![],
+    };
+    assert!(storage
+        .ensure_module_table("proxy-guard", &bad_tbl)
+        .is_err());
+    assert!(storage
+        .upsert_module_row(
+            "proxy-guard",
+            "metrics",
+            &serde_json::json!({ "id": "x", "nonexistent_col": 1 }),
+        )
+        .is_err());
+
+    // 4. Delete row cleanly
+    let deleted = storage
+        .delete_module_rows("proxy-guard", "metrics", Some("id"), Some("current"))
+        .unwrap();
+    assert_eq!(deleted, 1);
+    assert!(storage
+        .query_module_rows("proxy-guard", "metrics", 10)
+        .unwrap()
+        .is_empty());
 
     let _ = fs::remove_dir_all(&temp_dir);
 }

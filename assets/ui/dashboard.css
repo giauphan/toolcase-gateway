@@ -1366,3 +1366,34 @@ body .mt-12,
   font-size: 0.8rem;
   margin-top: 0.25rem;
 }
+.module-db-card {
+  margin-top: 16px;
+}
+.module-db-head {
+  margin-bottom: 12px;
+}
+.module-db-title {
+  margin: 0;
+  font-size: 1.05rem;
+}
+.module-db-sub {
+  margin: 4px 0 0;
+}
+.module-db-form {
+  margin-bottom: 12px;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.module-db-cols-input {
+  flex: 2;
+  min-width: 220px;
+}
+.module-db-preview {
+  margin-top: 12px;
+  max-height: 240px;
+  overflow: auto;
+  padding: 10px;
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.28);
+  font-size: 12px;
+}

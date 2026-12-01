@@ -49,7 +49,7 @@ Built on standard-library blocking networking (`std::net`, `std::thread`) with n
 - **Muse AI Confidential VM Subsystem** (`/muse-ai/v1/*`): Encrypted Noise XX WebSocket sessions to confidential VMs, conversational multi-turn chat continuity, image synthesis, and text-to-video pipelines with Sentinel auto-approvals.
 
 ### 6. Interactive Web Dashboard & Hot Reconfiguration
-Embedded web control center at `http://127.0.0.1:28130/dashboard` (`Gateway v0.2.3` in sidebar footer):
+Embedded web control center at `http://127.0.0.1:28130/dashboard` (`Gateway v0.3.0` in sidebar footer):
 - Live routing inspector, fallback configuration, and latency/uptime metrics.
 - Hot credential and pool updates without restarting the gateway process.
 - Transactional persistence to the encrypted database repository (SQLite), keeping repository `.env` strictly reserved for server binding.

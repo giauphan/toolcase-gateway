@@ -270,6 +270,42 @@
         </div>
       </div>
 
+      <div class="card module-db-card" id="module-db-section">
+        <div class="head module-db-head">
+          <div>
+            <h2 class="module-db-title">Module Database Tables (<code>gateway.db</code>)</h2>
+            <p class="sub module-db-sub">Persistent SQLite tables owned by installed modules inside Toolcase Gateway's <code>gateway.db</code>.</p>
+          </div>
+          <button type="button" class="btn small" id="module-db-refresh-btn">⟳ Refresh Tables</button>
+        </div>
+
+        <form id="module-db-create-form" class="toolrow module-db-form">
+          <input class="field" id="module-db-mod-id" placeholder="Module ID (e.g. proxy-guard)" required>
+          <input class="field" id="module-db-table-name" placeholder="Table name (e.g. custom_events)" required>
+          <input class="field module-db-cols-input" id="module-db-columns" placeholder="Columns (optional: key:TEXT:pk, payload_json:TEXT)">
+          <button type="submit" class="btn primary small" id="module-db-create-btn">＋ New Table</button>
+        </form>
+        <p id="module-db-feedback" class="ui-feedback" aria-live="polite"></p>
+
+        <div class="tablewrap table-wrap ui-section-table">
+          <table>
+            <thead>
+              <tr>
+                <th>Module ID</th>
+                <th>Table</th>
+                <th>SQLite Table</th>
+                <th>Rows</th>
+                <th>Action</th>
+              </tr>
+            </thead>
+            <tbody id="module-db-tbody">
+              <tr><td colspan="5" class="empty-hint">Loading module tables...</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <pre id="module-db-rows-preview" class="u-hidden module-db-preview"></pre>
+      </div>
+
       <dialog id="module-action-dialog" class="ui-dialog" aria-labelledby="module-action-title">
         <form method="dialog">
           <h2 id="module-action-title">Confirm module action</h2>
