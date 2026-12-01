@@ -53,6 +53,7 @@ Embedded web control center at `http://127.0.0.1:28130/dashboard` (`Gateway v0.3
 - Live routing inspector, fallback configuration, and latency/uptime metrics.
 - Hot credential and pool updates without restarting the gateway process.
 - Transactional persistence to the encrypted database repository (SQLite), keeping repository `.env` strictly reserved for server binding.
+- Module-scoped SQLite tables (`mod_<id>__<table>`) inside `gateway.db`, auto-provisioned from `module.json` (`database.tables`) and inspectable/creatable live under **Module Database Tables (`gateway.db`)** in `/dashboard#view-modules`.
 - Pooled HTTP client connections (`ureq::Agent`) for upstream failover cascades and loopback module forwarding, plus low-overhead `stdio-stream` module transport.
 
 ### 7. Fail-Closed Security & Encrypted Storage
