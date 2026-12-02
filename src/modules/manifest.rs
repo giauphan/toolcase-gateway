@@ -404,6 +404,14 @@ pub fn is_secret_config_key(key: &str) -> bool {
         || lower.contains("csrf")
 }
 
+/// Returns `true` when `schema` contains a non-empty `fields` array renderable by the dashboard UI.
+pub fn has_renderable_config_fields(schema: &serde_json::Value) -> bool {
+    schema
+        .get("fields")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|arr| !arr.is_empty())
+}
+
 /// Returns `true` when `schema` matches the generic 7-field `default_module_config_schema` fallback.
 pub fn is_default_module_config_schema(schema: &serde_json::Value) -> bool {
     const DEFAULT_KEYS: [&str; 7] = [

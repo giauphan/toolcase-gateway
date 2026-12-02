@@ -163,7 +163,9 @@ fn read_disk_manifest_json(id: &str, entrypoint: Option<&str>) -> Option<Value> 
 fn read_disk_manifest_schema(id: &str, entrypoint: Option<&str>) -> Option<Value> {
     let val = read_disk_manifest_json(id, entrypoint)?;
     let schema = val.get("config_schema")?.clone();
-    (!super::manifest::is_default_module_config_schema(&schema)).then_some(schema)
+    (super::manifest::has_renderable_config_fields(&schema)
+        && !super::manifest::is_default_module_config_schema(&schema))
+    .then_some(schema)
 }
 
 /// Resolves a personal module's version, upgrading placeholder `"0.1.0"` or missing versions
@@ -202,7 +204,9 @@ pub fn resolve_personal_config_schema(
     explicit: Option<Value>,
 ) -> Value {
     if let Some(schema) = explicit {
-        if !super::manifest::is_default_module_config_schema(&schema) {
+        if super::manifest::has_renderable_config_fields(&schema)
+            && !super::manifest::is_default_module_config_schema(&schema)
+        {
             return super::manifest::normalize_module_config_schema(schema, id, ns);
         }
     }

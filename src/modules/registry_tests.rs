@@ -241,3 +241,26 @@ fn test_backfill_upgrades_placeholder_v0_1_0_version_from_disk_manifest() {
 
     let _ = std::fs::remove_dir_all(&temp);
 }
+
+#[test]
+fn test_empty_or_fieldless_config_schema_falls_back_to_catalog_schema() {
+    let mut reg = ModuleRegistry::new();
+    let mut empty_pg = sample_manifest("proxy-guard", "Proxy Guard", "/custom/proxy-guard");
+    empty_pg.config_schema = Some(serde_json::json!({ "title": "Proxy Guard", "fields": [] }));
+    reg.register_personal_module(empty_pg).unwrap();
+
+    let desc = reg.get_module("proxy-guard").unwrap();
+    let fields = desc
+        .config_schema
+        .as_ref()
+        .and_then(|s| s.get("fields"))
+        .and_then(serde_json::Value::as_array)
+        .expect("resolved fields array");
+    assert!(
+        fields.len() >= 10,
+        "empty/fieldless config_schema must fall back to proxy-guard catalog schema"
+    );
+    assert!(fields
+        .iter()
+        .any(|f| f["key"].as_str() == Some("upstream_proxy_pool")));
+}
