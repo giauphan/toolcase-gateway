@@ -62,6 +62,24 @@ pub fn apply_har_config(
     body: &[u8],
     store: &ConfigStore,
 ) -> io::Result<()> {
+    apply_har_config_for_path(client, "", body, store)
+}
+
+fn extract_query_param(path: &str, key: &str) -> Option<String> {
+    let query = path.split_once('?')?.1;
+    let parsed = super::parser::parse_query(query);
+    parsed
+        .into_iter()
+        .find(|(k, v)| k.eq_ignore_ascii_case(key) && !v.trim().is_empty())
+        .map(|(_, v)| v.trim().to_string())
+}
+
+pub fn apply_har_config_for_path(
+    client: &mut TcpStream,
+    request_path: &str,
+    body: &[u8],
+    store: &ConfigStore,
+) -> io::Result<()> {
     let extracted = match extract_muse_config_from_har(body) {
         Ok(v) => v,
         Err(e) => {
@@ -76,28 +94,61 @@ pub fn apply_har_config(
         }
     };
 
-    let (kept, effective) = {
-        let mut guard = store.write_guard();
-        let kept = extracted.keep_fields(&guard);
-        if let Some(v) = &extracted.ws_url {
-            guard.museai_ws_url = v.clone();
+    let account_label = extract_query_param(request_path, "account")
+        .or_else(|| extract_query_param(request_path, "label"));
+    let is_pool_add = account_label.is_some()
+        || extract_query_param(request_path, "mode").is_some_and(|m| m.eq_ignore_ascii_case("add"));
+
+    let (kept, effective) = if is_pool_add {
+        let label = account_label
+            .unwrap_or_else(|| format!("muse-{}", store.muse_pool().account_count() + 1));
+        let snap = store.snapshot();
+        let acc = crate::providers::museai::accounts::MuseAccount {
+            id: String::new(),
+            label,
+            base_url: extracted
+                .base_url
+                .clone()
+                .unwrap_or_else(|| snap.museai_base_url.clone()),
+            cookie: extracted.cookie.clone().unwrap_or_default(),
+            ws_url: extracted.ws_url.clone().unwrap_or_default(),
+            vm_id: extracted.vm_id.clone().unwrap_or_default(),
+            access_token: extracted.access_token.clone().unwrap_or_default(),
+            notary_token: extracted.notary_token.clone().unwrap_or_default(),
+            proxy_url: None,
+            enabled: true,
         }
-        if let Some(v) = &extracted.base_url {
-            guard.museai_base_url = v.clone();
+        .normalized(store.muse_pool().account_count());
+        if let Err(err) = store.add_muse_accounts_persisted(vec![acc]) {
+            return write_json_error(client, 500, "Internal Server Error", &err);
         }
-        if let Some(v) = &extracted.access_token {
-            guard.museai_access_token = v.clone();
-        }
-        if let Some(v) = &extracted.notary_token {
-            guard.museai_notary_token = v.clone();
-        }
-        if let Some(v) = &extracted.vm_id {
-            guard.museai_vm_id = v.clone();
-        }
-        if let Some(v) = &extracted.cookie {
-            guard.museai_cookie = v.clone();
-        }
-        (kept, guard.clone())
+        (Vec::new(), snap)
+    } else {
+        let kept = {
+            let mut guard = store.write_guard();
+            let kept = extracted.keep_fields(&guard);
+            if let Some(v) = &extracted.ws_url {
+                guard.museai_ws_url = v.clone();
+            }
+            if let Some(v) = &extracted.base_url {
+                guard.museai_base_url = v.clone();
+            }
+            if let Some(v) = &extracted.access_token {
+                guard.museai_access_token = v.clone();
+            }
+            if let Some(v) = &extracted.notary_token {
+                guard.museai_notary_token = v.clone();
+            }
+            if let Some(v) = &extracted.vm_id {
+                guard.museai_vm_id = v.clone();
+            }
+            if let Some(v) = &extracted.cookie {
+                guard.museai_cookie = v.clone();
+            }
+            kept
+        };
+        store.sync_default_muse_account_from_config();
+        (kept, store.snapshot())
     };
 
     let applied = vec![
@@ -172,42 +223,48 @@ pub fn apply_har_config(
     .flatten()
     .collect();
 
-    let env_pairs: Vec<(&str, &str)> = [
-        ("GW_MUSEAI_WS_URL", effective.museai_ws_url.as_str()),
-        ("GW_MUSEAI_BASE_URL", effective.museai_base_url.as_str()),
-        (
-            "GW_MUSEAI_ACCESS_TOKEN",
-            effective.museai_access_token.as_str(),
-        ),
-        (
-            "GW_MUSEAI_NOTARY_TOKEN",
-            effective.museai_notary_token.as_str(),
-        ),
-        ("GW_MUSEAI_VM_ID", effective.museai_vm_id.as_str()),
-        ("GW_MUSEAI_COOKIE", effective.museai_cookie.as_str()),
-    ]
-    .into_iter()
-    .filter(|(_, value)| !value.is_empty())
-    .collect();
-
-    let env = if env_pairs.is_empty() {
+    let env = if is_pool_add {
         EnvReport::SkippedNoFields
     } else {
-        let path = &store.env_file;
-        match persist_muse_env(path, &env_pairs) {
-            Ok(()) => EnvReport::Written {
-                path: path.display().to_string(),
-                keys: env_pairs.into_iter().map(|(k, _)| k.to_string()).collect(),
-            },
-            Err(e) => EnvReport::Failed {
-                path: path.display().to_string(),
-                message: e.to_string(),
-            },
+        let env_pairs: Vec<(&str, &str)> = [
+            ("GW_MUSEAI_WS_URL", effective.museai_ws_url.as_str()),
+            ("GW_MUSEAI_BASE_URL", effective.museai_base_url.as_str()),
+            (
+                "GW_MUSEAI_ACCESS_TOKEN",
+                effective.museai_access_token.as_str(),
+            ),
+            (
+                "GW_MUSEAI_NOTARY_TOKEN",
+                effective.museai_notary_token.as_str(),
+            ),
+            ("GW_MUSEAI_VM_ID", effective.museai_vm_id.as_str()),
+            ("GW_MUSEAI_COOKIE", effective.museai_cookie.as_str()),
+        ]
+        .into_iter()
+        .filter(|(_, value)| !value.is_empty())
+        .collect();
+
+        if env_pairs.is_empty() {
+            EnvReport::SkippedNoFields
+        } else {
+            let path = &store.env_file;
+            match persist_muse_env(path, &env_pairs) {
+                Ok(()) => EnvReport::Written {
+                    path: path.display().to_string(),
+                    keys: env_pairs.into_iter().map(|(k, _)| k.to_string()).collect(),
+                },
+                Err(e) => EnvReport::Failed {
+                    path: path.display().to_string(),
+                    message: e.to_string(),
+                },
+            }
         }
     };
 
-    if let Err(e) = store.save_to_persistent_file() {
-        eprintln!("[warn] failed to save persistent config after HAR apply: {e}");
+    if !is_pool_add {
+        if let Err(e) = store.save_to_persistent_file() {
+            eprintln!("[warn] failed to save persistent config after HAR apply: {e}");
+        }
     }
 
     let report = ApplyReport {

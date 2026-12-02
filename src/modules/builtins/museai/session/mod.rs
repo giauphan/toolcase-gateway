@@ -1,6 +1,8 @@
 mod bootstrap;
 
-pub use bootstrap::bootstrap_museai_config;
+pub use bootstrap::{
+    bootstrap_museai_config, bootstrap_museai_config_cached, bootstrap_museai_config_for_lease,
+};
 
 use crate::config::Config;
 use std::io;

@@ -42,3 +42,18 @@ mod image_tests;
 
 #[path = "muse/cookie_auth_tests.rs"]
 mod cookie_auth_tests;
+
+#[path = "muse/account_pool_and_queue_tests.rs"]
+mod account_pool_and_queue_tests;
+
+#[path = "muse/pool_safety_regressions.rs"]
+mod pool_safety_regressions;
+
+#[path = "muse/coderabbit_major_regressions.rs"]
+mod coderabbit_major_regressions;
+
+#[path = "muse/index_and_recovery_regressions.rs"]
+mod index_and_recovery_regressions;
+
+#[path = "muse/streaming_and_worker_tests.rs"]
+mod streaming_and_worker_tests;

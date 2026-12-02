@@ -76,6 +76,14 @@ When the gateway initializes and handles requests, configuration resolves in the
 | `GW_MUSEAI_NOTARY_TOKEN` | *(empty)* | string | Muse AI | Attestation notary token used during Noise XX handshake. |
 | `GW_MUSEAI_VM_ID` | *(empty)* | string | Muse AI | Identifier of the target Confidential VM instance. |
 | `GW_MUSEAI_COOKIE` | *(empty)* | string | Muse AI | Session cookie (`hatch_sess=...`) for REST and WebSocket bootstrap. |
+| `GW_MUSEAI_ACCOUNTS` | *(empty)* | json | Muse AI | JSON array of Muse account objects (`label`, `cookie`, `base_url`, `ws_url`, `vm_id`, `access_token`, `notary_token`, `proxy_url`, `enabled`) for multi-account round-robin. |
+| `GW_MUSEAI_COOKIES` | *(empty)* | lines | Muse AI | Newline-separated Muse session cookies with optional `label:cookie` prefixes for multi-account round-robin. |
+| `GW_MUSEAI_MAX_CONCURRENT_PER_ACCOUNT` | `2` | usize | Muse AI | Maximum active concurrent image/video/chat jobs permitted per Muse account/CVM. |
+| `GW_MUSEAI_ACCOUNT_COOLDOWN_SECS` | `120` | u64 | Muse AI | Cooldown duration in seconds after an account encounters `401`/`403`/`429`/`502` before rotation retry. |
+| `GW_MUSEAI_SESSION_CACHE_TTL_SECS` | `300` | u64 | Muse AI | Duration in seconds to reuse cached Muse REST session metadata (`vm_id`, `ws_url`, `access_token`) per account before re-bootstrapping. |
+| `GW_MUSEAI_QUEUE_WORKERS` | `32` | usize | Muse AI | Fixed number of bounded worker threads draining async `create-video` and `create-image` jobs. |
+| `GW_MUSEAI_MAX_QUEUE_DEPTH` | `2000` | usize | Muse AI | Maximum queued async Muse image/video jobs before rejecting new submissions with backpressure. |
+| `GW_MUSEAI_PROXY_URL` | *(empty)* | URL | Muse AI | Optional default HTTP/HTTPS proxy URL for Muse REST bootstrap requests. |
 | `GW_MUSEAI_AUTO_CLEANUP_THREADS` | `true` | bool | Muse AI | Automatically clean up background worker threads after retention expiry. |
 | `GW_MUSEAI_THREAD_RETENTION_SECS` | `172800` | u64 | Muse AI | Duration in seconds before inactive worker sessions, video jobs, and media are reclaimed (e.g. `7200` = 2 hours, `172800` = 2 days; `0` = immediate ephemeral deletion). |
 | `MUSE_LIVE_VIDEO_PROMPT` | *(built-in prompt)* | string | Muse Video | Default prompt template used when generating videos without explicit prompt. |

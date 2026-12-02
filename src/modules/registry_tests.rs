@@ -206,10 +206,7 @@ fn test_proxy_guard_catalog_and_generic_schema_upgrade() {
 
 #[test]
 fn test_backfill_upgrades_placeholder_v0_1_0_version_from_disk_manifest() {
-    let temp = std::env::temp_dir().join(format!(
-        "test_v010_backfill_{}",
-        uuid::Uuid::new_v4()
-    ));
+    let temp = std::env::temp_dir().join(format!("test_v010_backfill_{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&temp).unwrap();
     let run_sh = temp.join("run.sh");
     std::fs::write(&run_sh, "#!/bin/sh\n").unwrap();

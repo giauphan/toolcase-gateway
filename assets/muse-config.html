@@ -48,11 +48,15 @@ a{color:var(--accent)}
   <p class="sub">Current effective Muse config loads automatically. Upload a DevTools HAR capture (<b>muse-ai.har</b>) to replace or complete it; values apply live and persist to <code>.env</code>.</p>
 
   <div class="card">
-    <h2>1. HAR file</h2>
+    <h2>1. HAR / Cookie file</h2>
     <label class="drop" id="drop" for="har-file">
-      <span id="drop-label">Click to choose or drop a .har file</span>
-      <input type="file" id="har-file" accept=".har,.json">
+      <span id="drop-label">Click to choose or drop a .har or cookie.txt file</span>
+      <input type="file" id="har-file" accept=".har,.json,.txt">
     </label>
+    <div style="margin-top:12px">
+      <label for="pool-label" style="display:block;font-size:12px;color:var(--muted);margin-bottom:4px">Optional Pool Account Label (leave blank to update default account; enter a label to add to multi-account round-robin pool)</label>
+      <input type="text" id="pool-label" placeholder="e.g. muse-account-2" style="width:100%;padding:9px 11px;border-radius:8px;border:1px solid var(--border);background:var(--panel2);color:var(--text);font:inherit;font-size:13px">
+    </div>
     <div class="btns">
       <button id="apply" type="button" disabled>Parse &amp; apply</button>
       <span class="status" id="status"></span>
@@ -201,7 +205,9 @@ a{color:var(--accent)}
     setStatus("Parsing HAR…","busy");
 
     file.text().then(function(text){
-      return fetch("/muse-ai/v1/config/har",{
+      var labelVal = (document.getElementById("pool-label")?.value || "").trim();
+      var url = labelVal ? ("/muse-ai/v1/config/har?account=" + encodeURIComponent(labelVal)) : "/muse-ai/v1/config/har";
+      return fetch(url,{
         method:"POST",
         headers:{"Content-Type":"application/json"},
         body:text

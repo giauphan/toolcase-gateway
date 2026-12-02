@@ -109,9 +109,7 @@ impl ProxyService {
 
         let mut head = match crate::http::read_response_head(&mut upstream) {
             Ok(h) => h,
-            Err(e) => {
-                return handle_upstream_error(client, req_path, model, "read head", last, &e)
-            }
+            Err(e) => return handle_upstream_error(client, req_path, model, "read head", last, &e),
         };
 
         *last_status = Some(head.status);

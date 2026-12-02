@@ -90,6 +90,51 @@ pub fn handle_dashboard_overview(client: &mut TcpStream, store: &ConfigStore) ->
             })
         })
         .collect();
+    let muse_pool = store.muse_pool();
+    let muse_queue = store.muse_queue();
+    let muse_accounts = muse_pool.summaries();
+    let max_queue_depth = muse_queue.max_depth();
+    let museai_provider = serde_json::json!({
+        "name": "Muse AI Subsystem",
+        "base_url": config.museai_base_url,
+        "ws_url": config.museai_ws_url,
+        "vm_id": config.museai_vm_id,
+        "configured": super::muse::is_muse_configured(&config, &muse_pool),
+        "total_accounts": muse_accounts.len(),
+        "healthy_accounts": muse_pool.healthy_account_count(),
+        "cooldown_accounts": muse_pool.cooldown_count(),
+        "total_in_flight": muse_pool.total_in_flight(),
+        "total_capacity": muse_pool.total_capacity(),
+        "max_concurrent_per_account": config.museai_max_concurrent_per_account,
+        "account_cooldown_secs": config.museai_account_cooldown_secs,
+        "session_cache_ttl_secs": config.museai_session_cache_ttl_secs,
+        "queue_depth": muse_queue.queued_len(),
+        "queue_max_depth": max_queue_depth,
+        "max_queue_depth": max_queue_depth,
+        "queue_active_workers": muse_queue.active_workers(),
+        "queue_workers": muse_queue.worker_count(),
+        "accounts": muse_accounts,
+        "masked_cookie": mask_key(&config.museai_cookie),
+        "masked_access_token": mask_key(&config.museai_access_token),
+        "masked_notary_token": mask_key(&config.museai_notary_token),
+        "has_cookie": !config.museai_cookie.is_empty(),
+        "has_access_token": !config.museai_access_token.is_empty(),
+        "has_notary_token": !config.museai_notary_token.is_empty(),
+        "default_video_prompt": config.default_video_prompt,
+        "approval": {
+            "mode": config.muse_approval.mode.as_str(),
+            "allowed_destinations": config.muse_approval.allowed_destinations,
+            "allowed_types": config.muse_approval.allowed_types,
+            "prefer_allow_once": config.muse_approval.prefer_allow_once,
+            "allow_always": config.muse_approval.allow_always,
+            "max_decisions": config.muse_approval.max_decisions_per_job,
+            "timeout_secs": config.muse_approval.approval_timeout_secs,
+        },
+        "auto_cleanup_threads": config.museai_auto_cleanup_threads,
+        "thread_retention_secs": config.museai_thread_retention_secs,
+        "cleanup_interval_secs": config.museai_cleanup_interval_secs,
+        "cleanup_stats": crate::museai::get_cleanup_stats(),
+    });
 
     let overview = serde_json::json!({
         "status": "ok",
@@ -133,33 +178,7 @@ pub fn handle_dashboard_overview(client: &mut TcpStream, store: &ConfigStore) ->
                 "fallbacks": config.fallbacks,
                 "default_model": config.default_model,
             },
-            "museai": {
-                "name": "Muse AI Subsystem",
-                "base_url": config.museai_base_url,
-                "ws_url": config.museai_ws_url,
-                "vm_id": config.museai_vm_id,
-                "configured": !config.museai_cookie.is_empty() || !config.museai_access_token.is_empty(),
-                "masked_cookie": mask_key(&config.museai_cookie),
-                "masked_access_token": mask_key(&config.museai_access_token),
-                "masked_notary_token": mask_key(&config.museai_notary_token),
-                "has_cookie": !config.museai_cookie.is_empty(),
-                "has_access_token": !config.museai_access_token.is_empty(),
-                "has_notary_token": !config.museai_notary_token.is_empty(),
-                "default_video_prompt": config.default_video_prompt,
-                "approval": {
-                    "mode": config.muse_approval.mode.as_str(),
-                    "allowed_destinations": config.muse_approval.allowed_destinations,
-                    "allowed_types": config.muse_approval.allowed_types,
-                    "prefer_allow_once": config.muse_approval.prefer_allow_once,
-                    "allow_always": config.muse_approval.allow_always,
-                    "max_decisions": config.muse_approval.max_decisions_per_job,
-                    "timeout_secs": config.muse_approval.approval_timeout_secs,
-                },
-                "auto_cleanup_threads": config.museai_auto_cleanup_threads,
-                "thread_retention_secs": config.museai_thread_retention_secs,
-                "cleanup_interval_secs": config.museai_cleanup_interval_secs,
-                "cleanup_stats": crate::museai::get_cleanup_stats(),
-            }
+            "museai": museai_provider
         },
         "modules": store.module_registry().read().map(|r| r.list_modules()).unwrap_or_default(),
         "module_configs": store.module_registry().read().map(|r| {

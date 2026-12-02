@@ -56,6 +56,20 @@ pub struct PersistentConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub museai_cleanup_interval_secs: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub museai_accounts: Option<Vec<crate::providers::museai::accounts::MuseAccount>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub museai_max_concurrent_per_account: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub museai_account_cooldown_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub museai_session_cache_ttl_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub museai_queue_workers: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub museai_max_queue_depth: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub museai_proxy_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub default_video_prompt: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub muse_approval_mode: Option<String>,
@@ -119,6 +133,14 @@ impl PersistentConfig {
             museai_auto_cleanup_threads: Some(config.museai_auto_cleanup_threads),
             museai_thread_retention_secs: Some(config.museai_thread_retention_secs),
             museai_cleanup_interval_secs: Some(config.museai_cleanup_interval_secs),
+            museai_accounts: None,
+            museai_max_concurrent_per_account: Some(config.museai_max_concurrent_per_account),
+            museai_account_cooldown_secs: Some(config.museai_account_cooldown_secs),
+            museai_session_cache_ttl_secs: Some(config.museai_session_cache_ttl_secs),
+            museai_queue_workers: Some(config.museai_queue_workers),
+            museai_max_queue_depth: Some(config.museai_max_queue_depth),
+            museai_proxy_url: (!config.museai_proxy_url.is_empty())
+                .then(|| config.museai_proxy_url.clone()),
             default_video_prompt: (!config.default_video_prompt.is_empty())
                 .then(|| config.default_video_prompt.clone()),
             muse_approval_mode: Some(config.muse_approval.mode.as_str().to_string()),
@@ -238,6 +260,37 @@ impl PersistentConfig {
         }
         if let Some(interval) = self.museai_cleanup_interval_secs {
             config.museai_cleanup_interval_secs = interval;
+        }
+        if let Some(ref accounts) = self.museai_accounts {
+            if !accounts.is_empty() {
+                config.museai_accounts = accounts.clone();
+            }
+        }
+        if let Some(max_c) = self.museai_max_concurrent_per_account {
+            if max_c > 0 {
+                config.museai_max_concurrent_per_account = max_c;
+            }
+        }
+        if let Some(cd) = self.museai_account_cooldown_secs {
+            if cd > 0 {
+                config.museai_account_cooldown_secs = cd;
+            }
+        }
+        if let Some(ttl) = self.museai_session_cache_ttl_secs {
+            config.museai_session_cache_ttl_secs = ttl;
+        }
+        if let Some(workers) = self.museai_queue_workers {
+            if workers > 0 {
+                config.museai_queue_workers = workers;
+            }
+        }
+        if let Some(depth) = self.museai_max_queue_depth {
+            if depth > 0 {
+                config.museai_max_queue_depth = depth;
+            }
+        }
+        if let Some(ref proxy) = self.museai_proxy_url {
+            config.museai_proxy_url = proxy.clone();
         }
         if let Some(ref prompt) = self.default_video_prompt {
             config.default_video_prompt = prompt.clone();

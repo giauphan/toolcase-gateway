@@ -49,7 +49,10 @@ for line in sys.stdin:
     let r3: serde_json::Value =
         serde_json::from_str(&execute_persistent_stdio(&manifest, None, &p1).unwrap()).unwrap();
     let pid3 = r3["body"]["pid"].as_i64().unwrap();
-    assert_ne!(pid1, pid3, "evicting module workers must force fresh process");
+    assert_ne!(
+        pid1, pid3,
+        "evicting module workers must force fresh process"
+    );
 
     evict_personal_workers(&manifest.id);
     let _ = std::fs::remove_dir_all(&temp_dir);
@@ -60,7 +63,11 @@ fn test_stalled_stdin_and_eof_and_heavy_stderr_and_generation() {
     let temp_dir = std::env::temp_dir().join(format!("tg_stall_{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&temp_dir).unwrap();
     let script_path = temp_dir.join("stall.py");
-    std::fs::write(&script_path, "#!/usr/bin/env python3\nimport time\ntime.sleep(10)\n").unwrap();
+    std::fs::write(
+        &script_path,
+        "#!/usr/bin/env python3\nimport time\ntime.sleep(10)\n",
+    )
+    .unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -142,8 +149,8 @@ fn test_stalled_stdin_and_eof_and_heavy_stderr_and_generation() {
         ..Default::default()
     };
     for _ in 0..3 {
-        let ok = execute_persistent_stdio(&noisy_manifest, None, &serde_json::json!({"ok": 1}))
-            .unwrap();
+        let ok =
+            execute_persistent_stdio(&noisy_manifest, None, &serde_json::json!({"ok": 1})).unwrap();
         assert!(ok.contains("200"));
     }
     evict_personal_workers(&noisy_manifest.id);
@@ -180,7 +187,8 @@ fn test_stalled_stdin_and_eof_and_heavy_stderr_and_generation() {
         capabilities: vec!["persistent_stdio".to_string()],
         ..Default::default()
     };
-    let ok = execute_persistent_stdio(&flush_manifest, None, &serde_json::json!({"ok": 1})).unwrap();
+    let ok =
+        execute_persistent_stdio(&flush_manifest, None, &serde_json::json!({"ok": 1})).unwrap();
     assert!(ok.contains("200"));
     evict_personal_workers(&flush_manifest.id);
     assert_eq!(std::fs::read_to_string(&flush_flag).unwrap(), "ok");

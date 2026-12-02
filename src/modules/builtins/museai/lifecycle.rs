@@ -2,13 +2,18 @@
 
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn job_update_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn video_submission_index() -> &'static crate::providers::museai::media::SubmissionKeyIndex {
+    static INDEX: OnceLock<crate::providers::museai::media::SubmissionKeyIndex> = OnceLock::new();
+    INDEX.get_or_init(crate::providers::museai::media::SubmissionKeyIndex::new)
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -88,7 +93,16 @@ pub fn save_video_job(record: &VideoJobRecord) -> io::Result<()> {
     let json = serde_json::to_string_pretty(record)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     fs::write(&temp_path, json)?;
-    fs::rename(temp_path, path)?;
+    fs::rename(temp_path, &path)?;
+    if let Some(dir) = path.parent() {
+        let priority = crate::providers::museai::media::submission_status_priority(&record.status);
+        video_submission_index().insert_with_priority(
+            dir,
+            record.submission_key.as_deref(),
+            &record.job_id,
+            priority,
+        );
+    }
     Ok(())
 }
 
@@ -190,22 +204,92 @@ fn scan_video_jobs() -> io::Result<Vec<VideoJobRecord>> {
     Ok(jobs)
 }
 
+fn seed_video_submission_keys_checked(
+    dir: &Path,
+) -> io::Result<crate::providers::museai::media::ScanSeedResult> {
+    crate::providers::museai::media::scan_dir_submission_keys_checked(dir, |content| {
+        let job = serde_json::from_str::<VideoJobRecord>(content).map_err(|_| ())?;
+        let priority = crate::providers::museai::media::submission_status_priority(&job.status);
+        Ok(Some((job.submission_key, job.job_id, priority)))
+    })
+}
+
 pub fn reserve_video_job(record: &VideoJobRecord) -> io::Result<Option<VideoJobRecord>> {
     let _guard = job_update_lock()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-    if let Some(submission_key) = record.submission_key.as_deref() {
-        if let Some(existing) = scan_video_jobs()?
-            .into_iter()
-            .find(|job| job.submission_key.as_deref() == Some(submission_key))
-        {
-            if existing.status != "failed" {
-                return Ok(Some(existing));
+    if let Some(submission_key) =
+        crate::providers::museai::media::normalize_submission_key(record.submission_key.as_deref())
+    {
+        let dir = ensure_state_dir()?;
+        let mut seen_stale = std::collections::HashSet::new();
+        let mut deferred_read_err: Option<io::Error> = None;
+        while let Some(existing_id) = video_submission_index().lookup_or_seed_excluding(
+            &dir,
+            submission_key,
+            &seen_stale,
+            seed_video_submission_keys_checked,
+        )? {
+            let path = job_file_path(&existing_id)?;
+            let raw_existing = match fs::read_to_string(&path) {
+                Ok(data) => match serde_json::from_str::<VideoJobRecord>(&data) {
+                    Ok(existing) => Some(existing),
+                    Err(err) => {
+                        debug_log_lifecycle(&format!(
+                            "Ignoring undecodable indexed video job {}: {err}",
+                            existing_id
+                        ));
+                        None
+                    }
+                },
+                Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+                Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+                    debug_log_lifecycle(&format!(
+                        "Ignoring non-UTF-8 indexed video job {}: {err}",
+                        existing_id
+                    ));
+                    None
+                }
+                Err(err) => {
+                    debug_log_lifecycle(&format!(
+                        "Skipping transiently unreadable indexed video job {}: {err}",
+                        existing_id
+                    ));
+                    if deferred_read_err.is_none() {
+                        deferred_read_err = Some(err);
+                    }
+                    if !seen_stale.insert(existing_id) {
+                        break;
+                    }
+                    continue;
+                }
+            };
+            if let Some(existing) = raw_existing {
+                if crate::providers::museai::media::normalize_submission_key(
+                    existing.submission_key.as_deref(),
+                ) == Some(submission_key)
+                {
+                    if existing.status != "failed" {
+                        return Ok(Some(existing));
+                    }
+                    if let Err(err) = fs::remove_file(&path) {
+                        if err.kind() != io::ErrorKind::NotFound {
+                            debug_log_lifecycle(&format!(
+                                "Failed to remove failed video job {}: {err}",
+                                existing.job_id
+                            ));
+                        }
+                    }
+                }
             }
-
-            let old_path = job_file_path(&existing.job_id)?;
-            let _ = fs::remove_file(old_path);
+            video_submission_index().remove_if_job_id(&dir, Some(submission_key), &existing_id);
+            if !seen_stale.insert(existing_id) {
+                break;
+            }
+        }
+        if let Some(err) = deferred_read_err {
+            return Err(err);
         }
     }
 
@@ -261,17 +345,44 @@ where
     let now = now_secs();
     let mut cleaned = 0;
     for job in jobs {
-        if evaluate_job_retention(&job, now, ttl_secs) {
-            on_delete(&job);
-            let media_path = crate::providers::museai::video::video_media_path(&job.job_id);
+        if !evaluate_job_retention(&job, now, ttl_secs) {
+            continue;
+        }
+        let path = job_file_path(&job.job_id)?;
+        let removed_job = {
+            let _guard = job_update_lock()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Ok(data) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(current) = serde_json::from_str::<VideoJobRecord>(&data) else {
+                continue;
+            };
+            if !evaluate_job_retention(&current, now_secs(), ttl_secs) {
+                continue;
+            }
+            let media_path = crate::providers::museai::video::video_media_path(&current.job_id);
             if media_path.is_file() {
                 let _ = fs::remove_file(media_path);
             }
-            let path = job_file_path(&job.job_id)?;
-            if fs::remove_file(path).is_ok() {
-                cleaned += 1;
-                debug_log_lifecycle(&format!("Cleaned up expired video job: {}", job.job_id));
+            if fs::remove_file(&path).is_ok() {
+                if let Some(dir) = path.parent() {
+                    video_submission_index().remove_if_job_id(
+                        dir,
+                        current.submission_key.as_deref(),
+                        &current.job_id,
+                    );
+                }
+                Some(current)
+            } else {
+                None
             }
+        };
+        if let Some(removed) = removed_job {
+            on_delete(&removed);
+            cleaned += 1;
+            debug_log_lifecycle(&format!("Cleaned up expired video job: {}", removed.job_id));
         }
     }
     Ok(cleaned)

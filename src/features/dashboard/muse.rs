@@ -37,6 +37,12 @@ pub struct UpdateMuseConfigPayload {
     pub auto_cleanup_threads: Option<bool>,
     pub thread_retention_secs: Option<u64>,
     pub cleanup_interval_secs: Option<u64>,
+    pub max_concurrent_per_account: Option<usize>,
+    pub account_cooldown_secs: Option<u64>,
+    pub session_cache_ttl_secs: Option<u64>,
+    pub queue_workers: Option<usize>,
+    pub max_queue_depth: Option<usize>,
+    pub proxy_url: Option<String>,
 }
 
 fn validate_muse_config_payload(payload: &UpdateMuseConfigPayload) -> Result<(), &'static str> {
@@ -66,7 +72,36 @@ fn validate_muse_config_payload(payload: &UpdateMuseConfigPayload) -> Result<(),
             return Err("approval_mode must be one of: 'off', 'observe', 'on'");
         }
     }
+    if let Some(max_c) = payload.max_concurrent_per_account {
+        if max_c == 0 {
+            return Err("max_concurrent_per_account must be greater than 0");
+        }
+    }
+    if let Some(cd) = payload.account_cooldown_secs {
+        if cd == 0 {
+            return Err("account_cooldown_secs must be greater than 0");
+        }
+    }
+    if let Some(workers) = payload.queue_workers {
+        if workers == 0 {
+            return Err("queue_workers must be greater than 0");
+        }
+    }
+    if let Some(depth) = payload.max_queue_depth {
+        if depth == 0 {
+            return Err("max_queue_depth must be greater than 0");
+        }
+    }
     Ok(())
+}
+
+pub(super) fn is_muse_configured(
+    config: &Config,
+    pool: &crate::providers::museai::accounts::MuseAccountPool,
+) -> bool {
+    !config.museai_cookie.is_empty()
+        || !config.museai_access_token.is_empty()
+        || pool.has_enabled_accounts()
 }
 
 fn update_non_empty_string(target: &mut String, val: Option<String>) {
@@ -149,6 +184,12 @@ fn apply_muse_payload(conf: &mut Config, payload: UpdateMuseConfigPayload) {
         auto_cleanup_threads,
         thread_retention_secs,
         cleanup_interval_secs,
+        max_concurrent_per_account,
+        account_cooldown_secs,
+        session_cache_ttl_secs,
+        queue_workers,
+        max_queue_depth,
+        proxy_url,
     } = payload;
 
     update_non_empty_string(&mut conf.museai_base_url, base_url);
@@ -158,6 +199,24 @@ fn apply_muse_payload(conf: &mut Config, payload: UpdateMuseConfigPayload) {
     update_non_empty_string(&mut conf.museai_notary_token, notary_token);
     update_non_empty_string(&mut conf.museai_cookie, cookie);
     update_non_empty_string(&mut conf.default_video_prompt, default_video_prompt);
+    if let Some(proxy) = proxy_url {
+        conf.museai_proxy_url = proxy.trim().to_string();
+    }
+    if let Some(max_c) = max_concurrent_per_account.filter(|&n| n > 0) {
+        conf.museai_max_concurrent_per_account = max_c;
+    }
+    if let Some(cd) = account_cooldown_secs.filter(|&n| n > 0) {
+        conf.museai_account_cooldown_secs = cd;
+    }
+    if let Some(ttl) = session_cache_ttl_secs {
+        conf.museai_session_cache_ttl_secs = ttl;
+    }
+    if let Some(workers) = queue_workers.filter(|&n| n > 0) {
+        conf.museai_queue_workers = workers;
+    }
+    if let Some(depth) = max_queue_depth.filter(|&n| n > 0) {
+        conf.museai_max_queue_depth = depth;
+    }
 
     if let Some(cleanup) = auto_cleanup_threads {
         conf.museai_auto_cleanup_threads = cleanup;
@@ -206,7 +265,17 @@ pub fn handle_update_muse_config(
         apply_muse_payload(&mut conf, payload);
     }
 
-    let _ = store.save_to_persistent_file();
+    store.sync_default_muse_account_from_config();
+    if let Err(err) = store.save_to_persistent_file() {
+        return write_error(
+            client,
+            500,
+            "Internal Server Error",
+            &format!(
+                "Muse AI runtime configuration updated and remains in effect, but failed to save persistent config file: {err}"
+            ),
+        );
+    }
 
     let snapshot = store.snapshot();
     let resp = serde_json::json!({
@@ -216,7 +285,7 @@ pub fn handle_update_muse_config(
             "base_url": snapshot.museai_base_url,
             "ws_url": snapshot.museai_ws_url,
             "vm_id": snapshot.museai_vm_id,
-            "configured": !snapshot.museai_cookie.is_empty() || !snapshot.museai_access_token.is_empty(),
+            "configured": is_muse_configured(&snapshot, &store.muse_pool()),
             "masked_cookie": mask_key(&snapshot.museai_cookie),
             "masked_access_token": mask_key(&snapshot.museai_access_token),
             "masked_notary_token": mask_key(&snapshot.museai_notary_token),

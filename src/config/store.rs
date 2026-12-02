@@ -1,11 +1,13 @@
 //! Thread-safe runtime application state and configuration store.
 
+use super::hydration::{build_jev_account_pool, build_module_registry, build_muse_account_pool};
 use super::persistent::{load_persistent_config, save_persistent_config, PersistentConfig};
 use super::types::Config;
+use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, RwLock, RwLockWriteGuard};
 use std::time::Instant;
 
 const ADDON_RESCAN_COOLDOWN_MS: u64 = 5_000;
@@ -31,6 +33,11 @@ pub struct ConfigStore {
     pub env_file: PathBuf,
     pub config_file: PathBuf,
     pub jev_pool: Arc<crate::providers::jev::accounts::JevAccountPool>,
+    pub muse_pool: Arc<crate::providers::museai::accounts::MuseAccountPool>,
+    pub muse_queue: Arc<crate::providers::museai::queue::MuseJobQueue>,
+    muse_sync_lock: Arc<Mutex<()>>,
+    pending_muse_removals: Arc<Mutex<HashMap<String, u64>>>,
+    next_removal_gen: Arc<AtomicU64>,
     admission: Arc<crate::runtime::admission::AdmissionController>,
     pub module_registry: Arc<RwLock<crate::gateway::modules::ModuleRegistry>>,
     pub storage: Arc<dyn crate::storage::StorageRepository>,
@@ -121,6 +128,13 @@ impl ConfigStore {
     ) -> Self {
         let persistent = load_persistent_config(&config_file);
         let pool = build_jev_account_pool(&config, persistent.as_ref());
+        let muse_pool = build_muse_account_pool(&config, persistent.as_ref(), storage.as_ref());
+        let muse_queue = Arc::new(
+            crate::providers::museai::queue::MuseJobQueue::new_recoverable(
+                config.museai_queue_workers,
+                config.museai_max_queue_depth,
+            ),
+        );
         let state_dir = crate::gateway::installer::get_state_dir();
         let reg = build_module_registry(storage.as_ref(), &state_dir, persistent.as_ref());
 
@@ -129,6 +143,11 @@ impl ConfigStore {
             env_file,
             config_file,
             jev_pool: pool,
+            muse_pool,
+            muse_queue,
+            muse_sync_lock: Arc::new(Mutex::new(())),
+            pending_muse_removals: Arc::new(Mutex::new(HashMap::new())),
+            next_removal_gen: Arc::new(AtomicU64::new(1)),
             admission: Arc::new(crate::runtime::admission::AdmissionController::new(
                 max_connections,
                 max_in_flight_bytes,
@@ -190,14 +209,213 @@ impl ConfigStore {
     }
 
     pub fn snapshot(&self) -> Arc<Config> {
-        self.inner
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.inner.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn jev_pool(&self) -> Arc<crate::providers::jev::accounts::JevAccountPool> {
         self.jev_pool.clone()
+    }
+
+    pub fn muse_pool(&self) -> Arc<crate::providers::museai::accounts::MuseAccountPool> {
+        self.muse_pool.clone()
+    }
+
+    pub fn muse_queue(&self) -> Arc<crate::providers::museai::queue::MuseJobQueue> {
+        self.muse_queue.clone()
+    }
+
+    pub fn add_muse_accounts(
+        &self,
+        accounts: Vec<crate::providers::museai::accounts::MuseAccount>,
+    ) -> usize {
+        let _sync_guard = self
+            .muse_sync_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let added = self.upsert_muse_accounts_and_clear_pending_locked(accounts);
+        if let Err(err) = self.try_sync_muse_accounts_locked() {
+            eprintln!("warning: failed to persist Muse accounts to storage: {err}");
+        }
+        added
+    }
+
+    /// Upserts accounts and performs a single durable persistence pass across SQLite and config JSON.
+    pub fn add_muse_accounts_persisted(
+        &self,
+        accounts: Vec<crate::providers::museai::accounts::MuseAccount>,
+    ) -> Result<usize, String> {
+        let _sync_guard = self
+            .muse_sync_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let added = self.upsert_muse_accounts_and_clear_pending_locked(accounts);
+        self.persist_muse_pool_changes_locked().map(|()| added)
+    }
+
+    fn upsert_muse_accounts_and_clear_pending_locked(
+        &self,
+        accounts: Vec<crate::providers::museai::accounts::MuseAccount>,
+    ) -> usize {
+        let added = self.muse_pool.upsert_accounts(accounts);
+        if let Ok(mut pending) = self.pending_muse_removals.lock() {
+            for acc in self.muse_pool.accounts() {
+                pending.remove(&acc.id);
+            }
+        }
+        added
+    }
+
+    pub fn remove_muse_account(&self, account_id: &str) -> bool {
+        let _sync_guard = self
+            .muse_sync_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let removed = self.muse_pool.remove_account(account_id);
+        if removed {
+            if let Err(err) = self.try_sync_muse_accounts_locked() {
+                eprintln!("warning: failed to persist Muse accounts to storage: {err}");
+            }
+        }
+        removed
+    }
+
+    /// Removes an account in memory and retries pending removal persistence cleanly if a prior save failed.
+    pub fn remove_muse_account_persisted(&self, account_id: &str) -> Result<bool, String> {
+        let _sync_guard = self
+            .muse_sync_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let removed = self.muse_pool.remove_account(account_id);
+        let claim_gen = if removed {
+            let gen_id = self.next_removal_gen.fetch_add(1, Ordering::Relaxed);
+            if let Ok(mut pending) = self.pending_muse_removals.lock() {
+                pending.insert(account_id.to_string(), gen_id);
+            }
+            gen_id
+        } else if let Ok(pending) = self.pending_muse_removals.lock() {
+            match pending.get(account_id).copied() {
+                Some(gen_id) => gen_id,
+                None => return Ok(false),
+            }
+        } else {
+            return Ok(false);
+        };
+        self.persist_muse_pool_changes_locked()?;
+        if let Ok(mut pending) = self.pending_muse_removals.lock() {
+            if pending.get(account_id).copied() == Some(claim_gen) {
+                pending.remove(account_id);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Toggles account enabled state and persists once cleanly.
+    pub fn set_muse_account_enabled_persisted(
+        &self,
+        account_id: &str,
+        enabled: bool,
+    ) -> Result<bool, String> {
+        let _sync_guard = self
+            .muse_sync_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.muse_pool.set_account_enabled(account_id, enabled) {
+            return Ok(false);
+        }
+        self.persist_muse_pool_changes_locked().map(|()| true)
+    }
+
+    pub fn sync_default_muse_account_from_config(&self) {
+        let _sync_guard = self
+            .muse_sync_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let snapshot = self.snapshot();
+        self.muse_pool.upsert_default_from_config(&snapshot);
+        if let Err(err) = self.try_sync_muse_accounts_locked() {
+            eprintln!("warning: failed to persist Muse accounts to storage: {err}");
+        }
+    }
+
+    pub fn sync_muse_accounts_to_config_and_storage(&self) {
+        if let Err(err) = self.try_sync_muse_accounts_to_config_and_storage() {
+            eprintln!("warning: failed to persist Muse accounts to storage: {err}");
+        }
+    }
+
+    pub fn try_sync_muse_accounts_to_config_and_storage(
+        &self,
+    ) -> Result<(), crate::storage::StorageError> {
+        let _sync_guard = self
+            .muse_sync_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.try_sync_muse_accounts_locked()
+    }
+
+    fn try_sync_muse_accounts_locked(&self) -> Result<(), crate::storage::StorageError> {
+        let accounts = self.muse_pool.accounts();
+        {
+            let mut conf = self.write_guard();
+            conf.museai_accounts = accounts.clone();
+            self.muse_pool.update_limits(
+                conf.museai_max_concurrent_per_account,
+                conf.museai_account_cooldown_secs,
+                conf.museai_session_cache_ttl_secs,
+            );
+            self.muse_queue
+                .update_limits(conf.museai_queue_workers, conf.museai_max_queue_depth);
+        }
+        let stored: Vec<crate::storage::StoredAccount> = accounts
+            .iter()
+            .filter_map(|acc| {
+                serde_json::to_string(acc)
+                    .ok()
+                    .map(|json| crate::storage::StoredAccount {
+                        id: acc.id.clone(),
+                        provider: "muse".to_string(),
+                        key: json,
+                        label: Some(acc.label.clone()),
+                        is_active: acc.enabled,
+                    })
+            })
+            .collect();
+        self.storage.save_accounts_for_provider("muse", &stored)
+    }
+
+    pub fn persist_muse_pool_changes(&self) -> Result<(), String> {
+        let _sync_guard = self
+            .muse_sync_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.persist_muse_pool_changes_locked()
+    }
+
+    fn persist_muse_pool_changes_locked(&self) -> Result<(), String> {
+        let storage_res = self.try_sync_muse_accounts_locked();
+        let file_res = self.write_persistent_config_file();
+        let sqlite_durable = self.storage.sqlite_db_path().is_some();
+        match (storage_res, file_res) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Ok(()), Err(file_err)) if sqlite_durable => {
+                eprintln!(
+                    "warning: failed to persist Muse accounts config file (SQLite storage saved): {file_err}"
+                );
+                Ok(())
+            }
+            (Ok(()), Err(file_err)) => Err(format!(
+                "Runtime Muse account mutation already occurred and was not rolled back, but SQLite storage is in-memory and config file persistence failed ({file_err})"
+            )),
+            (Err(storage_err), Ok(())) => {
+                eprintln!(
+                    "warning: failed to persist Muse accounts to SQLite storage (config file saved): {storage_err}"
+                );
+                Ok(())
+            }
+            (Err(storage_err), Err(file_err)) => Err(format!(
+                "Runtime Muse account mutation already occurred and was not rolled back, but both SQLite storage ({storage_err}) and config file ({file_err}) persistence failed"
+            )),
+        }
     }
 
     pub fn admission(&self) -> Arc<crate::runtime::admission::AdmissionController> {
@@ -246,9 +464,21 @@ impl ConfigStore {
     }
 
     pub fn save_to_persistent_file(&self) -> std::io::Result<()> {
+        let _sync_guard = self
+            .muse_sync_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Err(err) = self.try_sync_muse_accounts_locked() {
+            eprintln!("warning: failed to persist Muse accounts to storage: {err}");
+        }
+        self.write_persistent_config_file()
+    }
+
+    fn write_persistent_config_file(&self) -> std::io::Result<()> {
         let mut persistent = PersistentConfig::from_config(&self.snapshot());
         persistent.jev_accounts = Some(self.jev_pool.accounts());
         persistent.jev_openrouter_accounts = Some(self.jev_pool.openrouter_accounts());
+        persistent.museai_accounts = Some(self.muse_pool.accounts());
         let reg = self
             .module_registry
             .read()
@@ -267,177 +497,4 @@ impl ConfigStore {
         drop(reg);
         save_persistent_config(&self.config_file, &persistent)
     }
-}
-
-fn resolve_base_accounts(
-    config: &Config,
-    persistent: Option<&PersistentConfig>,
-) -> Vec<crate::providers::jev::accounts::JevAccount> {
-    if !config.jev_labeled_accounts.is_empty() {
-        config.jev_labeled_accounts.clone()
-    } else {
-        persistent
-            .and_then(|p| p.jev_accounts.clone())
-            .unwrap_or_default()
-    }
-}
-
-fn resolve_openrouter_accounts(
-    config: &Config,
-    persistent: Option<&PersistentConfig>,
-) -> Vec<crate::providers::jev::accounts::OpenRouterAccount> {
-    let mut accounts = if !config.jev_openrouter_accounts.is_empty() {
-        config.jev_openrouter_accounts.clone()
-    } else {
-        persistent
-            .and_then(|p| p.jev_openrouter_accounts.clone())
-            .unwrap_or_default()
-    };
-
-    let cfg_api_key = config.jev_openrouter_api_key.trim();
-    if !cfg_api_key.is_empty() && !accounts.iter().any(|a| a.credential() == cfg_api_key) {
-        accounts.push(crate::providers::jev::accounts::OpenRouterAccount {
-            cookie: String::new(),
-            api_key: cfg_api_key.to_string(),
-            label: "openrouter-api-key".to_string(),
-        });
-    }
-
-    let cfg_cookie = config.jev_openrouter_cookie.trim();
-    if !cfg_cookie.is_empty() && !accounts.iter().any(|a| a.credential() == cfg_cookie) {
-        accounts.push(crate::providers::jev::accounts::OpenRouterAccount {
-            cookie: cfg_cookie.to_string(),
-            api_key: String::new(),
-            label: "openrouter-cookie".to_string(),
-        });
-    }
-
-    accounts
-}
-
-fn build_jev_account_pool(
-    config: &Config,
-    persistent: Option<&PersistentConfig>,
-) -> Arc<crate::providers::jev::accounts::JevAccountPool> {
-    let base_accounts = resolve_base_accounts(config, persistent);
-    let base_or_accounts = resolve_openrouter_accounts(config, persistent);
-    let pool = Arc::new(
-        crate::providers::jev::accounts::JevAccountPool::new_with_all(
-            base_accounts,
-            base_or_accounts,
-            config.jev_credit_cooldown_secs,
-        ),
-    );
-    pool.add_keys(&config.jev_api_keys);
-    pool
-}
-
-fn apply_stored_module_statuses(
-    reg: &mut crate::gateway::modules::ModuleRegistry,
-    stored_modules: &[crate::storage::StoredModule],
-) {
-    for sm in stored_modules {
-        let status = if sm.enabled {
-            crate::gateway::modules::ModuleStatus::Enabled
-        } else {
-            crate::gateway::modules::ModuleStatus::Disabled
-        };
-        let _ = reg.set_module_status(&sm.manifest.id, status);
-    }
-}
-
-fn hydrate_stored_modules(
-    reg: &mut crate::gateway::modules::ModuleRegistry,
-    stored_modules: &[crate::storage::StoredModule],
-    storage: Option<&dyn crate::storage::StorageRepository>,
-) {
-    for sm in stored_modules {
-        if let Err(e) = reg.register_personal_module(sm.manifest.clone()) {
-            eprintln!(
-                "warning: skipping stored personal module '{}': {e}",
-                sm.manifest.id
-            );
-        } else {
-            let status = if sm.enabled {
-                crate::gateway::modules::ModuleStatus::Enabled
-            } else {
-                crate::gateway::modules::ModuleStatus::Disabled
-            };
-            let _ = reg.set_module_status(&sm.manifest.id, status);
-
-            if let Some(storage) = storage {
-                if let Some(ref db_schema) = sm.manifest.database {
-                    for tbl in &db_schema.tables {
-                        let _ = storage.ensure_module_table(&sm.manifest.id, tbl);
-                    }
-                }
-                if let Some(updated_manifest) = reg.get_personal_manifest(&sm.manifest.id) {
-                    let docs_changed = updated_manifest.doc_url != sm.manifest.doc_url
-                        || updated_manifest.doc_content != sm.manifest.doc_content;
-                    if docs_changed {
-                        let _ = storage.save_module_with_status(updated_manifest, sm.enabled);
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn apply_persistent_fallback(
-    reg: &mut crate::gateway::modules::ModuleRegistry,
-    persistent: &PersistentConfig,
-    stored_modules: &[crate::storage::StoredModule],
-) {
-    if let Some(ref personal) = persistent.personal_modules {
-        for manifest in personal {
-            if reg.get_module(&manifest.id).is_none() {
-                if let Err(e) = reg.register_personal_module(manifest.clone()) {
-                    eprintln!(
-                        "warning: skipping persisted personal module '{}': {e}",
-                        manifest.id
-                    );
-                }
-            }
-        }
-    }
-    if let Some(ref enabled_map) = persistent.enabled_modules {
-        reg.apply_enablement_map(enabled_map);
-    }
-    // Re-apply SQLite stored module status to ensure SQLite remains authoritative for personal modules
-    apply_stored_module_statuses(reg, stored_modules);
-
-    if let Some(ref pos_map) = persistent.module_positions {
-        reg.apply_module_positions(pos_map);
-    }
-    if let Some(ref cfg_map) = persistent.module_configs {
-        reg.apply_module_configs(cfg_map);
-    }
-}
-
-fn build_module_registry(
-    storage: &dyn crate::storage::StorageRepository,
-    state_dir: &std::path::Path,
-    persistent: Option<&PersistentConfig>,
-) -> crate::gateway::modules::ModuleRegistry {
-    let mut reg = crate::gateway::modules::ModuleRegistry::new();
-    let uninstalled = storage.get_uninstalled_modules().unwrap_or_default();
-    reg.set_uninstalled(uninstalled);
-    let stored_modules = storage.get_stored_modules().unwrap_or_default();
-
-    // 1. Authoritative hydration from SQLite modules table
-    hydrate_stored_modules(&mut reg, &stored_modules, Some(storage));
-
-    // 2. Discover modules on disk (addons, modules dir)
-    let discovered = crate::gateway::installer::scan_and_register_modules(&mut reg, state_dir);
-    for manifest in &discovered {
-        let _ = storage.save_module_with_status(manifest, true);
-    }
-
-    // 3. Fallback / supplementary configurations from persistent config (positions, configs, built-in enablement)
-    if let Some(persistent) = persistent {
-        apply_persistent_fallback(&mut reg, persistent, &stored_modules);
-    }
-
-    reg.backfill_all_module_documentation();
-    reg
 }

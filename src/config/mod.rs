@@ -2,6 +2,7 @@
 //! environment resolution, persistence synchronization, and runtime store.
 
 pub mod env;
+mod hydration;
 pub mod persistent;
 pub mod store;
 pub mod types;

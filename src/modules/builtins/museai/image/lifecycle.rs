@@ -1,5 +1,6 @@
 //! Muse image generation job persistence and state tracking.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -9,6 +10,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub fn image_job_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn abandoned_image_reservations() -> &'static Mutex<HashSet<String>> {
+    static ABANDONED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    ABANDONED.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn image_submission_index() -> &'static crate::providers::museai::media::SubmissionKeyIndex {
+    static INDEX: OnceLock<crate::providers::museai::media::SubmissionKeyIndex> = OnceLock::new();
+    INDEX.get_or_init(crate::providers::museai::media::SubmissionKeyIndex::new)
 }
 
 fn now_secs() -> u64 {
@@ -29,6 +40,8 @@ pub struct ImageJobRecord {
     pub aspect_ratio: String,
     #[serde(default)]
     pub thread_id: Option<String>,
+    #[serde(default)]
+    pub requested_thread_id: Option<String>,
     pub created_at: u64,
     pub last_activity_at: u64,
     pub status: String,
@@ -79,7 +92,16 @@ pub fn save_image_job(record: &ImageJobRecord) -> io::Result<()> {
     let json = serde_json::to_string_pretty(record)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     fs::write(&temp_path, json)?;
-    fs::rename(temp_path, path)?;
+    fs::rename(temp_path, &path)?;
+    if let Some(dir) = path.parent() {
+        let priority = crate::providers::museai::media::submission_status_priority(&record.status);
+        image_submission_index().insert_with_priority(
+            dir,
+            record.submission_key.as_deref(),
+            &record.job_id,
+            priority,
+        );
+    }
     Ok(())
 }
 
@@ -93,21 +115,15 @@ pub fn load_image_job(job_id: &str) -> io::Result<ImageJobRecord> {
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
-fn find_image_job_by_submission_key(dir: &Path, sub_key: &str) -> Option<ImageJobRecord> {
-    let entries = fs::read_dir(dir).ok()?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(std::ffi::OsStr::to_str) == Some("json") {
-            if let Ok(content) = fs::read_to_string(&path) {
-                if let Ok(existing) = serde_json::from_str::<ImageJobRecord>(&content) {
-                    if existing.submission_key.as_deref() == Some(sub_key) {
-                        return Some(existing);
-                    }
-                }
-            }
-        }
-    }
-    None
+fn seed_image_submission_keys_checked(
+    dir: &Path,
+) -> io::Result<crate::providers::museai::media::ScanSeedResult> {
+    crate::providers::museai::media::scan_dir_submission_keys_checked(dir, |content| {
+        let existing = serde_json::from_str::<ImageJobRecord>(content).map_err(|_| ())?;
+        let priority =
+            crate::providers::museai::media::submission_status_priority(&existing.status);
+        Ok(Some((existing.submission_key, existing.job_id, priority)))
+    })
 }
 
 pub fn reserve_image_job(record: &ImageJobRecord) -> io::Result<Option<ImageJobRecord>> {
@@ -115,12 +131,72 @@ pub fn reserve_image_job(record: &ImageJobRecord) -> io::Result<Option<ImageJobR
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-    if let Some(ref sub_key) = record.submission_key {
-        if !sub_key.is_empty() {
-            let dir = ensure_image_state_dir()?;
-            if let Some(existing) = find_image_job_by_submission_key(&dir, sub_key) {
-                return Ok(Some(existing));
+    if let Some(sub_key) =
+        crate::providers::museai::media::normalize_submission_key(record.submission_key.as_deref())
+    {
+        let dir = ensure_image_state_dir()?;
+        let mut seen_stale = std::collections::HashSet::new();
+        let mut deferred_read_err: Option<io::Error> = None;
+        while let Some(existing_id) = image_submission_index().lookup_or_seed_excluding(
+            &dir,
+            sub_key,
+            &seen_stale,
+            seed_image_submission_keys_checked,
+        )? {
+            let path = image_job_file_path(&existing_id)?;
+            let existing_opt = match fs::read_to_string(&path) {
+                Ok(data) => match serde_json::from_str::<ImageJobRecord>(&data) {
+                    Ok(existing) => Some(existing),
+                    Err(err) => {
+                        crate::runtime::logger::log_message(
+                            "WARN",
+                            "museai_image",
+                            &format!("Ignoring undecodable indexed image job {existing_id}: {err}"),
+                        );
+                        None
+                    }
+                },
+                Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+                Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+                    crate::runtime::logger::log_message(
+                        "WARN",
+                        "museai_image",
+                        &format!("Ignoring non-UTF-8 indexed image job {existing_id}: {err}"),
+                    );
+                    None
+                }
+                Err(err) => {
+                    crate::runtime::logger::log_message(
+                        "WARN",
+                        "museai_image",
+                        &format!(
+                            "Skipping transiently unreadable indexed image job {existing_id}: {err}"
+                        ),
+                    );
+                    if deferred_read_err.is_none() {
+                        deferred_read_err = Some(err);
+                    }
+                    if !seen_stale.insert(existing_id) {
+                        break;
+                    }
+                    continue;
+                }
+            };
+            if let Some(existing) = existing_opt {
+                if crate::providers::museai::media::normalize_submission_key(
+                    existing.submission_key.as_deref(),
+                ) == Some(sub_key)
+                {
+                    return Ok(Some(existing));
+                }
             }
+            image_submission_index().remove_if_job_id(&dir, Some(sub_key), &existing_id);
+            if !seen_stale.insert(existing_id) {
+                break;
+            }
+        }
+        if let Some(err) = deferred_read_err {
+            return Err(err);
         }
     }
 
@@ -132,6 +208,43 @@ pub fn reserve_image_job(record: &ImageJobRecord) -> io::Result<Option<ImageJobR
     Ok(None)
 }
 
+pub fn mark_image_reservation_abandoned(job_id: &str) {
+    let _guard = image_job_lock()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Ok(path) = image_job_file_path(job_id) {
+        let existing_key = fs::read_to_string(&path)
+            .ok()
+            .and_then(|d| serde_json::from_str::<ImageJobRecord>(&d).ok())
+            .and_then(|r| r.submission_key);
+        if fs::remove_file(&path).is_ok() {
+            if let Some(dir) = path.parent() {
+                image_submission_index().remove_if_job_id(dir, existing_key.as_deref(), job_id);
+            }
+            return;
+        }
+    }
+    let mut set = abandoned_image_reservations()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    set.insert(job_id.to_string());
+}
+
+pub fn is_image_reservation_abandoned(job_id: &str) -> bool {
+    abandoned_image_reservations()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(job_id)
+}
+
+#[doc(hidden)]
+pub fn mark_image_abandoned_marker_only_for_test(job_id: &str) {
+    abandoned_image_reservations()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(job_id.to_string());
+}
+
 pub fn update_image_job(
     job_id: &str,
     status: &str,
@@ -139,6 +252,28 @@ pub fn update_image_job(
     error: Option<&str>,
 ) -> io::Result<()> {
     update_image_job_with_thread(job_id, status, image_url, None, error)
+}
+
+pub fn try_claim_retryable_image_job(job_id: &str) -> io::Result<Option<ImageJobRecord>> {
+    let _guard = image_job_lock()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut record = load_image_job(job_id)?;
+    let is_abandoned = is_image_reservation_abandoned(job_id);
+    if record.status != "approval_required" && record.status != "failed" && !is_abandoned {
+        return Ok(Some(record));
+    }
+    record.status = "submitting".to_string();
+    record.error = None;
+    record.last_activity_at = now_secs();
+    save_image_job(&record)?;
+    if is_abandoned {
+        abandoned_image_reservations()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(job_id);
+    }
+    Ok(None)
 }
 
 pub fn update_image_job_with_thread(

@@ -129,11 +129,7 @@ fn is_dir_significantly_newer(
 
 /// Verifies whether a precompiled binary shipped in a freshly cloned/extracted repository
 /// executes cleanly on this host and reports the exact package version declared in `Cargo.toml`.
-pub fn is_prebuilt_binary_version_match(
-    dir: &Path,
-    cargo_toml: &Path,
-    binary_path: &Path,
-) -> bool {
+pub fn is_prebuilt_binary_version_match(dir: &Path, cargo_toml: &Path, binary_path: &Path) -> bool {
     if !binary_path.is_file() {
         return false;
     }
@@ -435,10 +431,8 @@ version = "0.1.0"
     #[test]
     #[cfg(unix)]
     fn test_prebuilt_binary_version_match_skips_redundant_rebuild() {
-        let temp = std::env::temp_dir().join(format!(
-            "test_prebuilt_match_{}",
-            uuid::Uuid::new_v4()
-        ));
+        let temp =
+            std::env::temp_dir().join(format!("test_prebuilt_match_{}", uuid::Uuid::new_v4()));
         let src_dir = temp.join("src");
         fs::create_dir_all(&src_dir).unwrap();
 

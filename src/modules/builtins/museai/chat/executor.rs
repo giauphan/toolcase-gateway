@@ -1,25 +1,31 @@
+use super::media_sync::{
+    await_media_artifact, cache_vm_media, handle_thread_cleanup, MediaKind, ThreadCleanupContext,
+};
 use super::{
     build_muse_chat_request_with_items, debug_log, explicit_video_refusal,
-    extract_attachment_items, extract_continuation_prompt, extract_thread_id, extract_user_prompt,
-    extract_video_url_from_stream, MuseChatStream,
+    extract_attachment_items, MuseChatStream,
 };
 use crate::config::Config;
 use crate::providers::museai::media::ArtifactWait;
 use crate::providers::museai::noise::{MuseNoiseSession, NOISE_PATTERN_XX};
 use crate::providers::museai::protocol::{Header, ServiceFrameKind, SERVICE_DAEMON};
-use crate::providers::museai::session::{bootstrap_museai_config, build_museai_ws_url};
+use crate::providers::museai::session::build_museai_ws_url;
 use crate::providers::museai::transport::MuseWebSocket;
 use std::io;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
-pub const MUSE_POST_COMPLETION_WAIT_SECS: u64 = 300;
-pub const MUSE_POST_COMPLETION_IMAGE_WAIT_SECS: u64 = 180;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MediaKind {
-    Video,
-    Image,
+pub fn request_museai_chat_completion(
+    request_body: &[u8],
+    config: &Config,
+    artifact_wait: ArtifactWait,
+) -> io::Result<String> {
+    super::pool_dispatch::request_museai_chat_completion_with_pool(
+        request_body,
+        config,
+        artifact_wait,
+        None,
+    )
 }
 
 fn init_noise_session(
@@ -148,7 +154,11 @@ fn drive_chat_stream(
     Ok((thread_id, full_assistant_text, active_stream_id))
 }
 
-fn attach_scoped_approval_handler(stream: &mut MuseChatStream, config: &Config, session_id: &str) {
+pub(super) fn attach_scoped_approval_handler(
+    stream: &mut MuseChatStream,
+    config: &Config,
+    session_id: &str,
+) {
     if config.muse_approval.mode == crate::config::MuseApprovalMode::ScopedAuto {
         let mut coordinator =
             crate::providers::museai::approval::ApprovalCoordinator::new(config, session_id);
@@ -167,175 +177,15 @@ fn attach_scoped_approval_handler(stream: &mut MuseChatStream, config: &Config, 
     }
 }
 
-fn await_media_artifact(
-    socket: &mut MuseWebSocket,
-    session: &mut MuseNoiseSession,
-    config: &Config,
-    thread_id: &str,
-    kind: MediaKind,
-) -> io::Result<Option<String>> {
-    let budget_secs = match kind {
-        MediaKind::Video => MUSE_POST_COMPLETION_WAIT_SECS,
-        MediaKind::Image => MUSE_POST_COMPLETION_IMAGE_WAIT_SECS,
-    };
-    let deadline = std::time::Instant::now() + Duration::from_secs(budget_secs);
-    let mut presentation_stream = MuseChatStream {
-        session_id: Some(thread_id.to_string()),
-        ..Default::default()
-    };
-    attach_scoped_approval_handler(&mut presentation_stream, config, thread_id);
-    while std::time::Instant::now() < deadline {
-        match socket.read_encrypted_service_frame(session) {
-            Ok(frame) => {
-                let (bytes, ended) = match frame.kind {
-                    ServiceFrameKind::Response { body, end_body, .. } => (body, end_body),
-                    ServiceFrameKind::BodyChunk { data, end_body } => (data, end_body),
-                    ServiceFrameKind::Reset { .. } => break,
-                };
-                presentation_stream.push(&bytes, ended)?;
-                let extracted = match kind {
-                    MediaKind::Video => extract_video_url_from_stream(&presentation_stream),
-                    MediaKind::Image => {
-                        let url = crate::providers::museai::image::extract_image_url_from_text(
-                            &presentation_stream.text,
-                        );
-                        (!url.is_empty()).then_some(url)
-                    }
-                };
-                if let Some(extracted) = extracted {
-                    debug_log("Deferred media artifact URL received");
-                    return Ok(Some(extracted));
-                }
-            }
-            Err(e) => {
-                debug_log(&format!("Deferred media URL read error: {e}"));
-                break;
-            }
-        }
-    }
-    Ok(None)
-}
-
-fn cache_vm_media(
-    socket: &mut MuseWebSocket,
-    session: &mut MuseNoiseSession,
-    raw_url: &str,
-    stream_id: u64,
-    job_id_hint: Option<&str>,
-    is_image: bool,
-) {
-    if !crate::providers::museai::video::is_vm_media_url(raw_url) {
-        return;
-    }
-    let Some(vm_path) = crate::providers::museai::media::extract_vm_media_path(raw_url) else {
-        return;
-    };
-    let kind = if is_image { "image" } else { "video" };
-    crate::runtime::logger::log_message(
-        "INFO",
-        "museai_chat",
-        &format!("Fetching internal VM {kind} media over Noise: {vm_path}"),
-    );
-    match crate::providers::museai::video::fetch_vm_media_over_noise(
-        socket, session, stream_id, &vm_path,
-    ) {
-        Ok(media_bytes) => {
-            crate::runtime::logger::log_message(
-                "INFO",
-                "museai_chat",
-                &format!(
-                    "Fetched and cached {} bytes of VM {kind} media",
-                    media_bytes.len()
-                ),
-            );
-            if let Some(jid) = job_id_hint {
-                if is_image {
-                    let ext = crate::providers::museai::image::guess_extension(&vm_path);
-                    let _ =
-                        crate::providers::museai::image::save_image_media(jid, &media_bytes, ext);
-                } else {
-                    let _ = crate::providers::museai::video::save_video_media(jid, &media_bytes);
-                }
-            }
-        }
-        Err(e) => {
-            crate::runtime::logger::log_message(
-                "ERROR",
-                "museai_chat",
-                &format!("Failed to fetch VM {kind} media over Noise: {e}"),
-            );
-        }
-    }
-}
-
-fn handle_thread_cleanup(
-    socket: &mut MuseWebSocket,
-    session: &mut MuseNoiseSession,
-    config: &Config,
-    thread_id: &str,
-    base_origin: &str,
-    stream_id: u64,
-    headers: &[Header],
-) {
-    if !config.museai_auto_cleanup_threads || thread_id.is_empty() {
-        return;
-    }
-    if config.museai_thread_retention_secs == 0 {
-        let delete_payload = serde_json::json!({
-            "method": "/api/session/delete",
-            "session_id": thread_id,
-            "id": thread_id,
-        });
-        if let Ok(bytes) = serde_json::to_vec(&delete_payload) {
-            let _ = socket.send_encrypted_service_request(
-                session,
-                SERVICE_DAEMON,
-                stream_id,
-                "POST",
-                "/api/session/delete",
-                headers,
-                &bytes,
-            );
-        }
-        crate::providers::museai::unregister_thread(thread_id);
-        crate::runtime::logger::log_message(
-            "INFO",
-            "museai_chat",
-            &format!("Purged ephemeral thread {thread_id} directly on CVM connection"),
-        );
-    } else {
-        crate::runtime::logger::log_message(
-            "INFO",
-            "museai_chat",
-            &format!(
-                "Registered thread {} with retention TTL {}s",
-                thread_id, config.museai_thread_retention_secs
-            ),
-        );
-        crate::providers::museai::register_thread(
-            thread_id.to_string(),
-            base_origin.to_string(),
-            config.clone(),
-        );
-    }
-}
-
-pub fn request_museai_chat_completion(
+pub(super) fn execute_museai_chat_attempt(
     request_body: &[u8],
+    prompt: &str,
+    existing_thread_id: Option<String>,
+    job_id_hint: Option<&str>,
     config: &Config,
     artifact_wait: ArtifactWait,
+    account_id: Option<&str>,
 ) -> io::Result<String> {
-    let existing_thread_id = extract_thread_id(request_body)?;
-    let prompt = if existing_thread_id.is_some() {
-        extract_continuation_prompt(request_body)?
-    } else {
-        extract_user_prompt(request_body)?
-    };
-    let job_id_hint = serde_json::from_slice::<serde_json::Value>(request_body)
-        .ok()
-        .and_then(|v| v.get("job_id").and_then(|j| j.as_str()).map(str::to_string));
-    let config = bootstrap_museai_config(config)?;
-
     let base_url = if config.museai_base_url.is_empty() {
         "https://muse.ai"
     } else {
@@ -343,7 +193,7 @@ pub fn request_museai_chat_completion(
     };
     let base_origin = base_url.trim_end_matches('/');
 
-    let (mut socket, mut session) = init_noise_session(&config, base_origin)?;
+    let (mut socket, mut session) = init_noise_session(config, base_origin)?;
 
     let raw_att_items = extract_attachment_items(request_body);
     let mut next_stream_id = 1;
@@ -363,7 +213,7 @@ pub fn request_museai_chat_completion(
     let headers = crate::providers::museai::protocol::standard_hatch_headers("text/event-stream");
 
     let chat_payload = build_muse_chat_request_with_items(
-        &prompt,
+        prompt,
         existing_thread_id.as_deref(),
         if prepared_items.is_empty() {
             None
@@ -390,12 +240,12 @@ pub fn request_museai_chat_completion(
         &payload_bytes,
     )?;
 
-    let stream = MuseChatStream::with_expected_turn(existing_thread_id, Some(prompt.clone()));
+    let stream = MuseChatStream::with_expected_turn(existing_thread_id, Some(prompt.to_string()));
     let (thread_id, mut full_assistant_text, active_stream_id) = drive_chat_stream(
         &mut socket,
         &mut session,
         stream,
-        &config,
+        config,
         &headers,
         stream_id,
     )?;
@@ -418,7 +268,7 @@ pub fn request_museai_chat_completion(
             if let Some(artifact) = await_media_artifact(
                 &mut socket,
                 &mut session,
-                &config,
+                config,
                 &thread_id,
                 MediaKind::Video,
             )? {
@@ -434,7 +284,7 @@ pub fn request_museai_chat_completion(
             if let Some(artifact) = await_media_artifact(
                 &mut socket,
                 &mut session,
-                &config,
+                config,
                 &thread_id,
                 MediaKind::Image,
             )? {
@@ -459,7 +309,7 @@ pub fn request_museai_chat_completion(
                 &mut session,
                 url,
                 next_action_stream_id,
-                job_id_hint.as_deref(),
+                job_id_hint,
                 is_image,
             );
             next_action_stream_id += 1;
@@ -474,11 +324,14 @@ pub fn request_museai_chat_completion(
     handle_thread_cleanup(
         &mut socket,
         &mut session,
-        &config,
-        &thread_id,
-        base_origin,
-        next_action_stream_id,
-        &headers,
+        &ThreadCleanupContext {
+            config,
+            thread_id: &thread_id,
+            base_origin,
+            stream_id: next_action_stream_id,
+            headers: &headers,
+            account_id,
+        },
     );
 
     if let Some(url) = &video_url {

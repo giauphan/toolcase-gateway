@@ -161,14 +161,24 @@ pub fn handle_save_provider_settings(
         || provider == "openroute"
         || provider == "openroute/jev"
         || provider == "openrouter/jev";
+    let is_muse = provider == "muse" || provider == "museai" || provider == "muse-ai";
 
-    if !is_direct_jev && !is_openrouter_key && !is_openrouter_cookie && !is_openrouter_general {
+    if !is_direct_jev
+        && !is_openrouter_key
+        && !is_openrouter_cookie
+        && !is_openrouter_general
+        && !is_muse
+    {
         return write_error(
             client,
             400,
             "Bad Request",
-            &format!("Unsupported provider '{provider}'. Supported providers: 'jev', 'openrouter-key', 'openrouter-cookie', 'openrouter'"),
+            &format!("Unsupported provider '{provider}'. Supported providers: 'jev', 'openrouter-key', 'openrouter-cookie', 'openrouter', 'muse'"),
         );
+    }
+
+    if is_muse {
+        return super::muse_accounts::handle_upsert_muse_accounts(client, body, store);
     }
 
     let entries = extract_account_entries(&payload, is_openrouter_cookie);

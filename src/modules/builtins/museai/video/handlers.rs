@@ -1,10 +1,15 @@
 //! HTTP route handlers for Muse AI Video generation, status polling, and content streaming.
 
 use crate::config::Config;
-use crate::providers::museai::video::submit_video;
+use crate::providers::museai::accounts::MuseAccountPool;
+use crate::providers::museai::queue::MuseJobQueue;
+use crate::providers::museai::video::{
+    create_video_with_pool, submit_video, submit_video_with_pool,
+};
 use crate::providers::museai::MuseApprovalRequired;
 use std::io::{self, Write};
 use std::net::TcpStream;
+use std::sync::Arc;
 
 fn is_truthy_flag(val: &str) -> bool {
     val.is_empty()
@@ -130,7 +135,7 @@ pub fn handle_create_video(
     config: &Config,
 ) -> io::Result<()> {
     let wait = is_sync_requested("", &[], request_body);
-    handle_create_video_internal(client, request_body, config, wait, None)
+    handle_create_video_internal(client, request_body, config, wait, None, None, None)
 }
 
 pub fn handle_create_video_request(
@@ -140,7 +145,19 @@ pub fn handle_create_video_request(
 ) -> io::Result<()> {
     let host = crate::http::header_value(&request.headers, "host");
     let wait = is_sync_requested(&request.path, &request.headers, &request.body);
-    handle_create_video_internal(client, &request.body, config, wait, host)
+    handle_create_video_internal(client, &request.body, config, wait, host, None, None)
+}
+
+pub fn handle_create_video_request_with_pool(
+    client: &mut TcpStream,
+    request: &crate::http::Request,
+    config: &Config,
+    pool: Option<Arc<MuseAccountPool>>,
+    queue: Option<&MuseJobQueue>,
+) -> io::Result<()> {
+    let host = crate::http::header_value(&request.headers, "host");
+    let wait = is_sync_requested(&request.path, &request.headers, &request.body);
+    handle_create_video_internal(client, &request.body, config, wait, host, pool, queue)
 }
 
 fn handle_create_video_internal(
@@ -149,13 +166,21 @@ fn handle_create_video_internal(
     config: &Config,
     wait: bool,
     host: Option<&str>,
+    pool: Option<Arc<MuseAccountPool>>,
+    queue: Option<&MuseJobQueue>,
 ) -> io::Result<()> {
     if wait {
         let _ = client.set_write_timeout(Some(std::time::Duration::from_secs(360)));
     }
 
     let result = if wait {
-        crate::providers::museai::video::create_video(request_body, config)
+        if pool.is_some() {
+            create_video_with_pool(request_body, config, pool)
+        } else {
+            crate::providers::museai::video::create_video(request_body, config)
+        }
+    } else if pool.is_some() || queue.is_some() {
+        submit_video_with_pool(request_body, config, pool, queue)
     } else {
         submit_video(request_body, config)
     };
@@ -330,89 +355,30 @@ pub fn handle_get_video_content(
         );
     }
 
-    let bytes = match crate::providers::museai::video::load_video_media(job_id) {
-        Ok(b) => b,
-        Err(e) => {
+    let path = crate::providers::museai::video::video_media_path(job_id);
+    let is_head = request.method.eq_ignore_ascii_case("head");
+    let range_header = crate::http::header_value(&request.headers, "range");
+    let disposition = format!("inline; filename=\"{job_id}.mp4\"");
+
+    if let Err(e) = crate::providers::museai::media::stream_media_file(
+        client,
+        &path,
+        "video/mp4",
+        &disposition,
+        range_header,
+        is_head,
+    ) {
+        if e.kind() == io::ErrorKind::NotFound {
             return crate::http::write_error(
                 client,
-                500,
-                "Internal Server Error",
-                &format!("failed to read video media: {e}"),
+                404,
+                "Not Found",
+                &format!("video content not found for job: {job_id}"),
             );
         }
-    };
-
-    let total_len = bytes.len();
-    let is_head = request.method.eq_ignore_ascii_case("head");
-
-    let range_header = request
-        .headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("range"))
-        .map(|(_, v)| v.as_str());
-
-    if let Some(range_val) = range_header {
-        if let Some(range_spec) = range_val.strip_prefix("bytes=") {
-            let mut parts = range_spec.split('-');
-            let start_str = parts.next().unwrap_or("").trim();
-            let end_str = parts.next().unwrap_or("").trim();
-
-            let (start, end) = if start_str.is_empty() {
-                let suffix_len: usize = end_str.parse().unwrap_or(0);
-                let start = total_len.saturating_sub(suffix_len);
-                (start, total_len.saturating_sub(1))
-            } else {
-                let start: usize = start_str.parse().unwrap_or(0);
-                let end = if end_str.is_empty() {
-                    total_len.saturating_sub(1)
-                } else {
-                    end_str
-                        .parse()
-                        .unwrap_or(total_len.saturating_sub(1))
-                        .min(total_len.saturating_sub(1))
-                };
-                (start, end)
-            };
-
-            if start <= end && start < total_len {
-                let slice = &bytes[start..=end];
-                let content_len = slice.len();
-                let header = format!(
-                    "HTTP/1.1 206 Partial Content\r\n\
-                     Content-Type: video/mp4\r\n\
-                     Content-Range: bytes {start}-{end}/{total_len}\r\n\
-                     Content-Length: {content_len}\r\n\
-                     Accept-Ranges: bytes\r\n\
-                     Access-Control-Allow-Origin: *\r\n\
-                     Access-Control-Allow-Headers: Range, Content-Type, Accept\r\n\
-                     Access-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges\r\n\
-                     Connection: close\r\n\r\n"
-                );
-                client.write_all(header.as_bytes())?;
-                if !is_head {
-                    client.write_all(slice)?;
-                }
-                return client.flush();
-            }
-        }
+        return Err(e);
     }
-
-    let header = format!(
-        "HTTP/1.1 200 OK\r\n\
-         Content-Type: video/mp4\r\n\
-         Content-Length: {total_len}\r\n\
-         Accept-Ranges: bytes\r\n\
-         Access-Control-Allow-Origin: *\r\n\
-         Access-Control-Allow-Headers: Range, Content-Type, Accept\r\n\
-         Access-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges\r\n\
-         Content-Disposition: inline; filename=\"{job_id}.mp4\"\r\n\
-         Connection: close\r\n\r\n"
-    );
-    client.write_all(header.as_bytes())?;
-    if !is_head {
-        client.write_all(&bytes)?;
-    }
-    client.flush()
+    Ok(())
 }
 
 fn write_video_job_lookup_error(client: &mut TcpStream, e: io::Error) -> io::Result<()> {

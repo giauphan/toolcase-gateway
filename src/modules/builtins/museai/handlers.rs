@@ -5,8 +5,9 @@ use std::io::{self, Write};
 use std::net::TcpStream;
 
 pub use super::video::{
-    handle_create_video, handle_create_video_request, handle_get_video, handle_get_video_content,
-    handle_get_video_request, handle_update_video_prompt, is_sync_requested,
+    handle_create_video, handle_create_video_request, handle_create_video_request_with_pool,
+    handle_get_video, handle_get_video_content, handle_get_video_request,
+    handle_update_video_prompt, is_sync_requested,
 };
 
 pub fn write_chat_completion(client: &mut TcpStream, response: &str) -> io::Result<()> {
@@ -19,10 +20,20 @@ pub fn handle_museai_chat_completions(
     request_body: &[u8],
     config: &Config,
 ) -> io::Result<()> {
-    match crate::providers::museai::chat::request_museai_chat_completion(
+    handle_museai_chat_completions_with_pool(client, request_body, config, None)
+}
+
+pub fn handle_museai_chat_completions_with_pool(
+    client: &mut TcpStream,
+    request_body: &[u8],
+    config: &Config,
+    pool: Option<&crate::providers::museai::accounts::MuseAccountPool>,
+) -> io::Result<()> {
+    match crate::providers::museai::chat::request_museai_chat_completion_with_pool(
         request_body,
         config,
         crate::providers::museai::chat::ArtifactWait::None,
+        pool,
     ) {
         Ok(response) => write_chat_completion(client, &response),
         Err(err) => {

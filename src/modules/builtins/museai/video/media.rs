@@ -39,12 +39,13 @@ pub fn load_video_media(job_id: &str) -> io::Result<Vec<u8>> {
     fs::read(video_media_path(job_id))
 }
 
-pub fn fetch_vm_media_over_noise(
+pub fn stream_vm_media_over_noise(
     socket: &mut MuseWebSocket,
     noise: &mut MuseNoiseSession,
     stream_id: u64,
     workspace_path: &str,
-) -> io::Result<Vec<u8>> {
+    writer: &mut dyn std::io::Write,
+) -> io::Result<u64> {
     let clean_path = workspace_path.trim_start_matches('/');
     let encoded_path = clean_path
         .split('/')
@@ -89,7 +90,7 @@ pub fn fetch_vm_media_over_noise(
         &[],
     )?;
 
-    let mut body = Vec::new();
+    let mut total_bytes: u64 = 0;
     loop {
         let frame = socket.read_encrypted_service_frame(noise)?;
         if frame.stream_id != stream_id {
@@ -107,13 +108,19 @@ pub fn fetch_vm_media_over_noise(
                         "fs.raw returned HTTP status {status}"
                     )));
                 }
-                body.extend_from_slice(&initial_body);
+                if !initial_body.is_empty() {
+                    writer.write_all(&initial_body)?;
+                    total_bytes += initial_body.len() as u64;
+                }
                 if end_body {
                     break;
                 }
             }
             ServiceFrameKind::BodyChunk { data, end_body } => {
-                body.extend_from_slice(&data);
+                if !data.is_empty() {
+                    writer.write_all(&data)?;
+                    total_bytes += data.len() as u64;
+                }
                 if end_body {
                     break;
                 }
@@ -125,6 +132,49 @@ pub fn fetch_vm_media_over_noise(
             }
         }
     }
+    writer.flush()?;
+    Ok(total_bytes)
+}
+
+pub fn fetch_vm_media_to_file_over_noise(
+    socket: &mut MuseWebSocket,
+    noise: &mut MuseNoiseSession,
+    stream_id: u64,
+    workspace_path: &str,
+    dest_path: &std::path::Path,
+) -> io::Result<u64> {
+    let parent = dest_path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."));
+    fs::create_dir_all(parent)?;
+    let tmp_path = parent.join(format!(".tmp-stream-{}", uuid::Uuid::new_v4()));
+    let file = fs::File::create(&tmp_path)?;
+    let mut writer = io::BufWriter::with_capacity(64 * 1024, file);
+    match stream_vm_media_over_noise(socket, noise, stream_id, workspace_path, &mut writer) {
+        Ok(total) => {
+            drop(writer);
+            if let Err(e) = fs::rename(&tmp_path, dest_path) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(e);
+            }
+            Ok(total)
+        }
+        Err(e) => {
+            drop(writer);
+            let _ = fs::remove_file(&tmp_path);
+            Err(e)
+        }
+    }
+}
+
+pub fn fetch_vm_media_over_noise(
+    socket: &mut MuseWebSocket,
+    noise: &mut MuseNoiseSession,
+    stream_id: u64,
+    workspace_path: &str,
+) -> io::Result<Vec<u8>> {
+    let mut body = Vec::new();
+    stream_vm_media_over_noise(socket, noise, stream_id, workspace_path, &mut body)?;
     Ok(body)
 }
 

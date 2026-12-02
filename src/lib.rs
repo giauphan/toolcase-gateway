@@ -69,7 +69,7 @@ pub fn run() -> io::Result<()> {
 
     let listen_host = env_or("GW_LISTEN_HOST", "127.0.0.1");
     let listen_port = env_or("GW_LISTEN_PORT", "28130").parse().unwrap_or(28130);
-    let max_connections: usize = env_or("GW_MAX_CONNECTIONS", "256").parse().unwrap_or(256);
+    let max_connections: usize = env_or("GW_MAX_CONNECTIONS", "1024").parse().unwrap_or(1024);
     let timeout_secs: u64 = env_or("GW_IO_TIMEOUT_SECS", "120").parse().unwrap_or(120);
     let config = Config {
         target_host: env_or("GW_TARGET_HOST", "127.0.0.1"),
@@ -99,6 +99,26 @@ pub fn run() -> io::Result<()> {
         museai_cleanup_interval_secs: env_or("GW_MUSEAI_CLEANUP_INTERVAL_SECS", "300")
             .parse()
             .unwrap_or(300),
+        museai_accounts: crate::providers::museai::accounts::parse_muse_accounts_env(
+            &env_or("GW_MUSEAI_ACCOUNTS", ""),
+            &env_or("GW_MUSEAI_COOKIES", ""),
+        ),
+        museai_max_concurrent_per_account: env_or("GW_MUSEAI_MAX_CONCURRENT_PER_ACCOUNT", "2")
+            .parse()
+            .unwrap_or(2),
+        museai_account_cooldown_secs: env_or("GW_MUSEAI_ACCOUNT_COOLDOWN_SECS", "120")
+            .parse()
+            .unwrap_or(120),
+        museai_session_cache_ttl_secs: env_or("GW_MUSEAI_SESSION_CACHE_TTL_SECS", "300")
+            .parse()
+            .unwrap_or(300),
+        museai_queue_workers: env_or("GW_MUSEAI_QUEUE_WORKERS", "32")
+            .parse()
+            .unwrap_or(32),
+        museai_max_queue_depth: env_or("GW_MUSEAI_MAX_QUEUE_DEPTH", "2000")
+            .parse()
+            .unwrap_or(2000),
+        museai_proxy_url: env_or("GW_MUSEAI_PROXY_URL", ""),
         jev_api_keys: crate::config::parse_jev_api_keys(&env_or("GW_JEV_API_KEYS", "")),
         jev_base_url: env_or("GW_JEV_BASE_URL", "https://jev-ai.org"),
         jev_openrouter_base_url: env_or("GW_JEV_OPENROUTER_BASE_URL", "https://openrouter.ai"),

@@ -286,9 +286,7 @@ impl WarmWorker {
         let mut step_us = 250_u64;
         let mut exited = false;
         loop {
-            if writer_handle
-                .as_ref()
-                .map_or(true, JoinHandle::is_finished)
+            if writer_handle.as_ref().map_or(true, JoinHandle::is_finished)
                 && matches!(self.child.try_wait(), Ok(Some(_)))
             {
                 exited = true;
