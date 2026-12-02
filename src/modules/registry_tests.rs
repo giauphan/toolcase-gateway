@@ -203,3 +203,44 @@ fn test_proxy_guard_catalog_and_generic_schema_upgrade() {
         .iter()
         .any(|f| f["key"].as_str() == Some("upstream_proxy_url")));
 }
+
+#[test]
+fn test_backfill_upgrades_placeholder_v0_1_0_version_from_disk_manifest() {
+    let temp = std::env::temp_dir().join(format!(
+        "test_v010_backfill_{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&temp).unwrap();
+    let run_sh = temp.join("run.sh");
+    std::fs::write(&run_sh, "#!/bin/sh\n").unwrap();
+    std::fs::write(
+        temp.join("module.json"),
+        serde_json::json!({
+            "id": "proxy-guard",
+            "name": "Proxy Guard",
+            "version": "1.24.1",
+            "namespace": "/custom/proxy-guard",
+            "entrypoint": "run.sh",
+            "protocol": "stdio-stream"
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut reg = ModuleRegistry::new();
+    let mut legacy_pg = sample_manifest("proxy-guard", "Proxy Guard", "/custom/proxy-guard");
+    legacy_pg.version = "0.1.0".to_string();
+    legacy_pg.entrypoint = run_sh.to_string_lossy().to_string();
+    reg.register_personal_module(legacy_pg).unwrap();
+    reg.backfill_all_module_documentation();
+
+    let desc = reg.get_module("proxy-guard").unwrap();
+    assert_eq!(desc.version.as_deref(), Some("1.24.1"));
+    assert_eq!(
+        reg.get_personal_manifest("proxy-guard")
+            .map(|m| m.version.as_str()),
+        Some("1.24.1")
+    );
+
+    let _ = std::fs::remove_dir_all(&temp);
+}

@@ -70,6 +70,99 @@ fn is_dir_newer_than(dir: &Path, reference: std::time::SystemTime) -> bool {
         .any(|entry| is_file_newer_than(&entry.path(), reference))
 }
 
+fn extract_package_version(cargo_toml_path: &Path) -> Option<String> {
+    let content = fs::read_to_string(cargo_toml_path).ok()?;
+    let mut in_package = false;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            in_package = trimmed == "[package]";
+            continue;
+        }
+        if !in_package || !trimmed.starts_with("version") {
+            continue;
+        }
+        if let Some((key, val)) = trimmed.split_once('=') {
+            if key.trim() == "version" {
+                let ver = val.trim().trim_matches('"').trim_matches('\'').trim();
+                if !ver.is_empty() {
+                    return Some(ver.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_file_significantly_newer(
+    path: &Path,
+    reference: std::time::SystemTime,
+    grace: std::time::Duration,
+) -> bool {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|mtime| mtime.duration_since(reference).ok())
+        .is_some_and(|delta| delta > grace)
+}
+
+fn is_dir_significantly_newer(
+    dir: &Path,
+    reference: std::time::SystemTime,
+    grace: std::time::Duration,
+) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if is_dir_significantly_newer(&path, reference, grace) {
+                return true;
+            }
+        } else if is_file_significantly_newer(&path, reference, grace) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Verifies whether a precompiled binary shipped in a freshly cloned/extracted repository
+/// executes cleanly on this host and reports the exact package version declared in `Cargo.toml`.
+pub fn is_prebuilt_binary_version_match(
+    dir: &Path,
+    cargo_toml: &Path,
+    binary_path: &Path,
+) -> bool {
+    if !binary_path.is_file() {
+        return false;
+    }
+    let Some(expected_ver) = extract_package_version(cargo_toml) else {
+        return false;
+    };
+    let Ok(bin_mtime) = fs::metadata(binary_path).and_then(|m| m.modified()) else {
+        return false;
+    };
+    let clone_grace = std::time::Duration::from_secs(10);
+    if is_file_significantly_newer(cargo_toml, bin_mtime, clone_grace)
+        || is_dir_significantly_newer(&dir.join("src"), bin_mtime, clone_grace)
+    {
+        return false;
+    }
+
+    ensure_executable(binary_path);
+    let mut cmd = Command::new(binary_path);
+    cmd.arg("--version");
+    let Ok(out) = run_command_with_timeout(cmd, std::time::Duration::from_secs(3)) else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    stdout.contains(&expected_ver)
+}
+
 /// Checks if the precompiled binary exists and is newer than all Rust source files and Cargo.toml.
 pub fn is_binary_fresh(dir: &Path, binary_path: &Path) -> bool {
     let Ok(bin_mtime) = fs::metadata(binary_path).and_then(|m| m.modified()) else {
@@ -176,12 +269,16 @@ pub fn build_rust_module_if_present(
     let target_bin = abs_staging.join(&bin_name);
     let release_subdir_bin = abs_staging.join("target").join("release").join(&bin_name);
 
-    if is_binary_fresh(&abs_staging, &target_bin) {
+    if is_binary_fresh(&abs_staging, &target_bin)
+        || is_prebuilt_binary_version_match(&abs_staging, &cargo_toml, &target_bin)
+    {
         ensure_executable(&target_bin);
         return Ok(Some(target_bin));
     }
 
-    if is_binary_fresh(&abs_staging, &release_subdir_bin) {
+    if is_binary_fresh(&abs_staging, &release_subdir_bin)
+        || is_prebuilt_binary_version_match(&abs_staging, &cargo_toml, &release_subdir_bin)
+    {
         let _ = fs::copy(&release_subdir_bin, &target_bin);
         ensure_executable(&release_subdir_bin);
         ensure_executable(&target_bin);
@@ -333,5 +430,50 @@ version = "0.1.0"
         }
 
         let _ = fs::remove_dir_all(&abs_base);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_prebuilt_binary_version_match_skips_redundant_rebuild() {
+        let temp = std::env::temp_dir().join(format!(
+            "test_prebuilt_match_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let src_dir = temp.join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+
+        let bin_path = temp.join("proxy-guard");
+        fs::write(&bin_path, "#!/bin/sh\necho 'proxy-guard 1.24.1'\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(15));
+
+        // Simulate git clone creating Cargo.toml & src/ right after the prebuilt binary
+        let cargo_toml = temp.join("Cargo.toml");
+        fs::write(
+            &cargo_toml,
+            "[package]\nname = \"proxy-guard\"\nversion = \"1.24.1\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(src_dir.join("main.rs"), "fn main() {}\n").unwrap();
+
+        assert!(!is_binary_fresh(&temp, &bin_path));
+        assert!(is_prebuilt_binary_version_match(
+            &temp,
+            &cargo_toml,
+            &bin_path
+        ));
+
+        // Version mismatch must return false so stale binaries trigger a rebuild
+        fs::write(
+            &cargo_toml,
+            "[package]\nname = \"proxy-guard\"\nversion = \"1.25.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        assert!(!is_prebuilt_binary_version_match(
+            &temp,
+            &cargo_toml,
+            &bin_path
+        ));
+
+        let _ = fs::remove_dir_all(&temp);
     }
 }

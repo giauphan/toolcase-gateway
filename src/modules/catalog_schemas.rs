@@ -132,7 +132,7 @@ pub fn proxy_guard_config_schema() -> Value {
     })
 }
 
-fn read_disk_manifest_schema(id: &str, entrypoint: Option<&str>) -> Option<Value> {
+fn read_disk_manifest_json(id: &str, entrypoint: Option<&str>) -> Option<Value> {
     let mut candidates = Vec::with_capacity(2);
     if let Some(ep) = entrypoint {
         if let Some(parent) = Path::new(ep).parent() {
@@ -152,16 +152,44 @@ fn read_disk_manifest_schema(id: &str, entrypoint: Option<&str>) -> Option<Value
         if path.is_file() {
             if let Ok(raw) = std::fs::read_to_string(path) {
                 if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-                    if let Some(schema) = val.get("config_schema").cloned() {
-                        if !super::manifest::is_default_module_config_schema(&schema) {
-                            return Some(schema);
-                        }
-                    }
+                    return Some(val);
                 }
             }
         }
     }
     None
+}
+
+fn read_disk_manifest_schema(id: &str, entrypoint: Option<&str>) -> Option<Value> {
+    let val = read_disk_manifest_json(id, entrypoint)?;
+    let schema = val.get("config_schema")?.clone();
+    (!super::manifest::is_default_module_config_schema(&schema)).then_some(schema)
+}
+
+/// Resolves a personal module's version, upgrading placeholder `"0.1.0"` or missing versions
+/// from the module's on-disk `module.json` when available.
+pub fn resolve_personal_version(
+    id: &str,
+    entrypoint: Option<&str>,
+    current: Option<&str>,
+) -> Option<String> {
+    let trimmed = current.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(ver) = trimmed {
+        if ver != "0.1.0" {
+            return Some(ver.to_string());
+        }
+    }
+    if let Some(val) = read_disk_manifest_json(id, entrypoint) {
+        if let Some(disk_ver) = val
+            .get("version")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty() && *v != "0.1.0")
+        {
+            return Some(disk_ver.to_string());
+        }
+    }
+    trimmed.map(ToString::to_string)
 }
 
 /// Resolves the best available `config_schema` for a personal module, upgrading missing or generic
