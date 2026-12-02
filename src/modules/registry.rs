@@ -509,11 +509,22 @@ impl ModuleRegistry {
                     ep,
                     desc.config_schema.take(),
                 );
+                let resolved_version = super::catalog_schemas::resolve_personal_version(
+                    id,
+                    ep,
+                    desc.version.as_deref(),
+                );
                 desc.config_schema = Some(resolved_schema.clone());
+                if let Some(ref v) = resolved_version {
+                    desc.version = Some(v.clone());
+                }
                 if let Some(manifest) = self.personal_manifests.get_mut(id) {
                     manifest.doc_url = url;
                     manifest.doc_content = content;
                     manifest.config_schema = Some(resolved_schema);
+                    if let Some(v) = resolved_version {
+                        manifest.version = v;
+                    }
                 }
             }
         }
