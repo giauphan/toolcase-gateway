@@ -158,3 +158,48 @@ fn test_upgrade_personal_module_in_registry() {
     fake_builtin.version = "9.9.9".to_string();
     assert!(reg.upgrade_personal_module(fake_builtin).is_err());
 }
+
+#[test]
+fn test_proxy_guard_catalog_and_generic_schema_upgrade() {
+    let catalog = crate::gateway::modules::get_system_module_catalog();
+    let pg_cat = catalog
+        .iter()
+        .find(|c| c.id == "proxy-guard")
+        .expect("proxy-guard must be present in system catalog");
+    let cat_fields = pg_cat
+        .config_schema
+        .as_ref()
+        .and_then(|s| s.get("fields"))
+        .and_then(serde_json::Value::as_array)
+        .expect("proxy-guard catalog config_schema fields");
+    assert!(cat_fields
+        .iter()
+        .any(|f| f.get("key").and_then(|k| k.as_str()) == Some("upstream_proxy_pool")));
+    assert!(cat_fields
+        .iter()
+        .any(|f| f.get("key").and_then(|k| k.as_str()) == Some("rotation_strategy")));
+
+    let mut reg = ModuleRegistry::new();
+    let mut legacy_pg = sample_manifest("proxy-guard", "Proxy Guard", "/custom/proxy-guard");
+    legacy_pg.config_schema = Some(crate::gateway::modules::default_module_config_schema(
+        "proxy-guard",
+        "Proxy Guard",
+        "/custom/proxy-guard",
+    ));
+    reg.register_personal_module(legacy_pg).unwrap();
+    reg.backfill_all_module_documentation();
+
+    let desc = reg.get_module("proxy-guard").unwrap();
+    assert_eq!(desc.icon.as_deref(), Some("🛡️"));
+    let schema = desc.config_schema.as_ref().expect("upgraded schema");
+    assert!(!crate::gateway::modules::is_default_module_config_schema(
+        schema
+    ));
+    let fields = schema["fields"].as_array().expect("fields array");
+    assert!(fields
+        .iter()
+        .any(|f| f["key"].as_str() == Some("upstream_proxy_pool")));
+    assert!(fields
+        .iter()
+        .any(|f| f["key"].as_str() == Some("upstream_proxy_url")));
+}
