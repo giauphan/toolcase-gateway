@@ -3,11 +3,13 @@
 mod cmd;
 mod http;
 mod stdio;
+mod worker_pool;
 
 pub(crate) use cmd::build_command;
 pub(crate) use http::execute_http_payload;
 pub(crate) use stdio::execute_stdio_payload;
 pub(crate) use stdio::spawn_stderr_reader;
+pub use worker_pool::evict_personal_workers;
 
 use crate::gateway::modules::PersonalManifest;
 use crate::http::Request;

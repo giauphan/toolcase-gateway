@@ -110,7 +110,7 @@ fn builtin_masked_config(
         "muse" => {
             base.insert(
                 "base_url".to_string(),
-                serde_json::Value::String(cfg.museai_base_url),
+                serde_json::Value::String(cfg.museai_base_url.clone()),
             );
             base.insert(
                 "masked_api_key".to_string(),
@@ -124,11 +124,11 @@ fn builtin_masked_config(
         "jev" => {
             base.insert(
                 "base_url".to_string(),
-                serde_json::Value::String(cfg.jev_base_url),
+                serde_json::Value::String(cfg.jev_base_url.clone()),
             );
             base.insert(
                 "default_model".to_string(),
-                serde_json::Value::String(cfg.jev_openrouter_model),
+                serde_json::Value::String(cfg.jev_openrouter_model.clone()),
             );
         }
         "omniroute" => {
@@ -141,7 +141,7 @@ fn builtin_masked_config(
             );
             base.insert(
                 "default_model".to_string(),
-                serde_json::Value::String(cfg.default_model),
+                serde_json::Value::String(cfg.default_model.clone()),
             );
         }
         _ => {}

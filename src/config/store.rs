@@ -2,18 +2,40 @@
 
 use super::persistent::{load_persistent_config, save_persistent_config, PersistentConfig};
 use super::types::Config;
+use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock, RwLockWriteGuard};
+use std::time::Instant;
+
+const ADDON_RESCAN_COOLDOWN_MS: u64 = 5_000;
+
+pub struct ConfigWriteGuard<'a>(RwLockWriteGuard<'a, Arc<Config>>);
+
+impl Deref for ConfigWriteGuard<'_> {
+    type Target = Config;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for ConfigWriteGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.0)
+    }
+}
 
 #[derive(Clone)]
 pub struct ConfigStore {
-    inner: Arc<RwLock<Config>>,
+    inner: Arc<RwLock<Arc<Config>>>,
     pub env_file: PathBuf,
     pub config_file: PathBuf,
     pub jev_pool: Arc<crate::providers::jev::accounts::JevAccountPool>,
     admission: Arc<crate::runtime::admission::AdmissionController>,
     pub module_registry: Arc<RwLock<crate::gateway::modules::ModuleRegistry>>,
     pub storage: Arc<dyn crate::storage::StorageRepository>,
+    started_at: Instant,
+    last_addon_rescan_tick_ms: Arc<AtomicU64>,
 }
 
 impl ConfigStore {
@@ -103,7 +125,7 @@ impl ConfigStore {
         let reg = build_module_registry(storage.as_ref(), &state_dir, persistent.as_ref());
 
         Self {
-            inner: Arc::new(RwLock::new(config)),
+            inner: Arc::new(RwLock::new(Arc::new(config))),
             env_file,
             config_file,
             jev_pool: pool,
@@ -113,6 +135,8 @@ impl ConfigStore {
             )),
             module_registry: Arc::new(RwLock::new(reg)),
             storage,
+            started_at: Instant::now(),
+            last_addon_rescan_tick_ms: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -130,8 +154,23 @@ impl ConfigStore {
     }
 
     /// Automatically rescans `addons/` and `$GW_STATE_DIR/modules` on disk,
-    /// registering and persisting any newly added modules.
+    /// registering and persisting any newly added modules (rate-limited to avoid disk scans on 404 bursts).
     pub fn rescan_addons(&self) -> Vec<String> {
+        let now_tick = u64::try_from(self.started_at.elapsed().as_millis())
+            .unwrap_or(u64::MAX)
+            .saturating_add(1);
+        let prev_tick = self.last_addon_rescan_tick_ms.load(Ordering::Relaxed);
+        if prev_tick != 0 && now_tick.saturating_sub(prev_tick) < ADDON_RESCAN_COOLDOWN_MS {
+            return Vec::new();
+        }
+        if self
+            .last_addon_rescan_tick_ms
+            .compare_exchange(prev_tick, now_tick, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return Vec::new();
+        }
+
         let state_dir = crate::gateway::installer::get_state_dir();
         let mut reg_guard = match self.module_registry.write() {
             Ok(g) => g,
@@ -150,8 +189,11 @@ impl ConfigStore {
         discovered.into_iter().map(|m| m.id).collect()
     }
 
-    pub fn snapshot(&self) -> Config {
-        self.inner.read().unwrap_or_else(|e| e.into_inner()).clone()
+    pub fn snapshot(&self) -> Arc<Config> {
+        self.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn jev_pool(&self) -> Arc<crate::providers::jev::accounts::JevAccountPool> {
@@ -162,14 +204,14 @@ impl ConfigStore {
         self.admission.clone()
     }
 
-    pub fn write_guard(&self) -> std::sync::RwLockWriteGuard<'_, Config> {
-        self.inner.write().unwrap_or_else(|e| e.into_inner())
+    pub fn write_guard(&self) -> ConfigWriteGuard<'_> {
+        ConfigWriteGuard(self.inner.write().unwrap_or_else(|e| e.into_inner()))
     }
 
     pub fn add_jev_keys(&self, keys: &[String]) -> usize {
         let added = self.jev_pool.add_keys(keys);
         if added > 0 {
-            let mut conf = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            let mut conf = self.write_guard();
             conf.jev_api_keys = self.jev_pool.keys();
         }
         added
@@ -178,7 +220,7 @@ impl ConfigStore {
     pub fn add_jev_accounts(&self, entries: &[(String, Option<String>)]) -> usize {
         let added = self.jev_pool.add_account_entries(entries);
         {
-            let mut conf = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            let mut conf = self.write_guard();
             conf.jev_api_keys = self.jev_pool.keys();
         }
         added
@@ -197,7 +239,7 @@ impl ConfigStore {
             .jev_pool
             .add_openrouter_typed_entries(entries, force_type);
         {
-            let mut conf = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            let mut conf = self.write_guard();
             conf.jev_openrouter_accounts = self.jev_pool.openrouter_accounts();
         }
         added

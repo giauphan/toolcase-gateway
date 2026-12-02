@@ -287,6 +287,7 @@ impl ModuleRegistry {
         self.personal_manifests.insert(id.clone(), manifest);
         self.uninstalled.remove(&id);
         self.sync_module_config_from_disk(&id);
+        crate::providers::personal::evict_personal_workers(&id);
         let final_desc = self.modules.get(&id).cloned().unwrap_or(desc);
         Ok(final_desc)
     }
@@ -308,6 +309,7 @@ impl ModuleRegistry {
 
         self.modules.remove(id);
         self.uninstalled.insert(id.to_string());
+        crate::providers::personal::evict_personal_workers(id);
         self.personal_manifests
             .remove(id)
             .ok_or_else(|| ModuleError::NotFound(id.to_string()))
@@ -336,6 +338,9 @@ impl ModuleRegistry {
             for p in providers {
                 p.status = status;
             }
+        }
+        if status == ModuleStatus::Disabled {
+            crate::providers::personal::evict_personal_workers(id);
         }
         Ok(())
     }

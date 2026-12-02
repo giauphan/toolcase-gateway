@@ -301,6 +301,7 @@ impl ModuleRegistry {
         }
         self.write_disk_module_config(id);
         self.apply_documentation_projection(id);
+        crate::providers::personal::evict_personal_workers(id);
         Ok(())
     }
 
