@@ -112,46 +112,56 @@ pub(crate) fn wait_for_module_response(
     }
 }
 
+pub(crate) fn spawn_module_child(
+    manifest: &PersonalManifest,
+    sub_provider_id: Option<&str>,
+) -> Result<std::process::Child, (u16, String)> {
+    let mut cmd = build_command(manifest, sub_provider_id);
+
+    match cmd.spawn() {
+        Ok(child) => Ok(child),
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            if let Some(mut fallback_cmd) =
+                build_fallback_interpreter_command(manifest, sub_provider_id)
+            {
+                fallback_cmd.spawn().map_err(|fallback_err| {
+                    (
+                        502,
+                        format!(
+                            "Failed to spawn personal module '{}': {e} (interpreter fallback error: {fallback_err})",
+                            manifest.id
+                        ),
+                    )
+                })
+            } else {
+                Err((
+                    502,
+                    format!("Failed to spawn personal module '{}': {e}", manifest.id),
+                ))
+            }
+        }
+        Err(e) => Err((
+            502,
+            format!("Failed to spawn personal module '{}': {e}", manifest.id),
+        )),
+    }
+}
+
 /// Executes an arbitrary JSON payload against an out-of-process personal module over stdio.
 pub fn execute_stdio_payload(
     manifest: &PersonalManifest,
     sub_provider_id: Option<&str>,
     payload: &serde_json::Value,
 ) -> Result<String, (u16, String)> {
-    let mut cmd = build_command(manifest, sub_provider_id);
+    if manifest
+        .capabilities
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case("persistent_stdio"))
+    {
+        return super::worker_pool::execute_persistent_stdio(manifest, sub_provider_id, payload);
+    }
 
-    let mut child = match cmd.spawn() {
-        Ok(child) => child,
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-            if let Some(mut fallback_cmd) =
-                build_fallback_interpreter_command(manifest, sub_provider_id)
-            {
-                match fallback_cmd.spawn() {
-                    Ok(child) => child,
-                    Err(fallback_err) => {
-                        return Err((
-                            502,
-                            format!(
-                                "Failed to spawn personal module '{}': {e} (interpreter fallback error: {fallback_err})",
-                                manifest.id
-                            ),
-                        ));
-                    }
-                }
-            } else {
-                return Err((
-                    502,
-                    format!("Failed to spawn personal module '{}': {e}", manifest.id),
-                ));
-            }
-        }
-        Err(e) => {
-            return Err((
-                502,
-                format!("Failed to spawn personal module '{}': {e}", manifest.id),
-            ));
-        }
-    };
+    let mut child = spawn_module_child(manifest, sub_provider_id)?;
 
     let mut stdin = child
         .stdin

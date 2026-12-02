@@ -14,6 +14,7 @@ struct UpstreamAttempt<'a> {
     index: usize,
     last: bool,
     prefix: Option<&'a str>,
+    path_override: Option<&'a str>,
 }
 
 pub struct ProxyService;
@@ -22,6 +23,7 @@ impl ProxyService {
     fn forward_muse(
         client: &mut TcpStream,
         request: &Request,
+        req_path: &str,
         config: &Config,
         index: usize,
         last: bool,
@@ -35,10 +37,7 @@ impl ProxyService {
                 crate::runtime::logger::log_message(
                     "INFO",
                     "gateway_proxy",
-                    &format!(
-                        "Model 'muse' completed chat completion for path {}",
-                        request.path
-                    ),
+                    &format!("Model 'muse' completed chat completion for path {req_path}"),
                 );
                 crate::museai::write_chat_completion(client, &response)?;
                 Ok(Some(200))
@@ -92,18 +91,26 @@ impl ProxyService {
             index,
             last,
             prefix,
+            path_override,
         } = attempt;
-        let mut upstream = match OmniRouteAdapter::open_upstream(client, request, config, model) {
+        let req_path = path_override.unwrap_or(&request.path);
+        let mut upstream = match OmniRouteAdapter::open_upstream_with_path(
+            client,
+            request,
+            path_override,
+            config,
+            model,
+        ) {
             Ok(u) => u,
             Err(e) => {
-                return handle_upstream_error(client, &request.path, model, "connection", last, &e)
+                return handle_upstream_error(client, req_path, model, "connection", last, &e)
             }
         };
 
         let mut head = match crate::http::read_response_head(&mut upstream) {
             Ok(h) => h,
             Err(e) => {
-                return handle_upstream_error(client, &request.path, model, "read head", last, &e)
+                return handle_upstream_error(client, req_path, model, "read head", last, &e)
             }
         };
 
@@ -116,12 +123,12 @@ impl ProxyService {
             "INFO",
             "gateway_proxy",
             &format!(
-                "Upstream model '{model}' responded with HTTP {} {} for path {}",
-                head.status, head.reason, request.path
+                "Upstream model '{model}' responded with HTTP {} {} for path {req_path}",
+                head.status, head.reason
             ),
         );
 
-        let allowed_scope = resolve_allowed_service_worker_scope(request, prefix);
+        let allowed_scope = resolve_allowed_service_worker_scope(request, req_path, prefix);
 
         if head.status == 304 || head.status == 204 || (100..=199).contains(&head.status) {
             let status = head.status;
@@ -157,6 +164,17 @@ impl ProxyService {
         config: &Config,
         prefix: Option<&str>,
     ) -> io::Result<u16> {
+        Self::forward_with_prefix_and_path(client, request, None, config, prefix)
+    }
+
+    pub fn forward_with_prefix_and_path(
+        client: &mut TcpStream,
+        request: &Request,
+        path_override: Option<&str>,
+        config: &Config,
+        prefix: Option<&str>,
+    ) -> io::Result<u16> {
+        let req_path = path_override.unwrap_or(&request.path);
         let rotation = RR_COUNTER.fetch_add(1, Ordering::Relaxed);
         let candidates = crate::gateway::candidates::plan_candidates(
             &request.body,
@@ -189,8 +207,7 @@ impl ProxyService {
             "INFO",
             "gateway_proxy",
             &format!(
-                "Routing request {} to model '{}' (candidates: {})",
-                request.path,
+                "Routing request {req_path} to model '{}' (candidates: {})",
                 requested_model,
                 candidates.join(", ")
             ),
@@ -202,7 +219,9 @@ impl ProxyService {
             let last = index + 1 == candidates.len();
 
             if model == "muse" {
-                if let Some(status) = Self::forward_muse(client, request, config, index, last)? {
+                if let Some(status) =
+                    Self::forward_muse(client, request, req_path, config, index, last)?
+                {
                     return Ok(status);
                 }
                 continue;
@@ -212,8 +231,7 @@ impl ProxyService {
                 "INFO",
                 "gateway_proxy",
                 &format!(
-                    "Forwarding request {} to upstream {}:{} with model '{}' (attempt {}/{})",
-                    request.path,
+                    "Forwarding request {req_path} to upstream {}:{} with model '{}' (attempt {}/{})",
                     config.target_host,
                     config.target_port,
                     model,
@@ -227,6 +245,7 @@ impl ProxyService {
                 index,
                 last,
                 prefix,
+                path_override,
             };
             if let Some(status) =
                 Self::forward_upstream(client, request, config, attempt, &mut last_status)?
@@ -240,8 +259,7 @@ impl ProxyService {
             "ERROR",
             "gateway_proxy",
             &format!(
-                "All upstream models exhausted for path {}; returning HTTP {}",
-                request.path, final_status
+                "All upstream models exhausted for path {req_path}; returning HTTP {final_status}"
             ),
         );
         crate::http::write_error(
@@ -335,11 +353,15 @@ fn handle_retryable_status(
     Ok(Some(head.status))
 }
 
-fn resolve_allowed_service_worker_scope(request: &Request, prefix: Option<&str>) -> Option<String> {
+fn resolve_allowed_service_worker_scope(
+    request: &Request,
+    req_path: &str,
+    prefix: Option<&str>,
+) -> Option<String> {
     let is_sw = crate::http::header_value(&request.headers, "service-worker")
         .is_some_and(|v| v.eq_ignore_ascii_case("script"))
-        || request.path.ends_with("/sw.js")
-        || request.path.contains("/sw.js?");
+        || req_path.ends_with("/sw.js")
+        || req_path.contains("/sw.js?");
     if is_sw {
         Some(match prefix {
             Some(pfx) => format!("{pfx}/"),

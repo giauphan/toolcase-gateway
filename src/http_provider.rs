@@ -1,21 +1,31 @@
 use crate::http::write_error;
 use crate::omniroute::calculate_retry_delay;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Write};
 use std::net::TcpStream;
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
-type AgentPoolMap = HashMap<(bool, Option<u64>), ureq::Agent>;
+type AgentCacheKey = (bool, Option<u64>);
+
+struct AgentPoolState {
+    map: HashMap<AgentCacheKey, ureq::Agent>,
+    order: VecDeque<AgentCacheKey>,
+}
 
 fn shared_failover_agent(timeout: Option<Duration>, bypass_proxy: bool) -> ureq::Agent {
-    static AGENT_POOL: OnceLock<Mutex<AgentPoolMap>> = OnceLock::new();
-    let pool = AGENT_POOL.get_or_init(|| Mutex::new(HashMap::new()));
+    static AGENT_POOL: OnceLock<Mutex<AgentPoolState>> = OnceLock::new();
+    let pool = AGENT_POOL.get_or_init(|| {
+        Mutex::new(AgentPoolState {
+            map: HashMap::with_capacity(32),
+            order: VecDeque::with_capacity(32),
+        })
+    });
     let key = (bypass_proxy, timeout.map(|d| d.as_millis() as u64));
 
     if let Ok(mut guard) = pool.lock() {
-        if let Some(agent) = guard.get(&key) {
+        if let Some(agent) = guard.map.get(&key) {
             return agent.clone();
         }
         let mut builder = ureq::Agent::config_builder()
@@ -26,10 +36,15 @@ fn shared_failover_agent(timeout: Option<Duration>, bypass_proxy: bool) -> ureq:
             builder = builder.proxy(None);
         }
         let agent = ureq::Agent::new_with_config(builder.build());
-        if guard.len() >= 32 {
-            guard.clear();
+        while guard.map.len() >= 32 {
+            if let Some(oldest_key) = guard.order.pop_front() {
+                guard.map.remove(&oldest_key);
+            } else {
+                guard.map.clear();
+            }
         }
-        guard.insert(key, agent.clone());
+        guard.order.push_back(key);
+        guard.map.insert(key, agent.clone());
         return agent;
     }
 

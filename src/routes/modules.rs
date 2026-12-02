@@ -3,7 +3,7 @@
 use crate::config::{Config, ConfigStore};
 use crate::gateway::modules::{ModuleKind, ModuleStatus, PersonalManifest};
 use crate::http::write_error;
-use crate::omniroute::handle_omniroute_proxy_with_prefix;
+use crate::omniroute::handle_omniroute_proxy_with_prefix_and_path;
 use std::io::{self, Write};
 use std::net::TcpStream;
 
@@ -40,13 +40,18 @@ pub(crate) fn dispatch_builtin_omniroute(
         return Ok(302);
     }
 
-    let mut req_clone = request.clone();
     let base = if subpath.is_empty() { "/" } else { subpath };
-    req_clone.path = match request.path.split_once('?') {
+    let target_path = match request.path.split_once('?') {
         Some((_, q)) => format!("{base}?{q}"),
         None => base.to_string(),
     };
-    handle_omniroute_proxy_with_prefix(client, &req_clone, config, Some(prefix))
+    handle_omniroute_proxy_with_prefix_and_path(
+        client,
+        request,
+        Some(&target_path),
+        config,
+        Some(prefix),
+    )
 }
 
 fn dispatch_builtin_muse(

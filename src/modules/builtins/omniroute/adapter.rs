@@ -24,6 +24,16 @@ impl OmniRouteAdapter {
         config: &Config,
         model: &str,
     ) -> io::Result<TcpStream> {
+        Self::open_upstream_with_path(client, request, None, config, model)
+    }
+
+    pub fn open_upstream_with_path(
+        client: &TcpStream,
+        request: &Request,
+        path_override: Option<&str>,
+        config: &Config,
+        model: &str,
+    ) -> io::Result<TcpStream> {
         let host = config.target_host.as_str();
         let port = config.target_port;
         let mut upstream = TcpStream::connect((host, port))?;
@@ -31,8 +41,9 @@ impl OmniRouteAdapter {
             upstream.set_read_timeout(Some(timeout))?;
             upstream.set_write_timeout(Some(timeout))?;
         }
+        let target_path = path_override.unwrap_or(&request.path);
         let body = replace_model(&request.body, model);
-        write!(upstream, "{} {} HTTP/1.1\r\n", request.method, request.path)?;
+        write!(upstream, "{} {} HTTP/1.1\r\n", request.method, target_path)?;
         for (name, value) in &request.headers {
             if name.eq_ignore_ascii_case("host")
                 || name.eq_ignore_ascii_case("content-length")
