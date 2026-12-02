@@ -163,6 +163,22 @@ pub trait StorageRepository: Send + Sync {
     /// Saves or updates the account collection atomically.
     fn save_accounts(&self, accounts: &[StoredAccount]) -> Result<(), StorageError>;
 
+    /// Retrieves persisted accounts scoped to a single provider.
+    fn get_accounts_by_provider(&self, provider: &str) -> Result<Vec<StoredAccount>, StorageError> {
+        Ok(self
+            .get_accounts()?
+            .into_iter()
+            .filter(|a| a.provider == provider)
+            .collect())
+    }
+
+    /// Atomically replaces persisted accounts scoped to a single provider without touching other providers.
+    fn save_accounts_for_provider(
+        &self,
+        provider: &str,
+        accounts: &[StoredAccount],
+    ) -> Result<(), StorageError>;
+
     /// Retrieves all installed personal module manifests with their enabled/disabled status.
     fn get_stored_modules(&self) -> Result<Vec<StoredModule>, StorageError>;
 

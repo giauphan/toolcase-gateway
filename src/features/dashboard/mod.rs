@@ -4,6 +4,7 @@ mod module_db;
 mod module_ui;
 mod modules;
 mod muse;
+mod muse_accounts;
 mod overview;
 mod service;
 
@@ -25,6 +26,10 @@ pub use modules::{
     try_acquire_upgrade_with_ttl,
 };
 pub use muse::{handle_muse_manual_cleanup, handle_update_muse_config};
+pub use muse_accounts::{
+    handle_list_muse_accounts, handle_remove_muse_account, handle_reset_muse_cooldown,
+    handle_toggle_muse_account, handle_upsert_muse_accounts,
+};
 pub use service::{
     handle_add_provider_accounts, handle_dashboard_asset, handle_dashboard_overview,
     handle_dashboard_page, handle_save_provider_settings, handle_update_gateway_config, mask_key,

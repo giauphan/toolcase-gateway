@@ -313,6 +313,7 @@ fn test_image_job_persistence_roundtrip() {
         prompt: "test persistence prompt".to_string(),
         aspect_ratio: "16:9".to_string(),
         thread_id: Some("thread-test-1".to_string()),
+        requested_thread_id: None,
         created_at: 1700000000,
         last_activity_at: 1700000005,
         status: "completed".to_string(),

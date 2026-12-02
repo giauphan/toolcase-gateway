@@ -1,0 +1,154 @@
+//! Request parsing and boundary validation for Muse image generation.
+
+use std::io;
+use std::time::{SystemTime, UNIX_EPOCH};
+use uuid::Uuid;
+
+use super::lifecycle::{is_valid_job_id, load_image_job, ImageJobRecord};
+use super::url::{
+    build_image_prompt, map_size_to_aspect_ratio, normalize_image_model,
+    DEFAULT_IMAGE_ASPECT_RATIO, SUPPORTED_IMAGE_ASPECT_RATIOS,
+};
+
+#[derive(Debug)]
+pub struct ValidatedImageRequest {
+    pub allocated_job_id: String,
+    pub prompt: String,
+    pub upstream_model: String,
+    pub requested_model: String,
+    pub aspect_ratio: String,
+    pub requested_thread_id: Option<String>,
+    pub existing_job: Option<ImageJobRecord>,
+    pub submission_key: Option<String>,
+    pub request_json: Vec<u8>,
+    pub now: u64,
+}
+
+pub fn parse_and_validate_image_request(request_body: &[u8]) -> io::Result<ValidatedImageRequest> {
+    let body: serde_json::Value = if request_body.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "request body cannot be empty",
+        ));
+    } else {
+        serde_json::from_slice(request_body)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+    };
+
+    let prompt = body
+        .get("prompt")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "prompt is required and must not be empty",
+            )
+        })?
+        .to_string();
+
+    let raw_ratio = if let Some(ratio_val) = body.get("aspect_ratio").and_then(|v| v.as_str()) {
+        let trimmed = ratio_val.trim();
+        if !SUPPORTED_IMAGE_ASPECT_RATIOS.contains(&trimmed) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "unsupported aspect_ratio '{trimmed}'; supported: {}",
+                    SUPPORTED_IMAGE_ASPECT_RATIOS.join(", ")
+                ),
+            ));
+        }
+        trimmed
+    } else if let Some(size_val) = body.get("size").and_then(|v| v.as_str()) {
+        let trimmed = size_val.trim();
+        map_size_to_aspect_ratio(trimmed).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("unsupported size '{trimmed}' for image aspect ratio"),
+            )
+        })?
+    } else {
+        DEFAULT_IMAGE_ASPECT_RATIO
+    };
+
+    let aspect_ratio = raw_ratio.to_string();
+
+    let requested_model = body
+        .get("model")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("muse-image")
+        .to_string();
+    let upstream_model = normalize_image_model(&requested_model).to_string();
+
+    let submission_key = body
+        .get("submission_key")
+        .or_else(|| body.get("idempotency_key"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            if s.len() > 256 {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "submission_key exceeds maximum length of 256",
+                ))
+            } else {
+                Ok(s.to_string())
+            }
+        })
+        .transpose()?;
+
+    let allocated_job_id = if let Some(id_val) = body.get("id").and_then(|v| v.as_str()) {
+        let trimmed = id_val.trim();
+        if !is_valid_job_id(trimmed) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid 'id' parameter; must contain only alphanumeric characters, '-', or '_', max 128 chars",
+            ));
+        }
+        trimmed.to_string()
+    } else {
+        format!("image-{}", Uuid::new_v4())
+    };
+
+    let full_prompt = build_image_prompt(&upstream_model, &prompt, &aspect_ratio);
+
+    let mut request_val = serde_json::json!({
+        "model": "muse",
+        "job_id": allocated_job_id,
+        "messages": [
+            {"role": "user", "content": full_prompt}
+        ]
+    });
+
+    let requested_thread_id = crate::providers::museai::chat::extract_thread_id(request_body)?;
+    if let Some(ref tid) = requested_thread_id {
+        request_val["thread_id"] = serde_json::Value::String(tid.clone());
+    }
+
+    let request_json = serde_json::to_vec(&request_val)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+
+    let existing_job = load_image_job(&allocated_job_id).ok();
+
+    Ok(ValidatedImageRequest {
+        allocated_job_id,
+        prompt,
+        upstream_model,
+        requested_model,
+        aspect_ratio,
+        requested_thread_id,
+        existing_job,
+        submission_key,
+        request_json,
+        now,
+    })
+}

@@ -7,12 +7,27 @@ use super::request::{
 use super::response::{build_video_result_with_job_id, video_job_response};
 use super::url::{extract_url_from_text, is_vm_media_url};
 use crate::config::Config;
-use crate::providers::museai::chat::request_museai_chat_completion;
+use crate::providers::museai::accounts::MuseAccountPool;
+use crate::providers::museai::chat::{
+    request_museai_chat_completion, request_museai_chat_completion_with_pool,
+};
 use crate::providers::museai::media::ArtifactWait;
+use crate::providers::museai::queue::{global_muse_job_queue, MuseJobQueue};
 use std::io;
+use std::sync::Arc;
 
 pub fn create_video(request_body: &[u8], config: &Config) -> io::Result<serde_json::Value> {
     create_video_with_completion(request_body, config, request_museai_chat_completion)
+}
+
+pub fn create_video_with_pool(
+    request_body: &[u8],
+    config: &Config,
+    pool: Option<Arc<MuseAccountPool>>,
+) -> io::Result<serde_json::Value> {
+    create_video_with_completion(request_body, config, move |body, cfg, wait| {
+        request_museai_chat_completion_with_pool(body, cfg, wait, pool.as_deref())
+    })
 }
 
 pub fn create_video_with_completion<F>(
@@ -39,9 +54,32 @@ pub fn submit_video(request_body: &[u8], config: &Config) -> io::Result<serde_js
     submit_video_with_completion(request_body, config, request_museai_chat_completion)
 }
 
+pub fn submit_video_with_pool(
+    request_body: &[u8],
+    config: &Config,
+    pool: Option<Arc<MuseAccountPool>>,
+    queue: Option<&MuseJobQueue>,
+) -> io::Result<serde_json::Value> {
+    submit_video_with_completion_and_queue(request_body, config, queue, move |body, cfg, wait| {
+        request_museai_chat_completion_with_pool(body, cfg, wait, pool.as_deref())
+    })
+}
+
 pub fn submit_video_with_completion<F>(
     request_body: &[u8],
     config: &Config,
+    request_completion: F,
+) -> io::Result<serde_json::Value>
+where
+    F: Fn(&[u8], &Config, ArtifactWait) -> io::Result<String> + Send + Sync + 'static,
+{
+    submit_video_with_completion_and_queue(request_body, config, None, request_completion)
+}
+
+pub fn submit_video_with_completion_and_queue<F>(
+    request_body: &[u8],
+    config: &Config,
+    queue: Option<&MuseJobQueue>,
     request_completion: F,
 ) -> io::Result<serde_json::Value>
 where
@@ -62,7 +100,7 @@ where
         "INFO",
         "museai_video",
         &format!(
-            "Reserved and submitted video job {} for prompt '{}' (model={}, ratio={}, duration={}s)",
+            "Reserved and queued video job {} for prompt '{}' (model={}, ratio={}, duration={}s)",
             req.allocated_job_id, req.prompt, req.requested_model, req.aspect_ratio, req.duration
         ),
     );
@@ -88,10 +126,39 @@ where
         "revisions": []
     });
 
+    let job_id_for_err = req.allocated_job_id.clone();
     let config_clone = config.clone();
-    std::thread::spawn(move || {
-        let _ = finish_video_request(req, &config_clone, request_completion);
-    });
+    let enqueue_task = move || {
+        if let Err(exec_err) = finish_video_request(req, &config_clone, request_completion) {
+            crate::runtime::logger::log_message(
+                "ERROR",
+                "museai_video",
+                &format!("Queued video job failed: {exec_err}"),
+            );
+        }
+    };
+    let enqueue_res = match queue {
+        Some(q) => q.enqueue(enqueue_task),
+        None => global_muse_job_queue().enqueue(enqueue_task),
+    };
+    if let Err(err) = enqueue_res {
+        if let Err(update_err) = super::super::lifecycle::update_video_job_with_error(
+            &job_id_for_err,
+            "failed",
+            None,
+            None,
+            Some(&err.to_string()),
+        ) {
+            crate::runtime::logger::log_message(
+                "WARN",
+                "museai_video",
+                &format!(
+                    "Failed to mark unqueued video job {job_id_for_err} as failed: {update_err}"
+                ),
+            );
+        }
+        return Err(err);
+    }
 
     Ok(response)
 }

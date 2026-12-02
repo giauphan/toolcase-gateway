@@ -74,7 +74,7 @@ pub fn video_job_response(
         return Err(io::Error::new(
             io::ErrorKind::TimedOut,
             format!(
-                "video generation submission status is unknown (job_id={}); previous submission timed out or interrupted, retryable",
+                "video generation submission status is unknown (status=submission_unknown, job_id={}); previous submission timed out or interrupted, retryable",
                 existing.job_id
             ),
         ));

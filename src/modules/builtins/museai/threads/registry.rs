@@ -14,6 +14,7 @@ pub struct TrackedThread {
     pub created_at: u64,
     pub base_url: String,
     pub config: Config,
+    pub account_id: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -23,6 +24,8 @@ pub struct PersistedThreadRecord {
     pub base_url: String,
     #[serde(default)]
     pub retention_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
 }
 
 pub fn thread_state_dir() -> PathBuf {
@@ -56,6 +59,7 @@ pub fn save_thread_to_disk(thread: &TrackedThread) {
         created_at: thread.created_at,
         base_url: thread.base_url.clone(),
         retention_secs: thread.config.museai_thread_retention_secs,
+        account_id: thread.account_id.clone(),
     };
     if let Ok(bytes) = serde_json::to_vec(&record) {
         let _ = std::fs::write(path, bytes);
@@ -95,6 +99,7 @@ pub fn sync_threads_from_disk() {
                     created_at: record.created_at,
                     base_url: record.base_url,
                     config,
+                    account_id: record.account_id,
                 });
             }
         }
@@ -121,6 +126,15 @@ pub fn tracked_threads() -> &'static Mutex<Vec<TrackedThread>> {
 }
 
 pub fn register_thread(thread_id: String, base_url: String, config: Config) {
+    register_thread_with_account(thread_id, base_url, config, None);
+}
+
+pub fn register_thread_with_account(
+    thread_id: String,
+    base_url: String,
+    config: Config,
+    account_id: Option<String>,
+) {
     let created_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -130,10 +144,33 @@ pub fn register_thread(thread_id: String, base_url: String, config: Config) {
         created_at,
         base_url,
         config,
+        account_id,
     };
     save_thread_to_disk(&thread);
     if let Ok(mut threads) = tracked_threads().lock() {
         threads.retain(|t| t.id != thread.id);
         threads.push(thread);
     }
+}
+
+/// Looks up the Muse account ID associated with a thread ID (for CVM affinity).
+pub fn lookup_thread_account(thread_id: &str) -> Option<String> {
+    if thread_id.trim().is_empty() {
+        return None;
+    }
+    if let Ok(threads) = tracked_threads().lock() {
+        if let Some(found) = threads.iter().find(|t| t.id == thread_id) {
+            if found.account_id.is_some() {
+                return found.account_id.clone();
+            }
+        }
+    }
+    let dir = thread_state_dir();
+    let filename = format!("thread-{}.json", sanitize_thread_filename(thread_id));
+    let path = dir.join(filename);
+    let bytes = std::fs::read(path).ok()?;
+    let record = serde_json::from_slice::<PersistedThreadRecord>(&bytes).ok()?;
+    (record.id == thread_id)
+        .then_some(record.account_id)
+        .flatten()
 }

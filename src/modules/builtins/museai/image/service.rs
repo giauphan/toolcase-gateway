@@ -1,159 +1,21 @@
 //! Muse image generation application service.
 
 use crate::config::Config;
-use crate::providers::museai::chat::{request_museai_chat_completion, ArtifactWait};
+use crate::providers::museai::accounts::MuseAccountPool;
+use crate::providers::museai::chat::{
+    request_museai_chat_completion, request_museai_chat_completion_with_pool, ArtifactWait,
+};
+use crate::providers::museai::queue::{global_muse_job_queue, MuseJobQueue};
 use std::io;
-use std::time::{SystemTime, UNIX_EPOCH};
-use uuid::Uuid;
+use std::sync::Arc;
 
 use super::lifecycle::{
-    is_valid_job_id, load_image_job, reserve_image_job, update_image_job,
+    is_image_reservation_abandoned, load_image_job, mark_image_reservation_abandoned,
+    reserve_image_job, try_claim_retryable_image_job, update_image_job,
     update_image_job_with_thread, ImageJobRecord,
 };
-use super::url::{
-    build_image_prompt, extract_image_url_from_text, map_size_to_aspect_ratio,
-    normalize_image_model, DEFAULT_IMAGE_ASPECT_RATIO, SUPPORTED_IMAGE_ASPECT_RATIOS,
-};
-
-#[derive(Debug)]
-pub struct ValidatedImageRequest {
-    pub allocated_job_id: String,
-    pub prompt: String,
-    pub upstream_model: String,
-    pub requested_model: String,
-    pub aspect_ratio: String,
-    pub existing_job: Option<ImageJobRecord>,
-    pub submission_key: Option<String>,
-    pub request_json: Vec<u8>,
-    pub now: u64,
-}
-
-pub fn parse_and_validate_image_request(request_body: &[u8]) -> io::Result<ValidatedImageRequest> {
-    let body: serde_json::Value = if request_body.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "request body cannot be empty",
-        ));
-    } else {
-        serde_json::from_slice(request_body)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
-    };
-
-    let prompt = body
-        .get("prompt")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "prompt is required and must not be empty",
-            )
-        })?
-        .to_string();
-
-    let raw_ratio = if let Some(ratio_val) = body.get("aspect_ratio").and_then(|v| v.as_str()) {
-        let trimmed = ratio_val.trim();
-        if !SUPPORTED_IMAGE_ASPECT_RATIOS.contains(&trimmed) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "unsupported aspect_ratio '{trimmed}'; supported: {}",
-                    SUPPORTED_IMAGE_ASPECT_RATIOS.join(", ")
-                ),
-            ));
-        }
-        trimmed
-    } else if let Some(size_val) = body.get("size").and_then(|v| v.as_str()) {
-        let trimmed = size_val.trim();
-        map_size_to_aspect_ratio(trimmed).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("unsupported size '{trimmed}' for image aspect ratio"),
-            )
-        })?
-    } else {
-        DEFAULT_IMAGE_ASPECT_RATIO
-    };
-
-    let aspect_ratio = raw_ratio.to_string();
-
-    let requested_model = body
-        .get("model")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("muse-image")
-        .to_string();
-    let upstream_model = normalize_image_model(&requested_model).to_string();
-
-    let submission_key = body
-        .get("submission_key")
-        .or_else(|| body.get("idempotency_key"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| {
-            if s.len() > 256 {
-                Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "submission_key exceeds maximum length of 256",
-                ))
-            } else {
-                Ok(s.to_string())
-            }
-        })
-        .transpose()?;
-
-    let allocated_job_id = if let Some(id_val) = body.get("id").and_then(|v| v.as_str()) {
-        let trimmed = id_val.trim();
-        if !is_valid_job_id(trimmed) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid 'id' parameter; must contain only alphanumeric characters, '-', or '_', max 128 chars",
-            ));
-        }
-        trimmed.to_string()
-    } else {
-        format!("image-{}", Uuid::new_v4())
-    };
-
-    let full_prompt = build_image_prompt(&upstream_model, &prompt, &aspect_ratio);
-
-    let mut request_val = serde_json::json!({
-        "model": "muse",
-        "job_id": allocated_job_id,
-        "messages": [
-            {"role": "user", "content": full_prompt}
-        ]
-    });
-
-    if let Ok(Some(tid)) = crate::providers::museai::chat::extract_thread_id(request_body) {
-        request_val["thread_id"] = serde_json::Value::String(tid);
-    }
-
-    let request_json = serde_json::to_vec(&request_val)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-
-    let existing_job = load_image_job(&allocated_job_id).ok();
-
-    Ok(ValidatedImageRequest {
-        allocated_job_id,
-        prompt,
-        upstream_model,
-        requested_model,
-        aspect_ratio,
-        existing_job,
-        submission_key,
-        request_json,
-        now,
-    })
-}
+pub use super::request::{parse_and_validate_image_request, ValidatedImageRequest};
+use super::url::extract_image_url_from_text;
 
 fn create_init_job_record(req: &ValidatedImageRequest) -> ImageJobRecord {
     ImageJobRecord {
@@ -164,6 +26,7 @@ fn create_init_job_record(req: &ValidatedImageRequest) -> ImageJobRecord {
         prompt: req.prompt.clone(),
         aspect_ratio: req.aspect_ratio.clone(),
         thread_id: None,
+        requested_thread_id: req.requested_thread_id.clone(),
         created_at: req.now,
         last_activity_at: req.now,
         status: "submitting".to_string(),
@@ -175,26 +38,112 @@ fn create_init_job_record(req: &ValidatedImageRequest) -> ImageJobRecord {
     }
 }
 
-fn check_or_reserve_image_job(
+fn validate_existing_image_params_match(
     req: &ValidatedImageRequest,
+    existing: &ImageJobRecord,
+) -> io::Result<()> {
+    if (!existing.prompt.is_empty() && existing.prompt != req.prompt)
+        || existing.requested_model != req.requested_model
+        || existing.aspect_ratio != req.aspect_ratio
+        || existing.requested_thread_id != req.requested_thread_id
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "submission_key or id already belongs to job '{}' with different prompt, model, aspect_ratio, or thread_id",
+                existing.job_id
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn resume_existing_retryable_job(
+    req: &mut ValidatedImageRequest,
+    existing: &ImageJobRecord,
+    allow_existing_in_flight: bool,
 ) -> io::Result<Option<serde_json::Value>> {
-    if let Some(existing) = &req.existing_job {
-        if existing.status == "completed" && !existing.image_url.is_empty() {
-            return Ok(Some(image_job_response(existing)));
+    validate_existing_image_params_match(req, existing)?;
+    if let Some(current) = try_claim_retryable_image_job(&existing.job_id)? {
+        validate_existing_image_params_match(req, &current)?;
+        if (current.status == "completed" && !current.image_url.is_empty())
+            || (allow_existing_in_flight && current.status == "submitting")
+        {
+            return Ok(Some(image_job_response(&current)));
         }
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            format!(
+                "image generation already in progress (status={})",
+                current.status
+            ),
+        ));
+    }
+    req.allocated_job_id = existing.job_id.clone();
+    req.now = existing.created_at;
+    if let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(&req.request_json) {
+        val["job_id"] = serde_json::Value::String(existing.job_id.clone());
+        if let Ok(updated_json) = serde_json::to_vec(&val) {
+            req.request_json = updated_json;
+        }
+    }
+    Ok(None)
+}
+
+fn resolve_existing_image_job(
+    req: &mut ValidatedImageRequest,
+    existing: &ImageJobRecord,
+    allow_existing_in_flight: bool,
+) -> io::Result<Option<serde_json::Value>> {
+    validate_existing_image_params_match(req, existing)?;
+    if existing.status == "completed" && !existing.image_url.is_empty() {
+        return Ok(Some(image_job_response(existing)));
+    }
+    if existing.status == "approval_required"
+        || existing.status == "failed"
+        || (existing.status == "submitting" && is_image_reservation_abandoned(&existing.job_id))
+    {
+        return resume_existing_retryable_job(req, existing, allow_existing_in_flight);
+    }
+    if allow_existing_in_flight && existing.status == "submitting" {
+        return Ok(Some(image_job_response(existing)));
+    }
+    Err(io::Error::new(
+        io::ErrorKind::WouldBlock,
+        format!(
+            "image generation already in progress (status={})",
+            existing.status
+        ),
+    ))
+}
+
+fn check_or_reserve_image_job(
+    req: &mut ValidatedImageRequest,
+    allow_existing_in_flight: bool,
+) -> io::Result<Option<serde_json::Value>> {
+    if let Some(existing) = req.existing_job.clone() {
+        return resolve_existing_image_job(req, &existing, allow_existing_in_flight);
     }
 
     let init_record = create_init_job_record(req);
     if let Some(existing) = reserve_image_job(&init_record)? {
-        if existing.status == "completed" && !existing.image_url.is_empty() {
-            return Ok(Some(image_job_response(&existing)));
-        }
+        return resolve_existing_image_job(req, &existing, allow_existing_in_flight);
     }
     Ok(None)
 }
 
 pub fn create_image(request_body: &[u8], config: &Config) -> io::Result<serde_json::Value> {
     create_image_with_completion(request_body, config, request_museai_chat_completion)
+}
+
+pub fn create_image_with_pool(
+    request_body: &[u8],
+    config: &Config,
+    pool: Option<Arc<MuseAccountPool>>,
+) -> io::Result<serde_json::Value> {
+    create_image_with_completion(request_body, config, move |body, cfg, wait| {
+        request_museai_chat_completion_with_pool(body, cfg, wait, pool.as_deref())
+    })
 }
 
 pub fn create_image_with_completion<F>(
@@ -205,8 +154,8 @@ pub fn create_image_with_completion<F>(
 where
     F: Fn(&[u8], &Config, ArtifactWait) -> io::Result<String>,
 {
-    let req = parse_and_validate_image_request(request_body)?;
-    if let Some(cached) = check_or_reserve_image_job(&req)? {
+    let mut req = parse_and_validate_image_request(request_body)?;
+    if let Some(cached) = check_or_reserve_image_job(&mut req, false)? {
         return Ok(cached);
     }
 
@@ -217,6 +166,17 @@ pub fn submit_image(request_body: &[u8], config: &Config) -> io::Result<serde_js
     submit_image_with_completion(request_body, config, request_museai_chat_completion)
 }
 
+pub fn submit_image_with_pool(
+    request_body: &[u8],
+    config: &Config,
+    pool: Option<Arc<MuseAccountPool>>,
+    queue: Option<&MuseJobQueue>,
+) -> io::Result<serde_json::Value> {
+    submit_image_with_completion_and_queue(request_body, config, queue, move |body, cfg, wait| {
+        request_museai_chat_completion_with_pool(body, cfg, wait, pool.as_deref())
+    })
+}
+
 pub fn submit_image_with_completion<F>(
     request_body: &[u8],
     config: &Config,
@@ -225,8 +185,20 @@ pub fn submit_image_with_completion<F>(
 where
     F: Fn(&[u8], &Config, ArtifactWait) -> io::Result<String> + Send + Sync + 'static,
 {
-    let req = parse_and_validate_image_request(request_body)?;
-    if let Some(cached) = check_or_reserve_image_job(&req)? {
+    submit_image_with_completion_and_queue(request_body, config, None, request_completion)
+}
+
+pub fn submit_image_with_completion_and_queue<F>(
+    request_body: &[u8],
+    config: &Config,
+    queue: Option<&MuseJobQueue>,
+    request_completion: F,
+) -> io::Result<serde_json::Value>
+where
+    F: Fn(&[u8], &Config, ArtifactWait) -> io::Result<String> + Send + Sync + 'static,
+{
+    let mut req = parse_and_validate_image_request(request_body)?;
+    if let Some(cached) = check_or_reserve_image_job(&mut req, true)? {
         return Ok(cached);
     }
 
@@ -234,7 +206,7 @@ where
         "INFO",
         "museai_image",
         &format!(
-            "Reserved and submitted image job {} for prompt '{}' (ratio={})",
+            "Reserved and queued image job {} for prompt '{}' (ratio={})",
             req.allocated_job_id, req.prompt, req.aspect_ratio
         ),
     );
@@ -256,10 +228,36 @@ where
         "data": []
     });
 
+    let job_id_for_err = req.allocated_job_id.clone();
     let config_clone = config.clone();
-    std::thread::spawn(move || {
-        let _ = finish_image_request(req, &config_clone, request_completion);
-    });
+    let enqueue_task = move || {
+        if let Err(exec_err) = finish_image_request(req, &config_clone, request_completion) {
+            crate::runtime::logger::log_message(
+                "ERROR",
+                "museai_image",
+                &format!("Queued image job failed: {exec_err}"),
+            );
+        }
+    };
+    let enqueue_res = match queue {
+        Some(q) => q.enqueue(enqueue_task),
+        None => global_muse_job_queue().enqueue(enqueue_task),
+    };
+    if let Err(err) = enqueue_res {
+        if let Err(update_err) =
+            update_image_job(&job_id_for_err, "failed", None, Some(&err.to_string()))
+        {
+            crate::runtime::logger::log_message(
+                "WARN",
+                "museai_image",
+                &format!(
+                    "Failed to mark unqueued image job {job_id_for_err} as failed ({update_err}); reclaiming reservation"
+                ),
+            );
+            mark_image_reservation_abandoned(&job_id_for_err);
+        }
+        return Err(err);
+    }
 
     Ok(response)
 }
@@ -372,6 +370,7 @@ where
         prompt: req.prompt.clone(),
         aspect_ratio: req.aspect_ratio.clone(),
         thread_id,
+        requested_thread_id: req.requested_thread_id.clone(),
         created_at: req.now,
         last_activity_at: req.now,
         status: "completed".to_string(),

@@ -421,3 +421,102 @@ fn test_dashboard_muse_cleanup_cron_config_and_manual_trigger() {
     let _ = fs::remove_file(tmp_env);
     let _ = fs::remove_file(tmp_json);
 }
+
+#[test]
+fn test_dashboard_update_muse_config_returns_500_when_persistent_save_fails() {
+    let tmp_env = std::env::temp_dir().join(format!("test_env_fail_{}", uuid::Uuid::new_v4()));
+    let bad_json_dir = std::env::temp_dir().join(format!("test_cfg_dir_{}", uuid::Uuid::new_v4()));
+    fs::write(&tmp_env, "GW_LISTEN_PORT=20129\n").unwrap();
+    fs::create_dir_all(&bad_json_dir).unwrap();
+
+    let store = ConfigStore::new_with_limits_and_config_file(
+        test_config(),
+        tmp_env.clone(),
+        bad_json_dir.clone(),
+        256,
+        1024 * 1024,
+    );
+
+    let payload = serde_json::to_vec(&serde_json::json!({
+        "base_url": "https://persisted-fail.example.com",
+        "max_concurrent_per_account": 3
+    }))
+    .unwrap();
+    let (head, body) = request_gateway("POST", "/api/v1/dashboard/muse-config", &payload, &store);
+    assert_eq!(head.status, 500);
+    let err_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let msg = err_json["error"]["message"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        msg.contains("runtime configuration updated") && msg.contains("failed to save"),
+        "unexpected error body: {err_json}"
+    );
+    assert_eq!(
+        store.snapshot().museai_base_url,
+        "https://persisted-fail.example.com"
+    );
+
+    let _ = fs::remove_file(tmp_env);
+    let _ = fs::remove_dir_all(bad_json_dir);
+}
+
+#[test]
+fn test_dashboard_muse_config_rejects_invalid_zeros_and_reports_pool_configured() {
+    let tmp_env = std::env::temp_dir().join(format!("test_env_zero_{}", uuid::Uuid::new_v4()));
+    let tmp_json =
+        std::env::temp_dir().join(format!("test_cfg_zero_{}.json", uuid::Uuid::new_v4()));
+    fs::write(&tmp_env, "GW_LISTEN_PORT=20129\n").unwrap();
+
+    let mut cfg = test_config();
+    cfg.museai_cookie = String::new();
+    cfg.museai_access_token = String::new();
+    let store = ConfigStore::new_with_limits_and_config_file(
+        cfg,
+        tmp_env.clone(),
+        tmp_json.clone(),
+        256,
+        1024 * 1024,
+    );
+    store
+        .add_muse_accounts_persisted(vec![toolcase_gateway::museai::MuseAccount {
+            id: "pool-only".to_string(),
+            label: "Pool Only".to_string(),
+            base_url: "https://muse.ai".to_string(),
+            cookie: "pool-cookie-only".to_string(),
+            ws_url: String::new(),
+            vm_id: String::new(),
+            access_token: String::new(),
+            notary_token: String::new(),
+            proxy_url: None,
+            enabled: true,
+        }])
+        .unwrap();
+
+    for field in [
+        "queue_workers",
+        "max_concurrent_per_account",
+        "account_cooldown_secs",
+        "max_queue_depth",
+    ] {
+        let bad = serde_json::to_vec(&serde_json::json!({ field: 0 })).unwrap();
+        let (head, _) = request_gateway("POST", "/api/v1/dashboard/muse-config", &bad, &store);
+        assert_eq!(head.status, 400, "expected 400 when {field}=0");
+    }
+
+    // session_cache_ttl_secs=0 remains valid and pool-only setup reports configured=true.
+    let ok_payload = serde_json::to_vec(&serde_json::json!({
+        "session_cache_ttl_secs": 0,
+        "max_queue_depth": 500
+    }))
+    .unwrap();
+    let (ok_head, ok_body) =
+        request_gateway("POST", "/api/v1/dashboard/muse-config", &ok_payload, &store);
+    assert_eq!(ok_head.status, 200);
+    let json: serde_json::Value = serde_json::from_slice(&ok_body).unwrap();
+    assert_eq!(json["museai"]["configured"], true);
+
+    let _ = fs::remove_file(tmp_env);
+    let _ = fs::remove_file(tmp_json);
+}

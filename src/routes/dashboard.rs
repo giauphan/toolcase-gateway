@@ -112,6 +112,33 @@ pub fn dispatch_dashboard_route(
                 crate::features::dashboard::handle_muse_manual_cleanup(c, b, store)
             })
         }
+        "/api/v1/dashboard/muse/accounts" => {
+            if request.method.eq_ignore_ascii_case("get") {
+                handle_get(client, request, "dashboard muse accounts", |c| {
+                    crate::features::dashboard::handle_list_muse_accounts(c, store)
+                })
+            } else {
+                handle_post(client, request, "dashboard muse accounts", |c, b| {
+                    crate::features::dashboard::handle_upsert_muse_accounts(c, b, store)
+                })
+            }
+        }
+        "/api/v1/dashboard/muse/accounts/remove" => {
+            handle_post(client, request, "dashboard muse accounts/remove", |c, b| {
+                crate::features::dashboard::handle_remove_muse_account(c, b, store)
+            })
+        }
+        "/api/v1/dashboard/muse/accounts/toggle" => {
+            handle_post(client, request, "dashboard muse accounts/toggle", |c, b| {
+                crate::features::dashboard::handle_toggle_muse_account(c, b, store)
+            })
+        }
+        "/api/v1/dashboard/muse/accounts/reset-cooldown" => handle_post(
+            client,
+            request,
+            "dashboard muse accounts/reset-cooldown",
+            |c, b| crate::features::dashboard::handle_reset_muse_cooldown(c, b, store),
+        ),
         "/api/v1/dashboard/jev-config" => {
             handle_post(client, request, "dashboard jev-config", |c, b| {
                 crate::features::dashboard::handle_update_jev_config(c, b, store)
@@ -418,7 +445,12 @@ pub fn dispatch_muse_config_route(
         }
         "/muse-ai/v1/config/har" | "/api/v1/muse-config/har" => {
             if request.method.eq_ignore_ascii_case("post") {
-                crate::features::har::apply_har_config(client, &request.body, store)?;
+                crate::features::har::apply_har_config_for_path(
+                    client,
+                    &request.path,
+                    &request.body,
+                    store,
+                )?;
                 Ok(Some(200))
             } else {
                 write_error(

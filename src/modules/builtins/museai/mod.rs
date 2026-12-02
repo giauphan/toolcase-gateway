@@ -1,3 +1,4 @@
+pub mod accounts;
 pub mod approval;
 pub mod business;
 pub mod chat;
@@ -7,27 +8,31 @@ pub mod lifecycle;
 pub mod media;
 pub mod noise;
 pub mod protocol;
+pub mod queue;
 pub mod session;
 pub mod threads;
 pub mod transport;
 pub mod video;
 
+pub use accounts::{MuseAccount, MuseAccountPool, MuseAccountSummary};
 pub use approval::{ApprovalCoordinator, CoordinateResult, MuseSentinelClient, SentinelClient};
-pub use chat::request_museai_chat_completion;
+pub use chat::{request_museai_chat_completion, request_museai_chat_completion_with_pool};
 pub use handlers::{
-    handle_create_video, handle_create_video_request, handle_get_video, handle_get_video_content,
-    handle_get_video_request, handle_museai_chat_completions, handle_museai_thread_cleanup,
-    handle_museai_threads_cleanup_run, handle_museai_v1, handle_update_video_prompt,
-    is_sync_requested, write_chat_completion,
+    handle_create_video, handle_create_video_request, handle_create_video_request_with_pool,
+    handle_get_video, handle_get_video_content, handle_get_video_request,
+    handle_museai_chat_completions, handle_museai_chat_completions_with_pool,
+    handle_museai_thread_cleanup, handle_museai_threads_cleanup_run, handle_museai_v1,
+    handle_update_video_prompt, is_sync_requested, write_chat_completion,
 };
 pub use image::{
-    build_image_prompt, create_image, create_image_with_completion, extract_image_url_from_text,
-    find_image_media, handle_create_image, handle_create_image_request, handle_get_image,
+    build_image_prompt, create_image, create_image_with_completion, create_image_with_pool,
+    extract_image_url_from_text, find_image_media, handle_create_image,
+    handle_create_image_request, handle_create_image_request_with_pool, handle_get_image,
     handle_get_image_content, handle_get_image_request, has_image_media, load_image_job,
     load_image_media, normalize_image_model, parse_and_validate_image_request, save_image_job,
-    save_image_media, submit_image, submit_image_with_completion, ImageJobRecord,
-    ValidatedImageRequest, DEFAULT_IMAGE_ASPECT_RATIO, SUPPORTED_IMAGE_ASPECT_RATIOS,
-    SUPPORTED_IMAGE_MODELS,
+    save_image_media, submit_image, submit_image_with_completion, submit_image_with_pool,
+    ImageJobRecord, ValidatedImageRequest, DEFAULT_IMAGE_ASPECT_RATIO,
+    SUPPORTED_IMAGE_ASPECT_RATIOS, SUPPORTED_IMAGE_MODELS,
 };
 pub use lifecycle::{
     append_job_revision, is_submitting_stale, list_video_jobs, load_video_job,

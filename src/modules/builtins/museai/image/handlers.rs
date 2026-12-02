@@ -2,13 +2,18 @@
 
 use crate::config::Config;
 use crate::http::{header_value, write_error, Request};
+use crate::providers::museai::accounts::MuseAccountPool;
 use crate::providers::museai::handlers::is_sync_requested;
+use crate::providers::museai::queue::MuseJobQueue;
 use crate::providers::museai::MuseApprovalRequired;
 use std::io::{self, Write};
 use std::net::TcpStream;
+use std::sync::Arc;
 
 use super::lifecycle::{is_valid_job_id, load_image_job};
-use super::service::{create_image, image_job_response, submit_image};
+use super::service::{
+    create_image, create_image_with_pool, image_job_response, submit_image, submit_image_with_pool,
+};
 
 fn sanitize_host_header(host: Option<&str>) -> Option<&str> {
     host.and_then(|h| {
@@ -32,7 +37,7 @@ pub fn handle_create_image(
     config: &Config,
 ) -> io::Result<()> {
     let wait = is_sync_requested("", &[], request_body);
-    handle_create_image_internal(client, request_body, config, wait, None)
+    handle_create_image_internal(client, request_body, config, wait, None, None, None)
 }
 
 pub fn handle_create_image_request(
@@ -42,7 +47,19 @@ pub fn handle_create_image_request(
 ) -> io::Result<()> {
     let host = sanitize_host_header(header_value(&request.headers, "host"));
     let wait = is_sync_requested(&request.path, &request.headers, &request.body);
-    handle_create_image_internal(client, &request.body, config, wait, host)
+    handle_create_image_internal(client, &request.body, config, wait, host, None, None)
+}
+
+pub fn handle_create_image_request_with_pool(
+    client: &mut TcpStream,
+    request: &Request,
+    config: &Config,
+    pool: Option<Arc<MuseAccountPool>>,
+    queue: Option<&MuseJobQueue>,
+) -> io::Result<()> {
+    let host = sanitize_host_header(header_value(&request.headers, "host"));
+    let wait = is_sync_requested(&request.path, &request.headers, &request.body);
+    handle_create_image_internal(client, &request.body, config, wait, host, pool, queue)
 }
 
 fn handle_create_image_internal(
@@ -51,13 +68,21 @@ fn handle_create_image_internal(
     config: &Config,
     wait: bool,
     host: Option<&str>,
+    pool: Option<Arc<MuseAccountPool>>,
+    queue: Option<&MuseJobQueue>,
 ) -> io::Result<()> {
     if wait {
         let _ = client.set_write_timeout(Some(std::time::Duration::from_secs(360)));
     }
 
     let result = if wait {
-        create_image(request_body, config)
+        if pool.is_some() {
+            create_image_with_pool(request_body, config, pool)
+        } else {
+            create_image(request_body, config)
+        }
+    } else if pool.is_some() || queue.is_some() {
+        submit_image_with_pool(request_body, config, pool, queue)
     } else {
         submit_image(request_body, config)
     };
@@ -209,29 +234,22 @@ pub fn handle_get_image_content(
     let is_head = request.method.eq_ignore_ascii_case("head");
 
     // 1. If local image media is saved in .gw_state/media/{job_id}.{ext}
-    if let Ok((bytes, mime)) = super::media::load_image_media(job_id) {
+    if let Some((path, mime)) = super::media::find_image_media(job_id) {
         let ext = super::media::guess_extension(mime);
         let disposition = if is_download {
             format!("attachment; filename=\"{job_id}.{ext}\"")
         } else {
             format!("inline; filename=\"{job_id}.{ext}\"")
         };
-        let header = format!(
-            "HTTP/1.1 200 OK\r\n\
-             Content-Type: {mime}\r\n\
-             Content-Length: {}\r\n\
-             Accept-Ranges: bytes\r\n\
-             Access-Control-Allow-Origin: *\r\n\
-             Access-Control-Allow-Headers: Range, Content-Type, Accept\r\n\
-             Content-Disposition: {disposition}\r\n\
-             Connection: close\r\n\r\n",
-            bytes.len()
+        let range_header = header_value(&request.headers, "range");
+        return crate::providers::museai::media::stream_media_file(
+            client,
+            &path,
+            mime,
+            &disposition,
+            range_header,
+            is_head,
         );
-        client.write_all(header.as_bytes())?;
-        if !is_head {
-            client.write_all(&bytes)?;
-        }
-        return client.flush();
     }
 
     // 2. Fallback to persisted job record and redirect to upstream/external image URL

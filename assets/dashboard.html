@@ -641,6 +641,36 @@
                   <input type="number" id="cfg-muse-cleanup-interval" name="cleanup_interval_secs" placeholder="300" min="10">
                 </div>
               </div>
+              <div class="grid-2 formgrid">
+                <div class="field-group formgroup">
+                  <label for="cfg-muse-max-concurrent">Max Concurrent Jobs / Account</label>
+                  <input type="number" id="cfg-muse-max-concurrent" name="max_concurrent_per_account" placeholder="2" min="1">
+                </div>
+                <div class="field-group formgroup">
+                  <label for="cfg-muse-cooldown">Account Cooldown (seconds)</label>
+                  <input type="number" id="cfg-muse-cooldown" name="account_cooldown_secs" placeholder="120" min="1">
+                </div>
+              </div>
+              <div class="grid-2 formgrid">
+                <div class="field-group formgroup">
+                  <label for="cfg-muse-session-ttl">Session Cache TTL (seconds)</label>
+                  <input type="number" id="cfg-muse-session-ttl" name="session_cache_ttl_secs" placeholder="300" min="0">
+                </div>
+                <div class="field-group formgroup">
+                  <label for="cfg-muse-queue-workers">Queue Workers</label>
+                  <input type="number" id="cfg-muse-queue-workers" name="queue_workers" placeholder="32" min="1">
+                </div>
+              </div>
+              <div class="grid-2 formgrid">
+                <div class="field-group formgroup">
+                  <label for="cfg-muse-max-queue">Max Queue Depth</label>
+                  <input type="number" id="cfg-muse-max-queue" name="max_queue_depth" placeholder="2000" min="1">
+                </div>
+                <div class="field-group formgroup">
+                  <label for="cfg-muse-proxy">Default Proxy URL (optional)</label>
+                  <input type="text" id="cfg-muse-proxy" name="proxy_url" placeholder="http://user:pass@proxy:8080">
+                </div>
+              </div>
               <div class="btns">
                 <button id="save-muse-btn" type="submit" class="btn primary btn-primary">Save Muse AI Settings</button>
                 <button id="run-muse-cleanup-btn" type="button" class="btn secondary">Run Cleanup Now</button>
@@ -697,6 +727,7 @@
                   <option value="jev">Jev AI Native (jev_key_...)</option>
                   <option value="openrouter">OpenRouter API Key (sk-or-v1-...)</option>
                   <option value="openrouter_browser">OpenRouter Browser Session Cookie</option>
+                  <option value="muse">Muse AI Session Cookie (Multi-Account Round-Robin)</option>
                 </select>
               </div>
               <div class="field-group formgroup">

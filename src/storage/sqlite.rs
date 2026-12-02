@@ -317,6 +317,50 @@ impl StorageRepository for SqliteStorage {
         Ok(())
     }
 
+    fn save_accounts_for_provider(
+        &self,
+        provider: &str,
+        accounts: &[StoredAccount],
+    ) -> Result<(), StorageError> {
+        if let Some(mismatched) = accounts
+            .iter()
+            .find(|acc| !acc.provider.is_empty() && acc.provider != provider)
+        {
+            return Err(StorageError::Database(format!(
+                "account '{}' has provider '{}' which does not match requested provider '{provider}'",
+                mismatched.id, mismatched.provider
+            )));
+        }
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|e| StorageError::Database(e.to_string()))?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM accounts WHERE provider = ?1",
+            params![provider],
+        )?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO accounts (id, provider, key, label, is_active, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, CURRENT_TIMESTAMP)",
+            )?;
+            for acc in accounts {
+                let stored_key =
+                    crate::storage::crypto::protect_secret(&acc.key, &self.encryption_key);
+                stmt.execute(params![
+                    acc.id,
+                    provider,
+                    stored_key,
+                    acc.label,
+                    if acc.is_active { 1 } else { 0 }
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     fn get_stored_modules(&self) -> Result<Vec<StoredModule>, StorageError> {
         let conn = self
             .conn

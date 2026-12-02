@@ -4,9 +4,17 @@
 //! Muse file store, the CVM workspace, and `sandbox://` links). Keeping those
 //! rules here stops the two bounded contexts from depending on each other.
 
+pub mod http_stream;
+pub mod index;
 pub mod types;
 pub mod url;
 
+pub use http_stream::stream_media_file;
+pub use index::{
+    normalize_submission_key, scan_dir_submission_keys, scan_dir_submission_keys_checked,
+    scan_dir_submission_keys_with_status, submission_status_priority, ScanSeedResult,
+    SubmissionKeyIndex,
+};
 pub use types::ArtifactWait;
 pub use url::{
     clean_url_path, extract_candidate_urls, extract_vm_media_path, is_google_drive_file_path,

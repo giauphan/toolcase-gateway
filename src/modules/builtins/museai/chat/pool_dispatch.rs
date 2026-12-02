@@ -1,0 +1,204 @@
+//! Multi-account round-robin dispatch and retryable failover for Muse chat completions.
+
+use super::executor::execute_museai_chat_attempt;
+use super::{extract_continuation_prompt, extract_thread_id, extract_user_prompt};
+use crate::config::Config;
+use crate::providers::museai::accounts::{MuseAccountLease, MuseAccountPool};
+use crate::providers::museai::media::ArtifactWait;
+use crate::providers::museai::session::{
+    bootstrap_museai_config, bootstrap_museai_config_for_lease,
+};
+use std::io;
+use std::time::Duration;
+
+fn extract_muse_http_status(err: &io::Error) -> Option<u16> {
+    let msg = err.to_string();
+    msg.strip_prefix("Muse chat returned HTTP ")
+        .or_else(|| {
+            msg.strip_prefix("Muse.ai session bootstrap failed: returned unexpected status HTTP ")
+        })
+        .or_else(|| msg.strip_prefix("Muse.ai session bootstrap returned unexpected status HTTP "))
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|tok| tok.parse::<u16>().ok())
+}
+
+fn is_auth_refreshable_error(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::PermissionDenied
+        || matches!(extract_muse_http_status(err), Some(401 | 403))
+}
+
+fn is_retryable_account_error(err: &io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::PermissionDenied
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::WouldBlock
+    ) {
+        return true;
+    }
+    if matches!(
+        err.kind(),
+        io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData
+    ) {
+        return false;
+    }
+    matches!(extract_muse_http_status(err), Some(401 | 403 | 429 | 502))
+}
+
+fn acquire_account_with_wait(
+    pool: &MuseAccountPool,
+    exclude_ids: &[String],
+    specific_id: Option<&str>,
+) -> io::Result<MuseAccountLease> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let lease = if let Some(acc_id) = specific_id {
+            pool.acquire_specific_account(acc_id)
+        } else {
+            let exclude_refs: Vec<&str> = exclude_ids.iter().map(String::as_str).collect();
+            pool.acquire_next_account(&exclude_refs)
+        };
+        if let Some(l) = lease {
+            return Ok(l);
+        }
+        if pool.healthy_account_count() == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "All Muse accounts are disabled or on cooldown",
+            ));
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "All Muse accounts are currently at max concurrency; retry shortly",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+pub fn request_museai_chat_completion_with_pool(
+    request_body: &[u8],
+    config: &Config,
+    artifact_wait: ArtifactWait,
+    pool: Option<&MuseAccountPool>,
+) -> io::Result<String> {
+    let existing_thread_id = extract_thread_id(request_body)?;
+    let prompt = if existing_thread_id.is_some() {
+        extract_continuation_prompt(request_body)?
+    } else {
+        extract_user_prompt(request_body)?
+    };
+    let job_id_hint = serde_json::from_slice::<serde_json::Value>(request_body)
+        .ok()
+        .and_then(|v| v.get("job_id").and_then(|j| j.as_str()).map(str::to_string));
+
+    let Some(pool) = pool.filter(|p| p.has_enabled_accounts()) else {
+        let bootstrapped = bootstrap_museai_config(config)?;
+        return execute_museai_chat_attempt(
+            request_body,
+            &prompt,
+            existing_thread_id,
+            job_id_hint.as_deref(),
+            &bootstrapped,
+            artifact_wait,
+            None,
+        );
+    };
+
+    if let Some(ref tid) = existing_thread_id {
+        if let Some(owner_acc) = crate::providers::museai::threads::lookup_thread_account(tid) {
+            let lease = acquire_account_with_wait(pool, &[], Some(&owner_acc))?;
+            return run_leased_attempt(
+                pool,
+                &lease,
+                request_body,
+                &prompt,
+                Some(tid.clone()),
+                job_id_hint.as_deref(),
+                config,
+                artifact_wait,
+            );
+        }
+    }
+
+    let max_attempts = pool.healthy_account_count().clamp(1, 5);
+    let mut tried_ids = Vec::with_capacity(max_attempts);
+    let mut last_err: Option<io::Error> = None;
+
+    for _ in 0..max_attempts {
+        let lease = match acquire_account_with_wait(pool, &tried_ids, None) {
+            Ok(l) => l,
+            Err(e) => {
+                last_err = Some(e);
+                break;
+            }
+        };
+        let acc_id = lease.account_id().to_string();
+        match run_leased_attempt(
+            pool,
+            &lease,
+            request_body,
+            &prompt,
+            existing_thread_id.clone(),
+            job_id_hint.as_deref(),
+            config,
+            artifact_wait,
+        ) {
+            Ok(resp) => return Ok(resp),
+            Err(err) if is_retryable_account_error(&err) => {
+                pool.mark_cooldown(&acc_id, &err.to_string());
+                tried_ids.push(acc_id);
+                last_err = Some(err);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| {
+        io::Error::other("All Muse accounts failed during round-robin execution")
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_leased_attempt(
+    pool: &MuseAccountPool,
+    lease: &MuseAccountLease,
+    request_body: &[u8],
+    prompt: &str,
+    existing_thread_id: Option<String>,
+    job_id_hint: Option<&str>,
+    base_config: &Config,
+    artifact_wait: ArtifactWait,
+) -> io::Result<String> {
+    let acc_id = lease.account_id();
+    let (acc_cfg, _) = lease.effective_config(base_config);
+    let (bootstrapped, used_cache) =
+        bootstrap_museai_config_for_lease(&acc_cfg, pool, lease, false)?;
+
+    match execute_museai_chat_attempt(
+        request_body,
+        prompt,
+        existing_thread_id.clone(),
+        job_id_hint,
+        &bootstrapped,
+        artifact_wait,
+        Some(acc_id),
+    ) {
+        Ok(ok) => Ok(ok),
+        Err(err) if used_cache && is_auth_refreshable_error(&err) => {
+            pool.invalidate_session_cache(acc_id);
+            let (fresh_cfg, _) = bootstrap_museai_config_for_lease(&acc_cfg, pool, lease, true)?;
+            execute_museai_chat_attempt(
+                request_body,
+                prompt,
+                existing_thread_id,
+                job_id_hint,
+                &fresh_cfg,
+                artifact_wait,
+                Some(acc_id),
+            )
+        }
+        Err(err) => Err(err),
+    }
+}

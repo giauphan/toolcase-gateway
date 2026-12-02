@@ -115,6 +115,12 @@
   const cfgMuseAutoCleanup = byId("cfg-muse-auto-cleanup");
   const cfgMuseThreadRetention = byId("cfg-muse-thread-retention");
   const cfgMuseCleanupInterval = byId("cfg-muse-cleanup-interval");
+  const cfgMuseMaxConcurrent = byId("cfg-muse-max-concurrent");
+  const cfgMuseCooldown = byId("cfg-muse-cooldown");
+  const cfgMuseSessionTtl = byId("cfg-muse-session-ttl");
+  const cfgMuseQueueWorkers = byId("cfg-muse-queue-workers");
+  const cfgMuseMaxQueue = byId("cfg-muse-max-queue");
+  const cfgMuseProxy = byId("cfg-muse-proxy");
   const runMuseCleanupBtn = byId("run-muse-cleanup-btn");
   const museCleanupMsg = byId("muse-cleanup-msg");
   const saveMuseBtn = byId("save-muse-btn");
@@ -1968,8 +1974,19 @@
   }
 
   function updateMuseOverviewCard(muse, approval) {
-    if (museStatus) museStatus.textContent = muse.configured ? "Configured" : "Default Config";
-    if (museDesc) museDesc.textContent = "Approval Mode: " + (approval.mode || "off");
+    const accCount = Number(muse.total_accounts || 0);
+    const healthy = Number(muse.healthy_accounts || 0);
+    const queued = Number(muse.queue_depth || 0);
+    if (museStatus) {
+      if (accCount > 0) {
+        museStatus.textContent = healthy + "/" + accCount + " accounts";
+      } else {
+        museStatus.textContent = muse.configured ? "Configured" : "Default Config";
+      }
+    }
+    if (museDesc) {
+      museDesc.textContent = "Approval: " + (approval.mode || "off") + (queued > 0 ? (" · Queue: " + queued) : "");
+    }
   }
 
   function updateOverviewCards(config, providers) {
@@ -2030,6 +2047,12 @@
     }
     setValue(cfgMuseThreadRetention, muse.thread_retention_secs != null ? muse.thread_retention_secs : (config.museai_thread_retention_secs || 172800));
     setValue(cfgMuseCleanupInterval, muse.cleanup_interval_secs != null ? muse.cleanup_interval_secs : (config.museai_cleanup_interval_secs || 300));
+    setValue(cfgMuseMaxConcurrent, muse.max_concurrent_per_account != null ? muse.max_concurrent_per_account : 2);
+    setValue(cfgMuseCooldown, muse.account_cooldown_secs != null ? muse.account_cooldown_secs : 120);
+    setValue(cfgMuseSessionTtl, muse.session_cache_ttl_secs != null ? muse.session_cache_ttl_secs : 300);
+    setValue(cfgMuseQueueWorkers, muse.queue_workers != null ? muse.queue_workers : 32);
+    setValue(cfgMuseMaxQueue, muse.max_queue_depth != null ? muse.max_queue_depth : (muse.queue_max_depth != null ? muse.queue_max_depth : 2000));
+    setValue(cfgMuseProxy, config.museai_proxy_url || "");
   }
 
   function populateProviderConfigForms(config, providers) {
@@ -2056,6 +2079,18 @@
         label: acc.label || "default",
         secret: isCookie ? acc.masked_cookie : acc.masked_api_key,
         type: isCookie ? "Session Cookie" : "API Key"
+      });
+    });
+    const muse = providers.museai || {};
+    (muse.accounts || []).forEach(function(acc) {
+      const statusText = acc.on_cooldown
+        ? ("Cooldown (" + acc.cooldown_remaining_secs + "s)")
+        : (acc.enabled ? "Active" : "Disabled");
+      rows.push({
+        provider: "Muse AI",
+        label: acc.label || acc.id || "default",
+        secret: acc.vm_id || "auto-vm",
+        type: statusText + (acc.in_flight > 0 ? (" · " + acc.in_flight + " running") : "")
       });
     });
 
@@ -2167,6 +2202,15 @@
       const destinationsArray = cfgMuseApprovalDestinations ? cfgMuseApprovalDestinations.value.split(",").map(function(s) { return s.trim(); }).filter(Boolean) : [];
       const typesArray = cfgMuseApprovalTypes ? cfgMuseApprovalTypes.value.split(",").map(function(s) { return s.trim(); }).filter(Boolean) : [];
 
+      function parseOptionalIntegerInput(inputEl) {
+        if (!inputEl) return undefined;
+        const raw = typeof inputEl.value === "string" ? inputEl.value.trim() : "";
+        if (raw === "") return undefined;
+        const numeric = Number.isFinite(inputEl.valueAsNumber) ? inputEl.valueAsNumber : Number(raw);
+        if (!Number.isFinite(numeric) || !Number.isInteger(numeric)) return undefined;
+        return numeric;
+      }
+
       const payload = {
         base_url: cfgMuseBase ? cfgMuseBase.value.trim() : undefined,
         ws_url: cfgMuseWs ? cfgMuseWs.value.trim() : undefined,
@@ -2184,6 +2228,12 @@
         auto_cleanup_threads: cfgMuseAutoCleanup ? cfgMuseAutoCleanup.checked : undefined,
         thread_retention_secs: cfgMuseThreadRetention?.value ? Number.parseInt(cfgMuseThreadRetention.value, 10) : undefined,
         cleanup_interval_secs: cfgMuseCleanupInterval?.value ? Number.parseInt(cfgMuseCleanupInterval.value, 10) : undefined,
+        max_concurrent_per_account: parseOptionalIntegerInput(cfgMuseMaxConcurrent),
+        account_cooldown_secs: parseOptionalIntegerInput(cfgMuseCooldown),
+        session_cache_ttl_secs: parseOptionalIntegerInput(cfgMuseSessionTtl),
+        queue_workers: parseOptionalIntegerInput(cfgMuseQueueWorkers),
+        max_queue_depth: parseOptionalIntegerInput(cfgMuseMaxQueue),
+        proxy_url: cfgMuseProxy ? cfgMuseProxy.value.trim() : undefined,
       };
 
       postJson("/api/v1/dashboard/muse-config", payload)
@@ -2338,6 +2388,25 @@
   // Accounts Form Submission
   function initAddAccountForm() {
     if (!addForm) return;
+    const keysLabel = addForm.querySelector('label[for="jev-keys-input"]');
+    function syncAccountInputHint() {
+      const selectedProvider = providerSelect?.value || "jev";
+      const isCookieProvider = selectedProvider === "openrouter_browser" || selectedProvider === "muse";
+      if (keysLabel) {
+        keysLabel.textContent = isCookieProvider
+          ? "Session Cookies (one session cookie per line)"
+          : "API Keys (one per line, or comma separated)";
+      }
+      if (keysInput) {
+        keysInput.placeholder = isCookieProvider
+          ? "team-alpha:datr=...; hatch_sess=...\nteam-beta:datr=...; hatch_sess=..."
+          : "jev_key_primary\njev_key_secondary";
+      }
+    }
+    if (providerSelect) {
+      providerSelect.addEventListener("change", syncAccountInputHint);
+      syncAccountInputHint();
+    }
     addForm.addEventListener("submit", function(ev) {
       ev.preventDefault();
       setMessageVisible(okMsg, false);
@@ -2350,7 +2419,11 @@
         return;
       }
 
-      const keys = raw.split(/[\r\n,]+/).map(function(k) { return k.trim(); }).filter(Boolean);
+      const selectedProvider = providerSelect?.value || "jev";
+      const isCookieProvider = selectedProvider === "openrouter_browser" || selectedProvider === "muse";
+      const keys = (isCookieProvider ? raw.split(/[\r\n]+/) : raw.split(/[\r\n,]+/))
+        .map(function(k) { return k.trim(); })
+        .filter(Boolean);
       if (!keys.length) {
         errMsg.textContent = "No valid keys detected.";
         setMessageVisible(errMsg, true);
@@ -2360,12 +2433,17 @@
       submitBtn.disabled = true;
       submitBtn.textContent = "Adding...";
 
-      const selectedProvider = providerSelect?.value || "jev";
-      const payload = {
-        provider: selectedProvider,
-        api_keys: keys,
-        label: labelInput?.value.trim() || undefined
-      };
+      const payload = selectedProvider === "muse"
+        ? {
+            provider: "muse",
+            accounts: keys,
+            label: labelInput?.value.trim() || undefined
+          }
+        : {
+            provider: selectedProvider,
+            api_keys: keys,
+            label: labelInput?.value.trim() || undefined
+          };
 
       postJson("/api/v1/dashboard/accounts", payload)
       .then(function(result) {

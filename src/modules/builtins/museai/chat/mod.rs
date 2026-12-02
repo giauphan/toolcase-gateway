@@ -1,17 +1,18 @@
 mod executor;
+mod media_sync;
 mod parser;
+mod pool_dispatch;
 mod prompt;
 mod stream;
 
 pub use crate::providers::museai::media::ArtifactWait;
-pub use executor::{
-    request_museai_chat_completion, MUSE_POST_COMPLETION_IMAGE_WAIT_SECS,
-    MUSE_POST_COMPLETION_WAIT_SECS,
-};
+pub use executor::request_museai_chat_completion;
+pub use media_sync::{MUSE_POST_COMPLETION_IMAGE_WAIT_SECS, MUSE_POST_COMPLETION_WAIT_SECS};
 pub use parser::{
     explicit_video_refusal, extract_video_url_from_stream, find_image_url_in_json,
     find_video_url_in_json, parse_assistant_content_from_json,
 };
+pub use pool_dispatch::request_museai_chat_completion_with_pool;
 pub use prompt::{
     build_muse_chat_request, build_muse_chat_request_with_items,
     build_muse_chat_request_with_session, extract_attachment_items, extract_continuation_prompt,

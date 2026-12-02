@@ -73,9 +73,24 @@ pub fn dispatch_muse_chat_route(
     config: &Config,
     clean_path: &str,
 ) -> io::Result<Option<u16>> {
+    dispatch_muse_chat_route_with_pool(client, request, config, None, clean_path)
+}
+
+pub fn dispatch_muse_chat_route_with_pool(
+    client: &mut TcpStream,
+    request: &crate::http::Request,
+    config: &Config,
+    pool: Option<&crate::providers::museai::accounts::MuseAccountPool>,
+    clean_path: &str,
+) -> io::Result<Option<u16>> {
     if clean_path == "/muse-ai/v1/chat/completions" || clean_path == "/muse-ai/chat/completions" {
         return if request.method.eq_ignore_ascii_case("post") {
-            crate::museai::handle_museai_chat_completions(client, &request.body, config)?;
+            crate::museai::handle_museai_chat_completions_with_pool(
+                client,
+                &request.body,
+                config,
+                pool,
+            )?;
             Ok(Some(200))
         } else {
             write_error(
@@ -179,12 +194,25 @@ pub fn dispatch_muse_image_route(
     config: &Config,
     clean_path: &str,
 ) -> io::Result<Option<u16>> {
+    dispatch_muse_image_route_with_pool(client, request, config, None, None, clean_path)
+}
+
+pub fn dispatch_muse_image_route_with_pool(
+    client: &mut TcpStream,
+    request: &crate::http::Request,
+    config: &Config,
+    pool: Option<std::sync::Arc<crate::providers::museai::accounts::MuseAccountPool>>,
+    queue: Option<&crate::providers::museai::queue::MuseJobQueue>,
+    clean_path: &str,
+) -> io::Result<Option<u16>> {
     if clean_path == "/muse-ai/v1/create-image"
         || clean_path == "/muse-ai/create-image"
         || clean_path == "/v1/images/generations"
     {
         return if request.method.eq_ignore_ascii_case("post") {
-            crate::museai::handle_create_image_request(client, request, config)?;
+            crate::museai::handle_create_image_request_with_pool(
+                client, request, config, pool, queue,
+            )?;
             Ok(Some(200))
         } else {
             write_error(
@@ -235,9 +263,22 @@ pub fn dispatch_muse_video_route(
     config: &Config,
     clean_path: &str,
 ) -> io::Result<Option<u16>> {
+    dispatch_muse_video_route_with_pool(client, request, config, None, None, clean_path)
+}
+
+pub fn dispatch_muse_video_route_with_pool(
+    client: &mut TcpStream,
+    request: &crate::http::Request,
+    config: &Config,
+    pool: Option<std::sync::Arc<crate::providers::museai::accounts::MuseAccountPool>>,
+    queue: Option<&crate::providers::museai::queue::MuseJobQueue>,
+    clean_path: &str,
+) -> io::Result<Option<u16>> {
     if clean_path == "/muse-ai/v1/create-video" {
         return if request.method.eq_ignore_ascii_case("post") {
-            crate::museai::handle_create_video_request(client, request, config)?;
+            crate::museai::handle_create_video_request_with_pool(
+                client, request, config, pool, queue,
+            )?;
             Ok(Some(200))
         } else {
             write_error(

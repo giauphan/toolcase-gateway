@@ -39,7 +39,37 @@ pub fn apply_muse_http_headers<B>(
 
 /// Returns true if the URL points to a loopback host (127.0.0.1, localhost, [::1]).
 pub fn is_loopback_url(url: &str) -> bool {
-    url.contains("://127.0.0.1") || url.contains("://localhost") || url.contains("://[::1]")
+    let Some((_, rest)) = url.trim().split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority);
+    let host = if host_port.starts_with('[') {
+        host_port
+            .strip_prefix('[')
+            .and_then(|s| s.split(']').next())
+            .unwrap_or_default()
+    } else {
+        host_port.split(':').next().unwrap_or_default()
+    };
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+}
+
+/// Validates an optional proxy URL string without silently falling back on malformed inputs.
+pub fn validate_proxy_url(raw_proxy: &str) -> io::Result<()> {
+    let trimmed = raw_proxy.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    ureq::Proxy::new(trimmed).map(|_| ()).map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Invalid Muse proxy URL: {err}"),
+        )
+    })
 }
 
 /// Returns a `ureq::Agent` configured to bypass ambient HTTP/HTTPS proxies for loopback hosts.
@@ -49,6 +79,24 @@ pub fn ureq_agent_for(url: &str) -> ureq::Agent {
         builder = builder.proxy(None);
     }
     ureq::Agent::new_with_config(builder.build())
+}
+
+/// Returns a `ureq::Agent` with optional explicit per-account HTTP/HTTPS proxy (bypassing for loopback).
+/// Fails closed with `InvalidInput` if an explicit non-empty proxy URL cannot be parsed.
+pub fn ureq_agent_for_proxy(url: &str, proxy_url: Option<&str>) -> io::Result<ureq::Agent> {
+    let mut builder = ureq::Agent::config_builder();
+    if is_loopback_url(url) {
+        builder = builder.proxy(None);
+    } else if let Some(raw_proxy) = proxy_url.map(str::trim).filter(|p| !p.is_empty()) {
+        let proxy = ureq::Proxy::new(raw_proxy).map_err(|err| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Invalid Muse per-account proxy URL: {err}"),
+            )
+        })?;
+        builder = builder.proxy(Some(proxy));
+    }
+    Ok(ureq::Agent::new_with_config(builder.build()))
 }
 
 #[allow(dead_code)]

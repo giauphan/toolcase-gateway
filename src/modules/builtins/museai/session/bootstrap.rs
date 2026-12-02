@@ -29,7 +29,12 @@ fn build_vm_address(config: &Config) -> String {
     }
 }
 
-fn wake_vm_if_needed(base_url: &str, active_vm_id: &str, cookie: &str) {
+fn proxy_opt(config: &Config) -> Option<&str> {
+    let trimmed = config.museai_proxy_url.trim();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+fn wake_vm_if_needed(base_url: &str, active_vm_id: &str, cookie: &str, proxy_url: Option<&str>) {
     if active_vm_id.is_empty() || active_vm_id == "." || active_vm_id == "vm-438" {
         return;
     }
@@ -38,7 +43,11 @@ fn wake_vm_if_needed(base_url: &str, active_vm_id: &str, cookie: &str) {
         "retry_count": 0,
         "connect_attempt_id": uuid::Uuid::new_v4().to_string()
     });
-    let mut wake_req = crate::providers::museai::transport::ureq_agent_for(base_url)
+    let Ok(agent) = crate::providers::museai::transport::ureq_agent_for_proxy(base_url, proxy_url)
+    else {
+        return;
+    };
+    let mut wake_req = agent
         .post(&format!("{base_url}/api/hatch/vm/wake"))
         .header("Content-Type", "application/json")
         .header("Accept", "application/json")
@@ -85,8 +94,10 @@ fn wake_vm_if_needed(base_url: &str, active_vm_id: &str, cookie: &str) {
     }
 }
 
-fn fetch_auth_check_token(base_url: &str, cookie: &str) -> Option<String> {
-    let mut auth_request = crate::providers::museai::transport::ureq_agent_for(base_url)
+fn fetch_auth_check_token(base_url: &str, cookie: &str, proxy_url: Option<&str>) -> Option<String> {
+    let agent =
+        crate::providers::museai::transport::ureq_agent_for_proxy(base_url, proxy_url).ok()?;
+    let mut auth_request = agent
         .post(&format!("{base_url}/api/auth/check"))
         .header("Accept", "application/json")
         .header("Origin", base_url)
@@ -121,10 +132,15 @@ fn fetch_auth_check_token(base_url: &str, cookie: &str) -> Option<String> {
 fn fetch_hatch_token(
     base_url: &str,
     cookie: &str,
+    proxy_url: Option<&str>,
     body: serde_json::Value,
     bootstrapped: &mut Config,
 ) {
-    let mut request = crate::providers::museai::transport::ureq_agent_for(base_url)
+    let Ok(agent) = crate::providers::museai::transport::ureq_agent_for_proxy(base_url, proxy_url)
+    else {
+        return;
+    };
+    let mut request = agent
         .post(&format!("{base_url}/api/hatch/token"))
         .header("Content-Type", "application/json")
         .header("Accept", "application/json")
@@ -163,8 +179,13 @@ fn fetch_hatch_token(
     }
 }
 
-fn fetch_session_metadata(base_url: &str, cookie: &str) -> io::Result<serde_json::Value> {
-    let mut request = crate::providers::museai::transport::ureq_agent_for(base_url)
+fn fetch_session_metadata(
+    base_url: &str,
+    cookie: &str,
+    proxy_url: Option<&str>,
+) -> io::Result<serde_json::Value> {
+    let agent = crate::providers::museai::transport::ureq_agent_for_proxy(base_url, proxy_url)?;
+    let mut request = agent
         .get(&format!("{base_url}/api/session"))
         .header("Accept", "application/json")
         .header("Origin", base_url)
@@ -179,6 +200,17 @@ fn fetch_session_metadata(base_url: &str, cookie: &str) -> io::Result<serde_json
                 io::ErrorKind::PermissionDenied,
                 "Muse.ai session bootstrap failed: authentication rejected (cookie expired or invalid, HTTP 401 Unauthorized). Please update your session cookie in settings.",
             ));
+        }
+        Err(ureq::Error::StatusCode(429)) => {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Muse.ai session bootstrap rate-limited (HTTP 429 Too Many Requests)",
+            ));
+        }
+        Err(ureq::Error::StatusCode(code)) => {
+            return Err(io::Error::other(format!(
+                "Muse.ai session bootstrap failed: returned unexpected status HTTP {code}"
+            )));
         }
         Err(error) => {
             return Err(io::Error::other(format!(
@@ -210,6 +242,12 @@ pub fn bootstrap_museai_config(config: &Config) -> io::Result<Config> {
     } else {
         config.museai_base_url.trim_end_matches('/')
     };
+    let proxy_url = proxy_opt(config);
+    if let Some(raw_proxy) = proxy_url {
+        if !crate::providers::museai::transport::is_loopback_url(base_url) {
+            crate::providers::museai::transport::validate_proxy_url(raw_proxy)?;
+        }
+    }
 
     let vm_address = build_vm_address(config);
     let shared_vm = if config.museai_ws_url.is_empty() {
@@ -238,11 +276,11 @@ pub fn bootstrap_museai_config(config: &Config) -> io::Result<Config> {
             "vmName".to_string(),
             serde_json::Value::String(active_vm_id.clone()),
         );
-        wake_vm_if_needed(base_url, &active_vm_id, &config.museai_cookie);
+        wake_vm_if_needed(base_url, &active_vm_id, &config.museai_cookie, proxy_url);
     }
 
     let mut bootstrapped = config.clone();
-    if let Some(token) = fetch_auth_check_token(base_url, &config.museai_cookie) {
+    if let Some(token) = fetch_auth_check_token(base_url, &config.museai_cookie, proxy_url) {
         bootstrapped.museai_access_token = token;
     }
 
@@ -250,18 +288,24 @@ pub fn bootstrap_museai_config(config: &Config) -> io::Result<Config> {
         fetch_hatch_token(
             base_url,
             &config.museai_cookie,
+            proxy_url,
             serde_json::Value::Object(body),
             &mut bootstrapped,
         );
     }
 
-    let session = fetch_session_metadata(base_url, &config.museai_cookie)?;
+    let session = fetch_session_metadata(base_url, &config.museai_cookie, proxy_url)?;
     validate_muse_session_readiness(&session)?;
     apply_muse_session_metadata(&mut bootstrapped, &session);
     if session.get("vm_state").and_then(|v| v.as_str()) != Some("RUNNING")
         && !bootstrapped.museai_vm_id.is_empty()
     {
-        wake_vm_if_needed(base_url, &bootstrapped.museai_vm_id, &config.museai_cookie);
+        wake_vm_if_needed(
+            base_url,
+            &bootstrapped.museai_vm_id,
+            &config.museai_cookie,
+            proxy_url,
+        );
     }
     if bootstrapped.museai_access_token.is_empty() {
         return Err(io::Error::new(
@@ -270,4 +314,57 @@ pub fn bootstrap_museai_config(config: &Config) -> io::Result<Config> {
         ));
     }
     Ok(bootstrapped)
+}
+
+/// Bootstraps Muse session metadata using `MuseAccountPool` cache when fresh.
+pub fn bootstrap_museai_config_cached(
+    config: &Config,
+    pool: Option<&crate::providers::museai::accounts::MuseAccountPool>,
+    account_id: Option<&str>,
+    force_refresh: bool,
+) -> io::Result<(Config, bool)> {
+    let start_gen = pool
+        .zip(account_id)
+        .and_then(|(p, id)| p.session_generation(id));
+    bootstrap_museai_config_with_generation(config, pool, account_id, start_gen, force_refresh)
+}
+
+/// Bootstraps Muse session metadata bound to the `MuseAccountLease` session generation.
+pub fn bootstrap_museai_config_for_lease(
+    config: &Config,
+    pool: &crate::providers::museai::accounts::MuseAccountPool,
+    lease: &crate::providers::museai::accounts::MuseAccountLease,
+    force_refresh: bool,
+) -> io::Result<(Config, bool)> {
+    bootstrap_museai_config_with_generation(
+        config,
+        Some(pool),
+        Some(lease.account_id()),
+        Some(lease.session_generation()),
+        force_refresh,
+    )
+}
+
+fn bootstrap_museai_config_with_generation(
+    config: &Config,
+    pool: Option<&crate::providers::museai::accounts::MuseAccountPool>,
+    account_id: Option<&str>,
+    session_generation: Option<u64>,
+    force_refresh: bool,
+) -> io::Result<(Config, bool)> {
+    if !force_refresh {
+        if let (Some(p), Some(acc_id)) = (pool, account_id) {
+            if let Some(cached) = p.get_fresh_cached_session(acc_id) {
+                let mut ready = config.clone();
+                cached.apply_to_config(&mut ready);
+                return Ok((ready, true));
+            }
+        }
+    }
+
+    let bootstrapped = bootstrap_museai_config(config)?;
+    if let (Some(p), Some(acc_id)) = (pool, account_id) {
+        p.update_session_cache_for_generation(acc_id, session_generation, &bootstrapped);
+    }
+    Ok((bootstrapped, false))
 }
