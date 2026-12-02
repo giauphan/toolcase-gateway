@@ -45,6 +45,10 @@ fn derive_catalog_docs(
             "https://github.com/giauphan/gateway-modules/tree/main/modules/daily-news#readme"
                 .to_string(),
         ),
+        "proxy-guard" => Some(
+            "https://github.com/giauphan/gateway-modules/tree/main/modules/proxy-guard#readme"
+                .to_string(),
+        ),
         "cohere-provider" => Some("https://docs.cohere.com".to_string()),
         "claude-adapter" => Some("https://docs.anthropic.com".to_string()),
         "groq-fast" => Some("https://console.groq.com/docs".to_string()),
@@ -436,6 +440,27 @@ pub fn get_system_module_catalog() -> Vec<SystemCatalogModule> {
                     text_field("default_sources", "Default Feeds", "hackernews,github,producthunt", "Comma-separated feed sources to query"),
                 ],
             )),
+        ),
+        rich_catalog_item(
+            "proxy-guard",
+            "Proxy Guard",
+            Some("Proxy Guard"),
+            "Native Rust proxy traffic optimizer, 1-IP/multi-proxy pool balancer & bandwidth saver",
+            "/custom/proxy-guard",
+            &[
+                "chat_completions",
+                "models",
+                "traffic_optimization",
+                "adblock",
+                "proxy_interception",
+                "analytics_filtering",
+                "bandwidth_saving",
+                "mcp",
+                "persistent_stdio",
+            ],
+            Some("🛡️"),
+            Some("https://github.com/giauphan/gateway-modules/tree/main/modules/proxy-guard"),
+            Some(super::catalog_schemas::proxy_guard_config_schema()),
         ),
     ]
 }

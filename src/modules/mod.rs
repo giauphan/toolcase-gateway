@@ -4,6 +4,7 @@
 
 pub mod builtins;
 pub mod catalog;
+pub mod catalog_schemas;
 pub mod manifest;
 pub mod personal;
 pub mod registry;

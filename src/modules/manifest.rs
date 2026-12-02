@@ -404,6 +404,31 @@ pub fn is_secret_config_key(key: &str) -> bool {
         || lower.contains("csrf")
 }
 
+/// Returns `true` when `schema` matches the generic 7-field `default_module_config_schema` fallback.
+pub fn is_default_module_config_schema(schema: &serde_json::Value) -> bool {
+    const DEFAULT_KEYS: [&str; 7] = [
+        "base_url",
+        "api_key",
+        "cookie",
+        "default_model",
+        "timeout_secs",
+        "doc_url",
+        "doc_content",
+    ];
+    let Some(fields) = schema.get("fields").and_then(serde_json::Value::as_array) else {
+        return false;
+    };
+    if fields.len() != DEFAULT_KEYS.len() {
+        return false;
+    }
+    fields
+        .iter()
+        .zip(DEFAULT_KEYS.iter())
+        .all(|(field, expected)| {
+            field.get("key").and_then(serde_json::Value::as_str) == Some(*expected)
+        })
+}
+
 /// Normalizes a module's `config_schema` so `module_id`, `namespace`, and `har_endpoint`
 /// always reflect the installed module identifier and route prefix.
 pub fn normalize_module_config_schema(

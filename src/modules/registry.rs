@@ -1,9 +1,8 @@
 //! Authoritative registry for built-in and dynamically installed modules.
 
 use super::manifest::{
-    default_menu_position, default_module_config_schema, normalize_module_config_schema,
-    ModuleDescriptor, ModuleError, ModuleKind, ModuleStatus, PersonalManifest,
-    SubProviderDescriptor,
+    default_menu_position, ModuleDescriptor, ModuleError, ModuleKind, ModuleStatus,
+    PersonalManifest, SubProviderDescriptor,
 };
 use super::validation::{
     validate_module_id, validate_module_namespace, validate_module_protocol, validate_sub_providers,
@@ -66,6 +65,7 @@ fn resolve_personal_icon_and_short_name(
         .unwrap_or_else(|| match id {
             "tiktok-studio" | "TikTok-Creator-Studio-Adapter" => "♬".to_string(),
             "facebook-suite" => "ⓕ".to_string(),
+            "proxy-guard" => "🛡️".to_string(),
             _ => "◫".to_string(),
         });
 
@@ -76,6 +76,7 @@ fn resolve_personal_icon_and_short_name(
                 Some("TikTok Creator Studio".to_string())
             }
             "facebook-suite" => Some("Meta Business Suite".to_string()),
+            "proxy-guard" => Some("Proxy Guard".to_string()),
             _ => None,
         });
 
@@ -116,11 +117,13 @@ impl ModuleRegistry {
 
         let sub_providers = build_sub_providers(manifest.group.as_ref(), ModuleStatus::Enabled)?;
         let next_order = 100 + (self.personal_manifests.len() as i32) * 10;
-        let schema = manifest
-            .config_schema
-            .take()
-            .map(|s| normalize_module_config_schema(s, &id, &ns))
-            .unwrap_or_else(|| default_module_config_schema(&id, &manifest.name, &ns));
+        let schema = super::catalog_schemas::resolve_personal_config_schema(
+            &id,
+            &manifest.name,
+            &ns,
+            Some(&manifest.entrypoint),
+            manifest.config_schema.take(),
+        );
         manifest.config_schema = Some(schema.clone());
         let (icon, short_name) = resolve_personal_icon_and_short_name(
             &id,
@@ -210,11 +213,13 @@ impl ModuleRegistry {
                 }
             }
         }
-        let schema = manifest
-            .config_schema
-            .take()
-            .map(|s| normalize_module_config_schema(s, &id, &ns))
-            .unwrap_or_else(|| default_module_config_schema(&id, &manifest.name, &ns));
+        let schema = super::catalog_schemas::resolve_personal_config_schema(
+            &id,
+            &manifest.name,
+            &ns,
+            Some(&manifest.entrypoint),
+            manifest.config_schema.take(),
+        );
         manifest.config_schema = Some(schema.clone());
 
         let (icon, short_name) = resolve_personal_icon_and_short_name(
@@ -493,9 +498,22 @@ impl ModuleRegistry {
                 );
                 desc.doc_url = url.clone();
                 desc.doc_content = content.clone();
+                let ep = self
+                    .personal_manifests
+                    .get(id)
+                    .map(|m| m.entrypoint.as_str());
+                let resolved_schema = super::catalog_schemas::resolve_personal_config_schema(
+                    id,
+                    &desc.name,
+                    &desc.namespace,
+                    ep,
+                    desc.config_schema.take(),
+                );
+                desc.config_schema = Some(resolved_schema.clone());
                 if let Some(manifest) = self.personal_manifests.get_mut(id) {
                     manifest.doc_url = url;
                     manifest.doc_content = content;
+                    manifest.config_schema = Some(resolved_schema);
                 }
             }
         }
