@@ -1,10 +1,16 @@
 //! Core UI auth session lifecycle, revocation, credential, and rate-limit unit tests.
 
 use super::test_support::new_flaky_storage;
-use super::*;
+use super::{
+    hash_password, Config, CredentialCheck, PasswordChangeError, PasswordChangeOutcome,
+    RevokeOutcome, SessionCreateError, StorageRepository, UiAuthState, LOGIN_WINDOW_SECS,
+    MAX_GLOBAL_IN_FLIGHT_AUTH, MAX_LOGIN_FAILURES, MAX_RATE_LIMIT_IPS, SETTING_UI_CREDENTIALS,
+};
 use crate::storage::{DatabaseEngine, SqliteStorage};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 fn mem_auth() -> (UiAuthState, Config) {
     let storage = Arc::new(

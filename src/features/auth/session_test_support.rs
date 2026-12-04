@@ -1,9 +1,10 @@
 //! Shared fault-injecting storage fakes for UI auth session unit tests.
 
-use super::*;
+use super::{StorageRepository, SETTING_UI_REVOKED_SESSIONS, SETTING_UI_SESSIONS};
 use crate::storage::{DatabaseEngine, SqliteStorage, StorageError};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
 
 pub(super) struct FlakyStorage {
     pub(super) inner: SqliteStorage,

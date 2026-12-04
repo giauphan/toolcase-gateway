@@ -276,6 +276,57 @@ fn offered_media_param_matches(target_media: &str, key: &str, val: &str) -> bool
     false
 }
 
+fn classify_media_range(media: &str, target_type: &str, target_subtype: &str) -> Option<u8> {
+    let (m_type, m_subtype) = media.split_once('/')?;
+    if m_type == target_type && m_subtype == target_subtype {
+        Some(3)
+    } else if m_type == target_type && m_subtype == "*" {
+        Some(2)
+    } else if m_type == "*" && m_subtype == "*" {
+        Some(1)
+    } else {
+        None
+    }
+}
+
+fn parse_q_weight(raw_val: &str) -> f32 {
+    raw_val
+        .trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|q| q.is_finite() && (0.0..=1.0).contains(q))
+        .unwrap_or(0.0)
+}
+
+fn evaluate_accept_item(
+    item: &str,
+    target_media: &str,
+    target_type: &str,
+    target_subtype: &str,
+) -> Option<((u8, u8), f32)> {
+    let mut parts = split_outside_quotes(item, b';').into_iter();
+    let media = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+    let range_class = classify_media_range(&media, target_type, target_subtype)?;
+    let mut weight = 1.0f32;
+    let mut matched_media_params = 0u8;
+    for param in parts {
+        let trimmed = param.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (key, val) = trimmed.split_once('=')?;
+        let k = key.trim();
+        if k.eq_ignore_ascii_case("q") {
+            weight = parse_q_weight(val);
+        } else if offered_media_param_matches(target_media, k, val) {
+            matched_media_params = matched_media_params.saturating_add(1);
+        } else {
+            return None;
+        }
+    }
+    Some(((range_class, matched_media_params), weight))
+}
+
 fn accept_media_weight(headers: &[(String, String)], target_media: &str) -> f32 {
     let Some(raw) = header_value(headers, "accept") else {
         return 0.0;
@@ -287,57 +338,13 @@ fn accept_media_weight(headers: &[(String, String)], target_media: &str) -> f32 
     let mut best_rank = (0u8, 0u8);
     let mut best_q = 0.0f32;
     for item in split_outside_quotes(raw, b',') {
-        let segments = split_outside_quotes(item, b';');
-        let mut parts = segments.into_iter();
-        let media = parts.next().unwrap_or("").trim().to_ascii_lowercase();
-        let Some((m_type, m_subtype)) = media.split_once('/') else {
-            continue;
-        };
-        let range_class: u8 = if m_type == target_type && m_subtype == target_subtype {
-            3
-        } else if m_type == target_type && m_subtype == "*" {
-            2
-        } else if m_type == "*" && m_subtype == "*" {
-            1
-        } else {
-            continue;
-        };
-        let mut weight = 1.0f32;
-        let mut incompatible_param = false;
-        let mut matched_media_params = 0u8;
-        for param in parts {
-            let trimmed = param.trim();
-            if trimmed.is_empty() {
-                continue;
+        if let Some((rank, weight)) =
+            evaluate_accept_item(item, target_media, target_type, target_subtype)
+        {
+            if rank > best_rank || (rank == best_rank && weight > best_q) {
+                best_rank = rank;
+                best_q = weight;
             }
-            if let Some((key, val)) = trimmed.split_once('=') {
-                let k = key.trim();
-                if k.eq_ignore_ascii_case("q") {
-                    weight = val
-                        .trim()
-                        .parse::<f32>()
-                        .ok()
-                        .filter(|q| q.is_finite() && (0.0..=1.0).contains(q))
-                        .unwrap_or(0.0);
-                    // Keep scanning: tolerate offered parameters listed after the weight.
-                    continue;
-                }
-                if offered_media_param_matches(target_media, k, val) {
-                    matched_media_params = matched_media_params.saturating_add(1);
-                    continue;
-                }
-            }
-            // Parameterized media ranges whose parameters are not offered by this representation do not match.
-            incompatible_param = true;
-            break;
-        }
-        if incompatible_param {
-            continue;
-        }
-        let rank = (range_class, matched_media_params);
-        if rank > best_rank || (rank == best_rank && weight > best_q) {
-            best_rank = rank;
-            best_q = weight;
         }
     }
     best_q

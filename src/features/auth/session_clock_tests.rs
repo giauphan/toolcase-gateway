@@ -1,10 +1,17 @@
 //! Wall-clock rollback, delayed-commit, and capacity-eviction regression tests for UI sessions.
 
 use super::test_support::new_flaky_storage;
-use super::*;
+use super::{
+    RevokeOutcome, SessionCreateError, StorageRepository, UiAuthState, UiSession,
+    MAX_ACTIVE_SESSIONS, SETTING_UI_SESSIONS,
+};
 use crate::storage::{DatabaseEngine, SqliteStorage, StorageError};
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Instant;
 
 struct DelayedCommitStorage {
     inner: SqliteStorage,

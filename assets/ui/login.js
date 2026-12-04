@@ -5,22 +5,32 @@
     return document.getElementById(id);
   }
 
+  function hasInvalidNextPrefix(trimmed) {
+    return !trimmed.startsWith("/")
+      || trimmed.startsWith("//")
+      || trimmed.startsWith("/\\")
+      || trimmed.includes("\\");
+  }
+
+  function isDotTraversalSegment(seg) {
+    var decoded = seg;
+    try {
+      decoded = decodeURIComponent(seg);
+    } catch (_) {
+      // Malformed percent escape stays literal for traversal comparison.
+    }
+    return seg === "." || seg === ".." || decoded === "." || decoded === "..";
+  }
+
   function sanitizeNext(raw) {
     if (!raw || typeof raw !== "string") return "/dashboard";
     var trimmed = raw.trim();
-    if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) {
-      return "/dashboard";
-    }
-    if (!trimmed.startsWith("/") || trimmed.startsWith("//") || trimmed.startsWith("/\\") || trimmed.indexOf("\\") !== -1) {
+    if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed) || hasInvalidNextPrefix(trimmed)) {
       return "/dashboard";
     }
     var clean = trimmed.split(/[?#]/)[0];
-    var parts = clean.split("/");
-    for (var i = 0; i < parts.length; i += 1) {
-      var seg = parts[i];
-      var decoded = seg;
-      try { decoded = decodeURIComponent(seg); } catch (_) {}
-      if (seg === "." || seg === ".." || decoded === "." || decoded === "..") {
+    for (var seg of clean.split("/")) {
+      if (isDotTraversalSegment(seg)) {
         return "/dashboard";
       }
     }
@@ -41,24 +51,22 @@
       themeBtn.setAttribute("aria-label", dark ? "Switch to light theme" : "Switch to dark theme");
       themeBtn.setAttribute("title", dark ? "Switch to light theme" : "Switch to dark theme");
     }
-    void document.body.offsetHeight;
+    document.body.getBoundingClientRect();
     document.documentElement.classList.remove("theme-switching");
   }
 
-  (function initTheme() {
-    var dark = false;
+  function resolveInitialDark() {
     try {
       var savedTheme = localStorage.getItem("gw_theme") || localStorage.getItem("tg_theme");
-      if (savedTheme === "dark") {
-        dark = true;
-      } else if (savedTheme === "light") {
-        dark = false;
-      } else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) {
-        dark = true;
-      }
-    } catch (_) {}
-    applyTheme(dark);
-  })();
+      if (savedTheme === "dark") return true;
+      if (savedTheme === "light") return false;
+    } catch (_) {
+      // Ignore storage access restrictions in private browsing modes.
+    }
+    return Boolean(window.matchMedia?.("(prefers-color-scheme: dark)")?.matches);
+  }
+
+  applyTheme(resolveInitialDark());
 
   if (themeBtn) {
     themeBtn.addEventListener("click", function() {
@@ -68,13 +76,15 @@
         var val = dark ? "dark" : "light";
         localStorage.setItem("gw_theme", val);
         localStorage.setItem("tg_theme", val);
-      } catch (_) {}
+      } catch (_) {
+        // Ignore storage write restrictions in private browsing modes.
+      }
     });
   }
 
   var params = new URLSearchParams(window.location.search);
   var nextInput = byId("login-next");
-  var rawNext = params.get("next") || (nextInput && nextInput.value) || "";
+  var rawNext = params.get("next") || nextInput?.value || "";
   var nextPath = sanitizeNext(rawNext);
   if (nextInput) {
     nextInput.value = nextPath;
@@ -115,6 +125,16 @@
     if (okBox) okBox.classList.add("is-hidden");
   }
 
+  function idleSubmitLabel() {
+    return needsSetup ? "Create Account & Sign In" : "Sign In";
+  }
+
+  function restoreSubmitButton() {
+    if (!submitBtn) return;
+    submitBtn.disabled = false;
+    submitBtn.textContent = idleSubmitLabel();
+  }
+
   if (params.get("error") === "invalid") {
     showError("Invalid username or password.");
   }
@@ -122,31 +142,35 @@
   if (togglePwBtn && passwordInput) {
     togglePwBtn.addEventListener("click", function() {
       var isPw = passwordInput.type === "password";
-      passwordInput.type = isPw ? "text" : "password";
+      var nextType = isPw ? "text" : "password";
+      passwordInput.type = nextType;
       if (confirmInput) {
-        confirmInput.type = isPw ? "text" : "password";
+        confirmInput.type = nextType;
       }
       togglePwBtn.textContent = isPw ? "Hide" : "Show";
       togglePwBtn.setAttribute("aria-label", isPw ? "Hide password" : "Show password");
     });
   }
 
+  function setTextIfPresent(el, text) {
+    if (el) el.textContent = text;
+  }
+
   function setSetupMode(enabled, defaultUsername) {
     needsSetup = enabled;
-    if (setupBanner) setupBanner.classList.toggle("is-hidden", !enabled);
-    if (confirmGroup) confirmGroup.classList.toggle("is-hidden", !enabled);
+    setupBanner?.classList.toggle("is-hidden", !enabled);
+    confirmGroup?.classList.toggle("is-hidden", !enabled);
     if (confirmInput) confirmInput.required = enabled;
-    if (modeBadge) modeBadge.textContent = enabled ? "Initial Setup" : "UI Authentication";
-    if (heading) heading.textContent = enabled ? "Create Admin Account" : "Sign in to Gateway UI";
-    if (subtitle) {
-      subtitle.textContent = enabled
+    setTextIfPresent(modeBadge, enabled ? "Initial Setup" : "UI Authentication");
+    setTextIfPresent(heading, enabled ? "Create Admin Account" : "Sign in to Gateway UI");
+    setTextIfPresent(
+      subtitle,
+      enabled
         ? "Set an administrator username and password to secure all gateway web interfaces."
-        : "Enter your administrator credentials to access the dashboard, studios, and module UIs.";
-    }
-    if (submitBtn) submitBtn.textContent = enabled ? "Create Account & Sign In" : "Sign In";
-    if (passwordInput) {
-      passwordInput.setAttribute("autocomplete", enabled ? "new-password" : "current-password");
-    }
+        : "Enter your administrator credentials to access the dashboard, studios, and module UIs."
+    );
+    setTextIfPresent(submitBtn, idleSubmitLabel());
+    passwordInput?.setAttribute("autocomplete", enabled ? "new-password" : "current-password");
     if (enabled && usernameInput && !usernameInput.value && defaultUsername) {
       usernameInput.value = defaultUsername;
     }
@@ -157,7 +181,7 @@
     var timedOut = false;
     var timerId = setTimeout(function() {
       timedOut = true;
-      if (controller) controller.abort();
+      controller?.abort();
     }, 8000);
 
     var fetchOpts = { headers: { "Accept": "application/json" } };
@@ -167,13 +191,13 @@
       .then(function(res) { return res.json(); })
       .then(function(data) {
         clearTimeout(timerId);
-        if (data && data.authenticated) {
+        if (data?.authenticated) {
           // Let the server issue the redirect: GET /login with a valid session 302s to its
           // server-side sanitized `next`, so no client-controlled value drives navigation.
           window.location.reload();
           return data;
         }
-        if (data && data.needs_setup) {
+        if (data?.needs_setup) {
           setSetupMode(true, data.default_username || "admin");
         } else {
           setSetupMode(false, "");
@@ -197,141 +221,162 @@
     submitBtn.disabled = true;
   }
 
-  refreshAuthStatus(true).then(function() {
+  function finishPendingRefresh() {
     statusPending = false;
-    if (submitBtn) {
-      submitBtn.disabled = false;
+    restoreSubmitButton();
+  }
+
+  refreshAuthStatus(true)
+    .then(function() {
+      statusPending = false;
+      if (submitBtn) {
+        submitBtn.disabled = false;
+      }
+    })
+    .catch(function() {
+      // Fallback already handled inside refreshAuthStatus.
+      statusPending = false;
+      if (submitBtn) {
+        submitBtn.disabled = false;
+      }
+    });
+
+  function validateCredentialsForm(username, password) {
+    if (!username) {
+      showError("Username is required.");
+      usernameInput?.focus();
+      return false;
     }
-  });
+    if (!password) {
+      showError("Password is required.");
+      passwordInput?.focus();
+      return false;
+    }
+    if (!needsSetup) {
+      return true;
+    }
+    if (password.length < 8) {
+      showError("Password must be at least 8 characters.");
+      passwordInput?.focus();
+      return false;
+    }
+    var confirmPw = confirmInput ? confirmInput.value : "";
+    if (password !== confirmPw) {
+      showError("Passwords do not match.");
+      confirmInput?.focus();
+      return false;
+    }
+    return true;
+  }
+
+  function parseAuthJsonResponse(res, submitTimer) {
+    return res.text().then(function(text) {
+      clearTimeout(submitTimer);
+      var json = {};
+      if (text) {
+        try {
+          json = JSON.parse(text);
+        } catch (_) {
+          // Non-JSON error body falls back to HTTP status message.
+        }
+      }
+      return { ok: res.ok, status: res.status, json: json };
+    });
+  }
+
+  function handleFailedAuthResult(result, wasSetup) {
+    var msg = result.json?.error?.message
+      || result.json?.message
+      || ("Authentication failed (HTTP " + result.status + ")");
+    showError(msg);
+    if (wasSetup && result.status === 503 && result.json?.session_expired === true) {
+      setSetupMode(false, "");
+      restoreSubmitButton();
+      return null;
+    }
+    if (wasSetup || result.status === 409) {
+      statusPending = true;
+      return refreshAuthStatus(false).then(finishPendingRefresh);
+    }
+    restoreSubmitButton();
+    return null;
+  }
+
+  function submitCredentials(ev) {
+    ev.preventDefault();
+    if (statusPending) {
+      return;
+    }
+    clearMessages();
+
+    var username = usernameInput ? usernameInput.value.trim() : "";
+    var password = passwordInput ? passwordInput.value : "";
+    if (!validateCredentialsForm(username, password)) {
+      return;
+    }
+
+    if (submitBtn) {
+      submitBtn.disabled = true;
+      submitBtn.textContent = needsSetup ? "Creating account..." : "Signing in...";
+    }
+
+    var wasSetup = needsSetup;
+    var endpoint = wasSetup ? "/api/v1/auth/setup" : "/api/v1/auth/login";
+    var submitController = typeof AbortController === "function" ? new AbortController() : null;
+    var submitTimedOut = false;
+    var submitTimer = setTimeout(function() {
+      submitTimedOut = true;
+      submitController?.abort();
+    }, 15000);
+    var submitOpts = {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Accept": "application/json"
+      },
+      body: JSON.stringify({
+        username: username,
+        password: password,
+        next: nextPath
+      })
+    };
+    if (submitController) submitOpts.signal = submitController.signal;
+
+    fetch(endpoint, submitOpts)
+      .then(function(res) {
+        return parseAuthJsonResponse(res, submitTimer);
+      })
+      .then(function(result) {
+        if (!result.ok) {
+          return handleFailedAuthResult(result, wasSetup);
+        }
+        showSuccess("Authenticated. Redirecting...");
+        // Navigate only to the server-sanitized `next` from the auth response.
+        var target = sanitizeNext(result.json?.next);
+        window.location.replace(target);
+        return null;
+      })
+      .catch(function(err) {
+        clearTimeout(submitTimer);
+        showError(
+          submitTimedOut
+            ? "Request timed out before the server responded. Please retry."
+            : ("Network error: " + err.message)
+        );
+        if (wasSetup) {
+          statusPending = true;
+          return refreshAuthStatus(false).then(finishPendingRefresh);
+        }
+        restoreSubmitButton();
+        return null;
+      })
+      .catch(function() {
+        // Defensive terminal handler if status recovery rejects unexpectedly.
+        finishPendingRefresh();
+      });
+  }
 
   if (form) {
-    form.addEventListener("submit", function(ev) {
-      ev.preventDefault();
-      if (statusPending) {
-        return;
-      }
-      clearMessages();
-
-      var username = usernameInput ? usernameInput.value.trim() : "";
-      var password = passwordInput ? passwordInput.value : "";
-
-      if (!username) {
-        showError("Username is required.");
-        if (usernameInput) usernameInput.focus();
-        return;
-      }
-      if (!password) {
-        showError("Password is required.");
-        if (passwordInput) passwordInput.focus();
-        return;
-      }
-      if (needsSetup) {
-        if (password.length < 8) {
-          showError("Password must be at least 8 characters.");
-          if (passwordInput) passwordInput.focus();
-          return;
-        }
-        var confirmPw = confirmInput ? confirmInput.value : "";
-        if (password !== confirmPw) {
-          showError("Passwords do not match.");
-          if (confirmInput) confirmInput.focus();
-          return;
-        }
-      }
-
-      if (submitBtn) {
-        submitBtn.disabled = true;
-        submitBtn.textContent = needsSetup ? "Creating account..." : "Signing in...";
-      }
-
-      var wasSetup = needsSetup;
-      var endpoint = wasSetup ? "/api/v1/auth/setup" : "/api/v1/auth/login";
-      var submitController = typeof AbortController === "function" ? new AbortController() : null;
-      var submitTimedOut = false;
-      var submitTimer = setTimeout(function() {
-        submitTimedOut = true;
-        if (submitController) submitController.abort();
-      }, 15000);
-      var submitOpts = {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Accept": "application/json"
-        },
-        body: JSON.stringify({
-          username: username,
-          password: password,
-          next: nextPath
-        })
-      };
-      if (submitController) submitOpts.signal = submitController.signal;
-
-      fetch(endpoint, submitOpts)
-        .then(function(res) {
-          return res.text().then(function(text) {
-            clearTimeout(submitTimer);
-            var json = {};
-            try { json = text ? JSON.parse(text) : {}; } catch (_) {}
-            return { ok: res.ok, status: res.status, json: json };
-          });
-        })
-        .then(function(result) {
-          if (!result.ok) {
-            var msg = (result.json.error && result.json.error.message) || result.json.message || ("Authentication failed (HTTP " + result.status + ")");
-            showError(msg);
-            if (wasSetup && result.status === 503 && result.json && result.json.session_expired === true) {
-              setSetupMode(false, "");
-              if (submitBtn) {
-                submitBtn.disabled = false;
-                submitBtn.textContent = "Sign In";
-              }
-              return;
-            }
-            if (wasSetup || result.status === 409) {
-              statusPending = true;
-              refreshAuthStatus(false).then(function() {
-                statusPending = false;
-                if (submitBtn) {
-                  submitBtn.disabled = false;
-                  submitBtn.textContent = needsSetup ? "Create Account & Sign In" : "Sign In";
-                }
-              });
-              return;
-            }
-            if (submitBtn) {
-              submitBtn.disabled = false;
-              submitBtn.textContent = needsSetup ? "Create Account & Sign In" : "Sign In";
-            }
-            return;
-          }
-          showSuccess("Authenticated. Redirecting...");
-          // Navigate only to the server-sanitized `next` from the auth response.
-          var target = sanitizeNext(result.json && result.json.next);
-          window.location.replace(target);
-        })
-        .catch(function(err) {
-          clearTimeout(submitTimer);
-          showError(
-            submitTimedOut
-              ? "Request timed out before the server responded. Please retry."
-              : ("Network error: " + err.message)
-          );
-          if (wasSetup) {
-            statusPending = true;
-            refreshAuthStatus(false).then(function() {
-              statusPending = false;
-              if (submitBtn) {
-                submitBtn.disabled = false;
-                submitBtn.textContent = needsSetup ? "Create Account & Sign In" : "Sign In";
-              }
-            });
-            return;
-          }
-          if (submitBtn) {
-            submitBtn.disabled = false;
-            submitBtn.textContent = needsSetup ? "Create Account & Sign In" : "Sign In";
-          }
-        });
-    });
+    form.addEventListener("submit", submitCredentials);
   }
 })();

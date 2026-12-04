@@ -6,10 +6,10 @@
       var saved = localStorage.getItem("gw_theme") || localStorage.getItem("tg_theme");
       if (saved === "dark") return true;
       if (saved === "light") return false;
-    } catch (_) {}
-    return Boolean(
-      window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches
-    );
+    } catch (_) {
+      // Ignore storage access restrictions in private browsing modes.
+    }
+    return Boolean(window.matchMedia?.("(prefers-color-scheme: dark)")?.matches);
   }
 
   function applyTheme(isDark, instant) {
@@ -25,7 +25,7 @@
       btn.textContent = isDark ? "Light" : "Dark";
     }
     if (instant) {
-      void document.body.offsetHeight;
+      document.body.getBoundingClientRect();
       document.documentElement.classList.remove("theme-switching");
     }
   }
@@ -41,7 +41,9 @@
         var val = nextDark ? "dark" : "light";
         localStorage.setItem("gw_theme", val);
         localStorage.setItem("tg_theme", val);
-      } catch (_) {}
+      } catch (_) {
+        // Ignore storage write restrictions in private browsing modes.
+      }
     });
   }
 })();

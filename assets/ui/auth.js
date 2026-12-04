@@ -1,6 +1,29 @@
 (function() {
   "use strict";
 
+  function extractRequestUrl(input) {
+    if (typeof input === "string") {
+      return input;
+    }
+    if (typeof URL !== "undefined" && input instanceof URL) {
+      return input.href;
+    }
+    return input?.url || "";
+  }
+
+  function isSameOriginNonAuthApi(url) {
+    if (!url) return false;
+    try {
+      var baseUrl = (typeof document !== "undefined" && document.baseURI) || window.location.href;
+      var resolved = new URL(url, baseUrl);
+      return resolved.origin === window.location.origin
+        && !resolved.pathname.startsWith("/api/v1/auth/");
+    } catch (_) {
+      // Malformed URL cannot match same-origin protected UI API routes.
+      return false;
+    }
+  }
+
   // Intercept 401 responses from protected UI APIs and redirect to /login.
   if (typeof window.fetch === "function" && !window.__gwAuthFetchWrapped) {
     window.__gwAuthFetchWrapped = true;
@@ -12,7 +35,7 @@
         var checkOpts = { headers: { "Accept": "application/json" } };
         if (checkController) checkOpts.signal = checkController.signal;
         var checkTimer = setTimeout(function() {
-          if (checkController) checkController.abort();
+          checkController?.abort();
         }, 5000);
         pendingAuthCheck = origFetch("/api/v1/auth/status", checkOpts)
           .then(function(r) { return r.ok ? r.json() : null; })
@@ -20,7 +43,7 @@
           .then(function(data) {
             clearTimeout(checkTimer);
             pendingAuthCheck = null;
-            if (!data || data.authenticated !== false || data.auth_enabled === false) {
+            if (data?.authenticated !== false || data?.auth_enabled === false) {
               return;
             }
             var next = window.location.pathname + window.location.search + window.location.hash;
@@ -32,29 +55,22 @@
 
     window.fetch = function(input, init) {
       return origFetch(input, init).then(function(res) {
-        var url = typeof input === "string"
-          ? input
-          : (typeof URL !== "undefined" && input instanceof URL)
-            ? input.href
-            : (input && input.url) || "";
-        var uiAuthRequired = res.headers && typeof res.headers.get === "function"
+        var url = extractRequestUrl(input);
+        var uiAuthRequired = typeof res.headers?.get === "function"
           && res.headers.get("X-Gateway-UI-Auth") === "required";
-        var sameOrigin = false;
-        try {
-          var baseUrl = (typeof document !== "undefined" && document.baseURI) || window.location.href;
-          var resolved = url ? new URL(url, baseUrl) : null;
-          sameOrigin = Boolean(
-            resolved
-            && resolved.origin === window.location.origin
-            && resolved.pathname.indexOf("/api/v1/auth/") !== 0
-          );
-        } catch (_) {}
-        if (res.status === 401 && uiAuthRequired && sameOrigin) {
+        if (res.status === 401 && uiAuthRequired && isSameOriginNonAuthApi(url)) {
           confirmUnauthenticatedAndRedirect();
         }
         return res;
       });
     };
+  }
+
+  function formatLogoutFailureMessage(err, logoutTimedOut) {
+    if (logoutTimedOut) {
+      return "Sign out timed out and could not be confirmed. Please retry.";
+    }
+    return err?.message || "Failed to sign out. Please retry.";
   }
 
   function initSessionControls() {
@@ -73,7 +89,7 @@
         var logoutTimedOut = false;
         var logoutTimer = setTimeout(function() {
           logoutTimedOut = true;
-          if (logoutController) logoutController.abort();
+          logoutController?.abort();
         }, 10000);
         var logoutOpts = {
           method: "POST",
@@ -85,7 +101,7 @@
         fetch("/api/v1/auth/logout", logoutOpts)
           .then(function(res) {
             clearTimeout(logoutTimer);
-            if (!res || !res.ok) {
+            if (!res?.ok) {
               throw new Error("Sign out failed (HTTP " + (res ? res.status : "error") + ")");
             }
             window.location.assign("/login");
@@ -94,9 +110,7 @@
             clearTimeout(logoutTimer);
             logoutBtn.disabled = false;
             logoutBtn.textContent = origLabel;
-            var msg = logoutTimedOut
-              ? "Sign out timed out and could not be confirmed. Please retry."
-              : ((err && err.message) ? err.message : "Failed to sign out. Please retry.");
+            var msg = formatLogoutFailureMessage(err, logoutTimedOut);
             if (statusLabel) {
               statusLabel.textContent = msg;
             }
@@ -117,8 +131,8 @@
       .then(function(data) {
         if (!data || signOutStarted) return;
         if (!data.auth_enabled) {
-          if (logoutBtn) logoutBtn.classList.add("u-hidden");
-          if (userBadge) userBadge.classList.add("u-hidden");
+          logoutBtn?.classList.add("u-hidden");
+          userBadge?.classList.add("u-hidden");
           if (statusLabel) statusLabel.textContent = "UI auth disabled (GW_UI_AUTH_ENABLED=false)";
           return;
         }
@@ -126,9 +140,7 @@
           userBadge.textContent = data.username;
           userBadge.classList.remove("u-hidden");
         }
-        if (logoutBtn) {
-          logoutBtn.classList.remove("u-hidden");
-        }
+        logoutBtn?.classList.remove("u-hidden");
         if (statusLabel) {
           statusLabel.textContent = data.username
             ? ("Signed in as " + data.username + " · Session cookie active")
@@ -136,7 +148,7 @@
         }
       })
       .catch(function() {
-        // Ignore transient status probe failures
+        // Ignore transient status probe failures.
       });
   }
 
