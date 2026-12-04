@@ -5,6 +5,31 @@
   if (typeof window.fetch === "function" && !window.__gwAuthFetchWrapped) {
     window.__gwAuthFetchWrapped = true;
     var origFetch = window.fetch.bind(window);
+    var pendingAuthCheck = null;
+    function confirmUnauthenticatedAndRedirect() {
+      if (!pendingAuthCheck) {
+        var checkController = typeof AbortController === "function" ? new AbortController() : null;
+        var checkOpts = { headers: { "Accept": "application/json" } };
+        if (checkController) checkOpts.signal = checkController.signal;
+        var checkTimer = setTimeout(function() {
+          if (checkController) checkController.abort();
+        }, 5000);
+        pendingAuthCheck = origFetch("/api/v1/auth/status", checkOpts)
+          .then(function(r) { return r.ok ? r.json() : null; })
+          .catch(function() { return null; })
+          .then(function(data) {
+            clearTimeout(checkTimer);
+            pendingAuthCheck = null;
+            if (data && data.authenticated) {
+              return;
+            }
+            var next = window.location.pathname + window.location.search + window.location.hash;
+            window.location.assign("/login?next=" + encodeURIComponent(next || "/dashboard"));
+          });
+      }
+      return pendingAuthCheck;
+    }
+
     window.fetch = function(input, init) {
       return origFetch(input, init).then(function(res) {
         var url = typeof input === "string"
@@ -25,8 +50,7 @@
           );
         } catch (_) {}
         if (res.status === 401 && uiAuthRequired && sameOrigin) {
-          var next = window.location.pathname + window.location.search + window.location.hash;
-          window.location.assign("/login?next=" + encodeURIComponent(next || "/dashboard"));
+          confirmUnauthenticatedAndRedirect();
         }
         return res;
       });

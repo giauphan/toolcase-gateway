@@ -1,9 +1,12 @@
 //! HTML page and form handlers for `/login` and `/logout`.
 
+use super::http_helpers::{
+    extract_query_param, validate_loopback_origin, write_json_response, write_login_html,
+    write_login_html_with_status, write_logout_confirm_html, write_redirect,
+};
 use super::middleware::{
-    extract_query_param, extract_session_token, format_clear_cookie_for_config,
-    format_session_cookie_for_config, peer_ip_key, validate_loopback_origin, write_json_response,
-    write_login_html, write_login_html_with_status, write_logout_confirm_html, write_redirect,
+    extract_session_token, format_clear_cookie_for_config, format_session_cookie_for_config,
+    peer_ip_key,
 };
 use super::policy::{
     accept_prefers_json, sanitize_next_path, url_decode_component, url_encode_component,
@@ -144,16 +147,15 @@ fn handle_login_form_post(
                     write_redirect(client, &err_loc, None)?;
                     return Ok(302);
                 }
-                Err(SessionCreateError::CommittedExpired) => {
+                Err(err @ SessionCreateError::CommittedExpired { .. }) => {
+                    let msg = err.to_string();
                     write_login_html_with_status(
                         client,
                         503,
                         "Service Unavailable",
                         true,
                         &next_path,
-                        Some(
-                            "Sign-in took too long and the session expired; please sign in again.",
-                        ),
+                        Some(&msg),
                     )?;
                     return Ok(503);
                 }

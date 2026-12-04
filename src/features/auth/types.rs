@@ -27,7 +27,7 @@ pub enum CredentialCheck {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SessionCreateError {
     StaleCredentials,
-    CommittedExpired,
+    CommittedExpired { evicted_session: bool },
     Storage(String),
 }
 
@@ -37,10 +37,43 @@ impl std::fmt::Display for SessionCreateError {
             Self::StaleCredentials => {
                 write!(f, "Credentials changed during sign-in; please retry")
             }
-            Self::CommittedExpired => {
-                write!(f, "Session expired before sign-in completed; please retry")
-            }
+            Self::CommittedExpired {
+                evicted_session: true,
+            } => write!(
+                f,
+                "Session expired after committing an eviction at capacity; please retry sign-in"
+            ),
+            Self::CommittedExpired {
+                evicted_session: false,
+            } => write!(f, "Session expired before sign-in completed; please retry"),
             Self::Storage(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SessionRotateOutcome {
+    Rotated(String),
+    CommittedExpired,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PasswordChangeError {
+    Validation(String),
+    StaleCredentials,
+    Storage(String),
+}
+
+impl std::fmt::Display for PasswordChangeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Validation(msg) | Self::Storage(msg) => write!(f, "{msg}"),
+            Self::StaleCredentials => {
+                write!(
+                    f,
+                    "Credentials changed during password update; please retry"
+                )
+            }
         }
     }
 }

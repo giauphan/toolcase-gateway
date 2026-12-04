@@ -160,10 +160,10 @@ impl LoginRateLimiter {
 
     /// Reserves an authentication verification slot using monotonic time and bounded capacity.
     pub(super) fn acquire(&self, peer_key: &str) -> Result<LoginAttemptGuard<'_>, u64> {
-        let now = (self.clock)();
         let Ok(mut guard) = self.table.lock() else {
             return Err(1);
         };
+        let now = (self.clock)();
 
         guard.entries.retain(|_, e| {
             e.in_flight > 0
@@ -224,10 +224,10 @@ impl LoginRateLimiter {
     }
 
     fn finish(&self, peer_key: &str, slot: GuardSlot, outcome: AttemptOutcome) {
-        let now = (self.clock)();
         let Ok(mut guard) = self.table.lock() else {
             return;
         };
+        let now = (self.clock)();
         guard.active_in_flight = guard.active_in_flight.saturating_sub(1);
         match slot {
             GuardSlot::Peer => {

@@ -367,7 +367,7 @@ fn non_ui_api_mcp_and_unowned_routes_bypass_ui_auth_middleware() {
     }
 
     // Personal module UI API subpath returns 401 JSON even when ending in `/ui`
-    let (head_mod_api, _) = send_request(
+    let (head_mod_api, body_mod_api) = send_request(
         "GET",
         "/custom/sample-social/api/ui/studio/ui",
         &[],
@@ -375,6 +375,14 @@ fn non_ui_api_mcp_and_unowned_routes_bypass_ui_auth_middleware() {
         store,
     );
     assert_eq!(head_mod_api.status, 401);
+    assert_eq!(
+        header_value(&head_mod_api.headers, "x-gateway-ui-auth"),
+        Some("required"),
+        "personal module UI API 401 must carry X-Gateway-UI-Auth: required"
+    );
+    let mod_api_json: serde_json::Value =
+        serde_json::from_slice(&body_mod_api).expect("personal module UI API 401 must be JSON");
+    assert_eq!(mod_api_json["login_url"], "/login");
 
     // Personal module API call does NOT get blocked by UI auth (reaches mock upstream -> 200)
     let (head_api, body_api) = send_request(

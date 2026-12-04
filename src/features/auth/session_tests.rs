@@ -49,6 +49,8 @@ fn credential_limits_count_unicode_characters_consistently() {
     assert!(auth.save_credentials(&user_64, "valid-pass-123").is_ok());
     let user_65 = "a".repeat(65);
     assert!(auth.save_credentials(&user_65, "valid-pass-123").is_err());
+    assert!(auth.save_credentials("alice", "alpha\nbravo").is_err());
+    assert!(auth.save_credentials("alice", "alpha\rbravo").is_err());
 }
 
 #[test]
@@ -412,7 +414,11 @@ fn rate_limit_blocks_sequential_and_concurrent_attempts() {
     }
     let next = auth_concurrent
         .acquire_login_attempt("127.0.0.1")
-        .expect("commit_success resets active/failure counters");
+        .expect("commit_success releases its own in-flight slot");
+    assert!(
+        auth_concurrent.acquire_login_attempt("127.0.0.1").is_err(),
+        "commit_success must release only its own reservation while remaining guards occupy all slots"
+    );
     next.commit_success();
 
     // Exhausting MAX_GLOBAL_IN_FLIGHT_AUTH across distinct peers rejects additional concurrent work.
@@ -442,12 +448,32 @@ fn session_issuance_rejects_stale_credential_version_after_rotation() {
 
     // Simulate password change completing between verify_credentials_checked and create_session
     let fresh_tok = match auth
-        .save_credentials_and_rotate_sessions("alice", "rotated-password-123", 3600)
+        .save_credentials_and_rotate_sessions_for_version(
+            "alice",
+            "rotated-password-123",
+            3600,
+            Some(ver),
+        )
         .expect("rotate")
     {
         PasswordChangeOutcome::RotatedWithSession { token, .. } => token,
         other => panic!("expected RotatedWithSession, got {other:?}"),
     };
+    assert!(auth.validate_session(&fresh_tok).is_some());
+
+    // A second concurrent password change carrying the stale verified version must fail without
+    // modifying the newly committed password or revoking fresh_tok.
+    assert_eq!(
+        auth.save_credentials_and_rotate_sessions_for_version(
+            "alice",
+            "stale-overwrite-999",
+            3600,
+            Some(ver),
+        ),
+        Err(PasswordChangeError::StaleCredentials)
+    );
+    assert!(auth.verify_credentials(&cfg, "alice", "rotated-password-123"));
+    assert!(!auth.verify_credentials(&cfg, "alice", "stale-overwrite-999"));
     assert!(auth.validate_session(&fresh_tok).is_some());
 
     assert_eq!(
@@ -670,7 +696,12 @@ fn delayed_session_commit_at_capacity_distinguishes_committed_expired_and_evicti
     let err = auth
         .create_session_for_version("late_user", 60, 0)
         .expect_err("delayed commit past expiry must return CommittedExpired");
-    assert_eq!(err, SessionCreateError::CommittedExpired);
+    assert_eq!(
+        err,
+        SessionCreateError::CommittedExpired {
+            evicted_session: true
+        }
+    );
 
     let raw_persisted = storage
         .get_setting(SETTING_UI_SESSIONS)
@@ -697,4 +728,39 @@ fn delayed_session_commit_at_capacity_distinguishes_committed_expired_and_evicti
         .validate_session(&fresh_token)
         .expect("fresh token must validate");
     assert_eq!(sess.username, "fresh_user");
+}
+
+#[test]
+fn revocation_tombstone_survives_wall_clock_rollback_when_snapshot_write_failed() {
+    let storage = new_flaky_storage();
+    let t0: u64 = 1_700_000_000;
+    let clock_secs = Arc::new(AtomicU64::new(t0));
+    let clock_ref = Arc::clone(&clock_secs);
+    let auth = UiAuthState::new_with_clocks(
+        storage.clone(),
+        Arc::new(Instant::now),
+        Arc::new(move || clock_ref.load(Ordering::SeqCst)),
+    );
+
+    let tok = auth.create_session("alice", 60).expect("create session");
+    // Advance wall clock past expires_at right before logout while snapshot writes fail.
+    clock_secs.store(t0 + 120, Ordering::SeqCst);
+    storage.fail_sessions_write.store(true, Ordering::SeqCst);
+    assert_eq!(
+        auth.revoke_session(&tok).expect("ledger records tombstone"),
+        RevokeOutcome::DurableWithPendingCleanup
+    );
+
+    // Wall clock steps backward before restart: the tombstone must STILL block restore!
+    clock_secs.store(t0 + 10, Ordering::SeqCst);
+    let clock_ref2 = Arc::clone(&clock_secs);
+    let restarted = UiAuthState::new_with_clocks(
+        storage,
+        Arc::new(Instant::now),
+        Arc::new(move || clock_ref2.load(Ordering::SeqCst)),
+    );
+    assert!(
+        restarted.validate_session(&tok).is_none(),
+        "revoked token must not be reactivated by wall-clock rollback before snapshot cleanup"
+    );
 }

@@ -1,12 +1,18 @@
 //! HTTP API handlers for `/api/v1/auth/*` endpoints.
 
+use super::http_helpers::{
+    parse_json_body, require_method, validate_json_mutation, write_json_response,
+};
 use super::middleware::{
     extract_session_token, format_clear_cookie_for_config, format_session_cookie_for_config,
-    parse_json_body, peer_ip_key, require_method, validate_json_mutation, write_json_response,
+    peer_ip_key,
 };
 use super::page_handlers::{handle_login_route, handle_logout_page_route};
 use super::policy::sanitize_next_path;
-use super::session::{CredentialCheck, PasswordChangeOutcome, SessionCreateError};
+use super::session::{
+    AuthCredentialSource, CredentialCheck, PasswordChangeError, PasswordChangeOutcome,
+    SessionCreateError,
+};
 use crate::config::ConfigStore;
 use crate::http::{write_error, Request};
 use serde::Deserialize;
@@ -73,8 +79,8 @@ fn handle_auth_status(
     }
     let config = store.snapshot();
     let auth = store.ui_auth();
-    let needs_setup = auth.needs_setup(&config);
-    let (_, configured_user) = auth.credential_source(&config);
+    let (cred_source, configured_user) = auth.credential_source(&config);
+    let needs_setup = matches!(cred_source, AuthCredentialSource::Unconfigured);
     let session = extract_session_token(&request.headers).and_then(|t| auth.validate_session(t));
     let authenticated = !config.ui_auth_enabled || session.is_some();
     let username = session.map(|s| s.username);
@@ -129,11 +135,12 @@ fn handle_auth_setup(
 
     let token = match auth.create_session(&username, config.ui_session_ttl_secs) {
         Ok(t) => t,
-        Err(SessionCreateError::CommittedExpired) => {
+        Err(SessionCreateError::CommittedExpired { evicted_session }) => {
             let resp = serde_json::json!({
                 "ok": false,
                 "username": username,
                 "session_expired": true,
+                "evicted_session": evicted_session,
                 "error": { "message": "Admin account configured, but the initial session expired; please sign in." },
                 "message": "Admin account configured, but the initial session expired; please sign in."
             });
@@ -186,6 +193,11 @@ fn acquire_attempt_or_429<'a>(
     }
 }
 
+fn write_storage_unavailable(client: &mut TcpStream, msg: &str) -> io::Result<u16> {
+    write_error(client, 503, "Service Unavailable", msg)?;
+    Ok(503)
+}
+
 fn handle_auth_login(
     client: &mut TcpStream,
     request: &Request,
@@ -206,13 +218,7 @@ fn handle_auth_login(
     let auth = store.ui_auth();
 
     if auth.has_storage_error(&config) {
-        write_error(
-            client,
-            503,
-            "Service Unavailable",
-            "UI credential storage is currently unavailable",
-        )?;
-        return Ok(503);
+        return write_storage_unavailable(client, "UI credential storage is currently unavailable");
     }
 
     if auth.needs_setup(&config) {
@@ -244,13 +250,10 @@ fn handle_auth_login(
             }
             CredentialCheck::StorageError(err) => {
                 attempt.release_neutral();
-                write_error(
+                return write_storage_unavailable(
                     client,
-                    503,
-                    "Service Unavailable",
                     &format!("UI credential storage unavailable: {err}"),
-                )?;
-                return Ok(503);
+                );
             }
         };
     let clean_user = payload.username.trim().to_string();
@@ -269,13 +272,16 @@ fn handle_auth_login(
             )?;
             return Ok(401);
         }
-        Err(SessionCreateError::CommittedExpired) => {
-            write_error(
-                client,
-                503,
-                "Service Unavailable",
-                "Session expired before sign-in completed; please retry signing in",
-            )?;
+        Err(err @ SessionCreateError::CommittedExpired { evicted_session }) => {
+            let msg = err.to_string();
+            let resp = serde_json::json!({
+                "ok": false,
+                "session_expired": true,
+                "evicted_session": evicted_session,
+                "error": { "message": msg },
+                "message": msg
+            });
+            write_json_response(client, 503, "Service Unavailable", None, &resp)?;
             return Ok(503);
         }
         Err(SessionCreateError::Storage(err)) => {
@@ -352,13 +358,12 @@ fn handle_auth_change_password(
 
     let config = store.snapshot();
     let auth = store.ui_auth();
-    let current_token = extract_session_token(&request.headers);
-    let current_session = current_token.and_then(|t| auth.validate_session(t));
+    let current_session =
+        extract_session_token(&request.headers).and_then(|t| auth.validate_session(t));
     if config.ui_auth_enabled && current_session.is_none() {
         write_error(client, 401, "Unauthorized", "Authentication required")?;
         return Ok(401);
     }
-    let _ = current_token;
 
     let payload: ChangePasswordPayload = match parse_json_body(client, &request.body)? {
         Ok(p) => p,
@@ -371,13 +376,16 @@ fn handle_auth_change_password(
         .unwrap_or_else(|| auth.credential_source(&config).1);
 
     let peer_ip = peer_ip_key(client);
-    if !auth.needs_setup(&config) {
+    let verified_version = if !auth.needs_setup(&config) {
         let attempt = match acquire_attempt_or_429(client, &auth, &peer_ip)? {
             Ok(g) => g,
             Err(status) => return Ok(status),
         };
         match auth.verify_credentials_checked(&config, &active_user, &payload.current_password) {
-            CredentialCheck::Verified { .. } => attempt.commit_success(),
+            CredentialCheck::Verified { credential_version } => {
+                attempt.commit_success();
+                Some(credential_version)
+            }
             CredentialCheck::Invalid => {
                 attempt.commit_failure();
                 write_error(client, 401, "Unauthorized", "Current password is incorrect")?;
@@ -385,16 +393,15 @@ fn handle_auth_change_password(
             }
             CredentialCheck::StorageError(err) => {
                 attempt.release_neutral();
-                write_error(
+                return write_storage_unavailable(
                     client,
-                    503,
-                    "Service Unavailable",
                     &format!("UI credential storage unavailable: {err}"),
-                )?;
-                return Ok(503);
+                );
             }
         }
-    }
+    } else {
+        None
+    };
 
     let target_user = payload
         .username
@@ -403,10 +410,11 @@ fn handle_auth_change_password(
         .filter(|u| !u.is_empty())
         .unwrap_or(&active_user);
 
-    match auth.save_credentials_and_rotate_sessions(
+    match auth.save_credentials_and_rotate_sessions_for_version(
         target_user,
         &payload.new_password,
         config.ui_session_ttl_secs,
+        verified_version,
     ) {
         Ok(PasswordChangeOutcome::RotatedWithSession {
             username: saved_user,
@@ -439,19 +447,22 @@ fn handle_auth_change_password(
             write_json_response(client, 200, "OK", Some(&clear), &resp)?;
             Ok(200)
         }
-        Err(msg) => {
-            let status = if msg.contains("must be") || msg.contains("control") {
-                400
-            } else {
-                500
-            };
-            let reason = if status == 400 {
-                "Bad Request"
-            } else {
-                "Internal Server Error"
-            };
-            write_error(client, status, reason, &msg)?;
-            Ok(status)
+        Err(PasswordChangeError::Validation(msg)) => {
+            write_error(client, 400, "Bad Request", &msg)?;
+            Ok(400)
+        }
+        Err(PasswordChangeError::StaleCredentials) => {
+            write_error(
+                client,
+                409,
+                "Conflict",
+                "Credentials changed during password update; please retry",
+            )?;
+            Ok(409)
+        }
+        Err(PasswordChangeError::Storage(msg)) => {
+            write_error(client, 500, "Internal Server Error", &msg)?;
+            Ok(500)
         }
     }
 }
