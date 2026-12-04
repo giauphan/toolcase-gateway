@@ -305,8 +305,11 @@
         </div>
 
         <form id="module-db-create-form" class="toolrow module-db-form">
+          <label class="sr-only" for="module-db-mod-id">Module ID</label>
           <input class="field" id="module-db-mod-id" placeholder="Module ID (e.g. proxy-guard)" required>
+          <label class="sr-only" for="module-db-table-name">Table name</label>
           <input class="field" id="module-db-table-name" placeholder="Table name (e.g. custom_events)" required>
+          <label class="sr-only" for="module-db-columns">Columns</label>
           <input class="field module-db-cols-input" id="module-db-columns" placeholder="Columns (optional: key:TEXT:pk, payload_json:TEXT)">
           <button type="submit" class="btn primary small" id="module-db-create-btn">＋ New Table</button>
         </form>

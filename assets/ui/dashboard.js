@@ -371,7 +371,7 @@
         themebtn.setAttribute("aria-label", isDark ? "Switch to light theme" : "Switch to dark theme");
         themebtn.setAttribute("title", isDark ? "Switch to light theme" : "Switch to dark theme");
       }
-      void document.body.offsetHeight;
+      document.body.getBoundingClientRect();
       document.documentElement.classList.remove("theme-switching");
     }
 
@@ -383,25 +383,24 @@
           const val = nextDark ? "dark" : "light";
           localStorage.setItem("gw_theme", val);
           localStorage.setItem("tg_theme", val);
-        } catch (_) {}
+        } catch (_) {
+          // Ignore storage write restrictions in private browsing modes.
+        }
       };
     }
 
     // Restore saved theme (falling back to system preference when unset)
-    (function restoreDashboardTheme() {
-      let dark = false;
+    function resolveInitialDashboardTheme() {
       try {
         const saved = localStorage.getItem("gw_theme") || localStorage.getItem("tg_theme");
-        if (saved === "dark") {
-          dark = true;
-        } else if (saved === "light") {
-          dark = false;
-        } else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) {
-          dark = true;
-        }
-      } catch (_) {}
-      applyDashboardTheme(dark);
-    })();
+        if (saved === "dark") return true;
+        if (saved === "light") return false;
+      } catch (_) {
+        // Ignore storage read restrictions in private browsing modes.
+      }
+      return Boolean(window.matchMedia?.("(prefers-color-scheme: dark)")?.matches);
+    }
+    applyDashboardTheme(resolveInitialDashboardTheme());
 
     // Mobile drawer button & backdrop
     const menubtn = byId("menubtn");
@@ -2528,7 +2527,7 @@
         }).join("");
         tbody.querySelectorAll(".module-db-inspect-btn").forEach(function(btn) {
           btn.addEventListener("click", function() {
-            inspectModuleDbRows(btn.getAttribute("data-mod-id"), btn.getAttribute("data-tbl-name"));
+            inspectModuleDbRows(btn.dataset.modId, btn.dataset.tblName);
           });
         });
       })
@@ -2588,6 +2587,34 @@
     });
   }
 
+  function setInputValueIfPresent(id, val) {
+    const el = byId(id);
+    if (el) el.value = val;
+  }
+
+  function applyAuthPasswordUpdateResult(result, okBox, errBox) {
+    if (!result.ok) {
+      if (errBox) {
+        errBox.textContent = result.json?.error?.message
+          || result.json?.message
+          || ("Failed to update credentials (HTTP " + result.status + ")");
+        setMessageVisible(errBox, true);
+      }
+      return;
+    }
+    setInputValueIfPresent("auth-current-password", "");
+    setInputValueIfPresent("auth-new-password", "");
+    setInputValueIfPresent("auth-confirm-password", "");
+    const userPill = byId("ui-auth-user");
+    if (result.json?.username && userPill) {
+      userPill.textContent = result.json.username;
+    }
+    if (okBox) {
+      okBox.textContent = result.json?.message || "UI credentials updated.";
+      setMessageVisible(okBox, true);
+    }
+  }
+
   function initAuthPasswordForm() {
     const form = byId("auth-password-form");
     if (!form) return;
@@ -2604,16 +2631,12 @@
       const newPassword = byId("auth-new-password")?.value || "";
       const confirmPassword = byId("auth-confirm-password")?.value || "";
 
-      if (newPassword.length < 8) {
+      const validationErr = newPassword.length < 8
+        ? "New password must be at least 8 characters."
+        : (newPassword !== confirmPassword ? "New password and confirmation do not match." : "");
+      if (validationErr) {
         if (errBox) {
-          errBox.textContent = "New password must be at least 8 characters.";
-          setMessageVisible(errBox, true);
-        }
-        return;
-      }
-      if (newPassword !== confirmPassword) {
-        if (errBox) {
-          errBox.textContent = "New password and confirmation do not match.";
+          errBox.textContent = validationErr;
           setMessageVisible(errBox, true);
         }
         return;
@@ -2633,23 +2656,7 @@
             btn.disabled = false;
             btn.textContent = "Update UI Credentials";
           }
-          if (!result.ok) {
-            if (errBox) {
-              errBox.textContent = (result.json.error && result.json.error.message) || result.json.message || ("Failed to update credentials (HTTP " + result.status + ")");
-              setMessageVisible(errBox, true);
-            }
-          } else {
-            if (byId("auth-current-password")) byId("auth-current-password").value = "";
-            if (byId("auth-new-password")) byId("auth-new-password").value = "";
-            if (byId("auth-confirm-password")) byId("auth-confirm-password").value = "";
-            if (result.json.username && byId("ui-auth-user")) {
-              byId("ui-auth-user").textContent = result.json.username;
-            }
-            if (okBox) {
-              okBox.textContent = result.json.message || "UI credentials updated.";
-              setMessageVisible(okBox, true);
-            }
-          }
+          applyAuthPasswordUpdateResult(result, okBox, errBox);
         })
         .catch(function(err) {
           if (btn) {
