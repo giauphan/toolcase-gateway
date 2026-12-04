@@ -422,5 +422,13 @@ impl UiAuthState {
 }
 
 #[cfg(test)]
+#[path = "session_test_support.rs"]
+mod test_support;
+
+#[cfg(test)]
 #[path = "session_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "session_clock_tests.rs"]
+mod clock_tests;

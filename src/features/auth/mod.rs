@@ -6,6 +6,7 @@ mod http_helpers;
 pub mod middleware;
 mod page_handlers;
 pub mod password;
+mod password_change;
 pub mod policy;
 mod rate_limit;
 pub mod session;
