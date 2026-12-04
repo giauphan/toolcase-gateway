@@ -92,4 +92,27 @@ fn accept_header_respects_media_weights() {
     )];
     assert!(accept_prefers_json(&h_json_over_html));
     assert!(!accept_prefers_html(&h_json_over_html));
+
+    // Offered representation parameter (`charset=utf-8` on `text/html`) matches and takes precedence.
+    let h_html_charset = vec![(
+        "Accept".to_string(),
+        "text/html;charset=utf-8, application/json;q=0.5".to_string(),
+    )];
+    assert!(accept_prefers_html(&h_html_charset));
+    assert!(!accept_prefers_json(&h_html_charset));
+
+    let h_html_charset_low_q = vec![(
+        "Accept".to_string(),
+        "text/html;charset=\"utf-8\";q=0.2, application/json;q=0.5".to_string(),
+    )];
+    assert!(accept_prefers_json(&h_html_charset_low_q));
+    assert!(!accept_prefers_html(&h_html_charset_low_q));
+
+    // Unsupported parameter (`level=1`) is still rejected for offered HTML.
+    let h_unsupported_param = vec![(
+        "Accept".to_string(),
+        "text/html;level=1, application/json;q=0.5".to_string(),
+    )];
+    assert!(accept_prefers_json(&h_unsupported_param));
+    assert!(!accept_prefers_html(&h_unsupported_param));
 }

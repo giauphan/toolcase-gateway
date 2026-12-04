@@ -153,10 +153,17 @@ fn unauthenticated_ui_pages_redirect_to_login_and_ui_apis_return_401() {
         let (head, _) = send_request("GET", path, &[], b"", store);
         assert_eq!(head.status, 302, "expected 302 redirect for {path}");
         let loc = header_value(&head.headers, "location").expect("location header");
-        assert!(
-            loc.starts_with("/login"),
-            "expected redirect to /login for {path}, got {loc}"
+        let (loc_path, loc_query) = loc.split_once('?').unwrap_or((loc, ""));
+        assert_eq!(
+            loc_path, "/login",
+            "expected redirect pathname /login for {path}, got {loc}"
         );
+        if path != "/" {
+            assert!(
+                loc_query.starts_with("next="),
+                "expected next query param for {path}, got {loc}"
+            );
+        }
     }
 
     let protected_apis = [
@@ -361,9 +368,16 @@ fn non_ui_api_mcp_and_unowned_routes_bypass_ui_auth_middleware() {
             head.status, 302,
             "personal module UI {ui_path} must redirect"
         );
-        assert!(header_value(&head.headers, "location")
-            .expect("loc")
-            .starts_with("/login"));
+        let loc = header_value(&head.headers, "location").expect("loc");
+        let (loc_path, loc_query) = loc.split_once('?').unwrap_or((loc, ""));
+        assert_eq!(
+            loc_path, "/login",
+            "expected redirect pathname /login for {ui_path}, got {loc}"
+        );
+        assert!(
+            loc_query.starts_with("next="),
+            "expected next query param for {ui_path}, got {loc}"
+        );
     }
 
     // Personal module UI API subpath returns 401 JSON even when ending in `/ui`

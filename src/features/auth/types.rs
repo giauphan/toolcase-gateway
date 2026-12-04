@@ -91,6 +91,22 @@ pub enum PasswordChangeOutcome {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SetupAdminError {
+    AlreadyConfigured,
+    Validation(String),
+    Storage(String),
+}
+
+impl std::fmt::Display for SetupAdminError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AlreadyConfigured => write!(f, "Admin account is already configured"),
+            Self::Validation(msg) | Self::Storage(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AuthCredentialSource {
     Storage,
     EnvHash,

@@ -5,8 +5,8 @@ use super::http_helpers::{
     write_login_html_with_status, write_logout_confirm_html, write_redirect,
 };
 use super::middleware::{
-    extract_session_token, format_clear_cookie_for_config, format_session_cookie_for_config,
-    peer_ip_key,
+    client_ip_key, extract_session_token, format_clear_cookie_for_config,
+    format_session_cookie_for_config,
 };
 use super::policy::{
     accept_prefers_json, sanitize_next_path, url_decode_component, url_encode_component,
@@ -117,7 +117,7 @@ fn handle_login_form_post(
         return Ok(409);
     }
 
-    let peer_ip = peer_ip_key(client);
+    let peer_ip = client_ip_key(client, &config, &request.headers);
     let attempt = match auth.acquire_login_attempt(&peer_ip) {
         Ok(guard) => guard,
         Err(retry_after) => {

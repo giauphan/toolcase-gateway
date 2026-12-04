@@ -764,3 +764,31 @@ fn revocation_tombstone_survives_wall_clock_rollback_when_snapshot_write_failed(
         "revoked token must not be reactivated by wall-clock rollback before snapshot cleanup"
     );
 }
+
+#[test]
+fn expired_session_after_restart_stays_revocable_against_clock_rollback() {
+    let storage = new_flaky_storage();
+    let t0: u64 = 1_700_000_000;
+    let clock = Arc::new(AtomicU64::new(t0));
+    let mk = |clk: &Arc<AtomicU64>| {
+        let c = Arc::clone(clk);
+        UiAuthState::new_with_clocks(
+            storage.clone(),
+            Arc::new(Instant::now),
+            Arc::new(move || c.load(Ordering::SeqCst)),
+        )
+    };
+    let tok = mk(&clock).create_session("alice", 60).expect("create");
+    clock.store(t0 + 120, Ordering::SeqCst);
+    let restarted = mk(&clock);
+    assert!(restarted.validate_session(&tok).is_none());
+    assert_eq!(
+        restarted.revoke_session(&tok).expect("revoke"),
+        RevokeOutcome::Durable
+    );
+    clock.store(t0 + 10, Ordering::SeqCst);
+    assert!(
+        mk(&clock).validate_session(&tok).is_none(),
+        "expired token revoked after restart must not reactivate on wall-clock rollback"
+    );
+}

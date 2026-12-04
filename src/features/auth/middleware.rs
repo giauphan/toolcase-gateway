@@ -3,14 +3,14 @@
 use super::http_helpers::{write_json_response_opts, write_redirect};
 use super::policy::{
     accept_prefers_html, accept_prefers_json, classify_ui_route, sanitize_next_path,
-    url_encode_component, UiRouteKind,
+    split_outside_quotes, url_encode_component, UiRouteKind,
 };
 use super::session::SESSION_COOKIE_NAME;
 use crate::config::{Config, ConfigStore};
 use crate::http::Request;
 use crate::rewrite::escape_json_string;
 use std::io;
-use std::net::TcpStream;
+use std::net::{IpAddr, SocketAddr, TcpStream};
 
 /// Extracts the `gw_session` cookie token from inbound HTTP headers.
 pub fn extract_session_token(headers: &[(String, String)]) -> Option<&str> {
@@ -30,6 +30,41 @@ pub fn extract_session_token(headers: &[(String, String)]) -> Option<&str> {
     None
 }
 
+fn unquote_forwarded_value(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut escaped = false;
+        for ch in inner.chars() {
+            if escaped {
+                out.push(ch);
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else {
+                out.push(ch);
+            }
+        }
+        return out;
+    }
+    trimmed.to_string()
+}
+
+fn first_forwarded_param(headers: &[(String, String)], param_name: &str) -> Option<String> {
+    let fwd = crate::http::header_value(headers, "forwarded")?;
+    // Parse RFC 7239 comma-separated proxy elements outside quotes and inspect the client-facing hop.
+    let first_hop = split_outside_quotes(fwd, b',').into_iter().next()?;
+    for part in split_outside_quotes(first_hop, b';') {
+        if let Some((k, v)) = part.split_once('=') {
+            if k.trim().eq_ignore_ascii_case(param_name) {
+                return Some(unquote_forwarded_value(v));
+            }
+        }
+    }
+    None
+}
+
 fn request_uses_https(headers: &[(String, String)]) -> bool {
     if let Some(proto) = crate::http::header_value(headers, "x-forwarded-proto") {
         if proto
@@ -40,20 +75,56 @@ fn request_uses_https(headers: &[(String, String)]) -> bool {
             return true;
         }
     }
-    if let Some(fwd) = crate::http::header_value(headers, "forwarded") {
-        // Parse RFC 7239 comma-separated proxy elements and inspect the client-facing hop.
-        if let Some(first_hop) = fwd.split(',').next() {
-            if first_hop.split(';').any(|part| {
-                part.split_once('=').is_some_and(|(k, v)| {
-                    k.trim().eq_ignore_ascii_case("proto")
-                        && v.trim().trim_matches('"').eq_ignore_ascii_case("https")
-                })
-            }) {
-                return true;
-            }
+    if let Some(proto) = first_forwarded_param(headers, "proto") {
+        if proto.trim().eq_ignore_ascii_case("https") {
+            return true;
         }
     }
     false
+}
+
+fn normalize_forwarded_client_identity(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("unknown") {
+        return None;
+    }
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return Some(ip.to_string());
+    }
+    if let Ok(sock) = trimmed.parse::<SocketAddr>() {
+        return Some(sock.ip().to_string());
+    }
+    if let Some(bracketed) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        if let Ok(ip) = bracketed.parse::<IpAddr>() {
+            return Some(ip.to_string());
+        }
+    }
+    // RFC 7239 obfuscated node identifier (e.g. `_client1`)
+    if trimmed.starts_with('_')
+        && trimmed.len() <= 64
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        return Some(trimmed.to_string());
+    }
+    None
+}
+
+fn extract_trusted_proxy_client_id(headers: &[(String, String)]) -> Option<String> {
+    if let Some(fwd_for) = first_forwarded_param(headers, "for") {
+        if let Some(id) = normalize_forwarded_client_identity(&fwd_for) {
+            return Some(id);
+        }
+    }
+    if let Some(xff) = crate::http::header_value(headers, "x-forwarded-for") {
+        if let Some(first) = xff.split(',').next() {
+            if let Some(id) = normalize_forwarded_client_identity(first) {
+                return Some(id);
+            }
+        }
+    }
+    None
 }
 
 fn should_set_secure_cookie(config: &Config, headers: &[(String, String)]) -> bool {
@@ -96,6 +167,26 @@ pub(super) fn peer_ip_key(client: &TcpStream) -> String {
         .peer_addr()
         .map(|addr| addr.ip().to_string())
         .unwrap_or_else(|_| "unknown".to_string())
+}
+
+/// Resolves the rate-limiting client key: uses forwarded client identity only when
+/// `ui_trust_proxy_headers` is explicitly enabled behind a trusted reverse proxy,
+/// and always falls back to the direct socket peer IP otherwise.
+pub(super) fn client_ip_key(
+    client: &TcpStream,
+    config: &Config,
+    headers: &[(String, String)],
+) -> String {
+    resolve_client_ip_key(&peer_ip_key(client), config, headers)
+}
+
+fn resolve_client_ip_key(peer_ip: &str, config: &Config, headers: &[(String, String)]) -> String {
+    if config.ui_trust_proxy_headers {
+        if let Some(forwarded) = extract_trusted_proxy_client_id(headers) {
+            return forwarded;
+        }
+    }
+    peer_ip.to_string()
 }
 
 /// Enforces authentication middleware across all UI pages, UI APIs, and module UI routes.
@@ -165,6 +256,7 @@ pub fn enforce_ui_auth(
 mod tests {
     use super::{
         extract_session_token, format_clear_cookie_for_config, format_session_cookie_for_config,
+        resolve_client_ip_key,
     };
     use crate::config::Config;
 
@@ -213,5 +305,54 @@ mod tests {
             3600
         )
         .contains("; Secure;"));
+
+        // Quoted RFC 7239 extension containing commas must not truncate proto=https.
+        let quoted_ext_headers = vec![(
+            "Forwarded".to_string(),
+            "for=192.0.2.1;edge=\"west,primary\";proto=https, for=10.0.0.1;proto=http".to_string(),
+        )];
+        assert!(format_session_cookie_for_config(
+            &trusted_proxy_cfg,
+            &quoted_ext_headers,
+            "tok",
+            3600
+        )
+        .contains("; Secure;"));
+    }
+
+    #[test]
+    fn client_ip_key_uses_forwarded_identity_only_when_proxy_trusted() {
+        let headers = vec![
+            (
+                "Forwarded".to_string(),
+                "for=\"[2001:db8::42]:54321\";edge=\"a,b\";proto=https, for=10.0.0.1".to_string(),
+            ),
+            ("X-Forwarded-For".to_string(), "198.51.100.7".to_string()),
+        ];
+        // Direct connection (default): ignore client-supplied forwarding headers.
+        let direct_cfg = Config::default();
+        assert_eq!(
+            resolve_client_ip_key("127.0.0.1", &direct_cfg, &headers),
+            "127.0.0.1"
+        );
+
+        // Trusted reverse proxy: distinguish clients via Forwarded `for` then X-Forwarded-For.
+        let trusted_cfg = Config {
+            ui_trust_proxy_headers: true,
+            ..Config::default()
+        };
+        assert_eq!(
+            resolve_client_ip_key("127.0.0.1", &trusted_cfg, &headers),
+            "2001:db8::42"
+        );
+
+        let xff_only = vec![(
+            "X-Forwarded-For".to_string(),
+            "203.0.113.10, 10.0.0.2".to_string(),
+        )];
+        assert_eq!(
+            resolve_client_ip_key("127.0.0.1", &trusted_cfg, &xff_only),
+            "203.0.113.10"
+        );
     }
 }

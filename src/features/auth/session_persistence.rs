@@ -25,7 +25,6 @@ fn load_revoked_tombstones(
 
 pub(super) fn load_sessions_from_storage(
     storage: &dyn StorageRepository,
-    now: u64,
 ) -> Result<SessionStore, String> {
     let tombstones = load_revoked_tombstones(storage)?;
     let raw_opt = storage
@@ -53,9 +52,12 @@ pub(super) fn load_sessions_from_storage(
         .map_err(|e| format!("Failed to parse persisted UI sessions: {e}"))?;
     let dirty_revocations =
         !tombstones.is_empty() && parsed.keys().any(|k| tombstones.contains_key(k));
+    // Retain expired non-revoked hashes in memory until a durable snapshot write excludes
+    // them so `revoke_session` can still persist revocations even across wall-clock rollbacks.
+    // `validate_session` always rejects entries with `expires_at <= now`.
     let entries = parsed
         .into_iter()
-        .filter(|(h, s)| !s.revoked && s.expires_at > now && !tombstones.contains_key(h))
+        .filter(|(h, s)| !s.revoked && !tombstones.contains_key(h))
         .collect();
     Ok(SessionStore {
         restored: true,

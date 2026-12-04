@@ -4,14 +4,14 @@ use super::http_helpers::{
     parse_json_body, require_method, validate_json_mutation, write_json_response,
 };
 use super::middleware::{
-    extract_session_token, format_clear_cookie_for_config, format_session_cookie_for_config,
-    peer_ip_key,
+    client_ip_key, extract_session_token, format_clear_cookie_for_config,
+    format_session_cookie_for_config,
 };
 use super::page_handlers::{handle_login_route, handle_logout_page_route};
 use super::policy::sanitize_next_path;
 use super::session::{
     AuthCredentialSource, CredentialCheck, PasswordChangeError, PasswordChangeOutcome,
-    SessionCreateError,
+    SessionCreateError, SetupAdminError,
 };
 use crate::config::ConfigStore;
 use crate::http::{write_error, Request};
@@ -115,23 +115,26 @@ fn handle_auth_setup(
 
     let config = store.snapshot();
     let auth = store.ui_auth();
-    if !auth.needs_setup(&config) {
-        write_error(
-            client,
-            403,
-            "Forbidden",
-            "Admin account is already configured",
-        )?;
-        return Ok(403);
-    }
-
-    let username = match auth.setup_initial_admin(&config, &payload.username, &payload.password) {
-        Ok(u) => u,
-        Err(msg) => {
-            write_error(client, 400, "Bad Request", &msg)?;
-            return Ok(400);
-        }
-    };
+    let username =
+        match auth.setup_initial_admin_checked(&config, &payload.username, &payload.password) {
+            Ok(u) => u,
+            Err(SetupAdminError::AlreadyConfigured) => {
+                write_error(
+                    client,
+                    403,
+                    "Forbidden",
+                    "Admin account is already configured",
+                )?;
+                return Ok(403);
+            }
+            Err(SetupAdminError::Validation(msg)) => {
+                write_error(client, 400, "Bad Request", &msg)?;
+                return Ok(400);
+            }
+            Err(SetupAdminError::Storage(msg)) => {
+                return write_storage_unavailable(client, &msg);
+            }
+        };
 
     let token = match auth.create_session(&username, config.ui_session_ttl_secs) {
         Ok(t) => t,
@@ -231,7 +234,7 @@ fn handle_auth_login(
         return Ok(409);
     }
 
-    let peer_ip = peer_ip_key(client);
+    let peer_ip = client_ip_key(client, &config, &request.headers);
     let attempt = match acquire_attempt_or_429(client, &auth, &peer_ip)? {
         Ok(guard) => guard,
         Err(status) => return Ok(status),
@@ -370,13 +373,18 @@ fn handle_auth_change_password(
         Err(status) => return Ok(status),
     };
 
+    let (cred_source, configured_user) = auth.credential_source(&config);
+    if matches!(cred_source, AuthCredentialSource::StorageError) {
+        return write_storage_unavailable(client, "UI credential storage is currently unavailable");
+    }
+
     let active_user = current_session
         .as_ref()
         .map(|s| s.username.clone())
-        .unwrap_or_else(|| auth.credential_source(&config).1);
+        .unwrap_or(configured_user);
 
-    let peer_ip = peer_ip_key(client);
-    let verified_version = if !auth.needs_setup(&config) {
+    let peer_ip = client_ip_key(client, &config, &request.headers);
+    let verified_version = if !matches!(cred_source, AuthCredentialSource::Unconfigured) {
         let attempt = match acquire_attempt_or_429(client, &auth, &peer_ip)? {
             Ok(g) => g,
             Err(status) => return Ok(status),
@@ -410,7 +418,8 @@ fn handle_auth_change_password(
         .filter(|u| !u.is_empty())
         .unwrap_or(&active_user);
 
-    match auth.save_credentials_and_rotate_sessions_for_version(
+    match auth.save_credentials_and_rotate_sessions_checked(
+        &config,
         target_user,
         &payload.new_password,
         config.ui_session_ttl_secs,

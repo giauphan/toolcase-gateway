@@ -219,7 +219,7 @@ fn classify_personal_module_ui(
     Some(UiRouteKind::NonUi)
 }
 
-fn split_outside_quotes(raw: &str, delim: u8) -> Vec<&str> {
+pub(super) fn split_outside_quotes(raw: &str, delim: u8) -> Vec<&str> {
     let mut parts = Vec::new();
     let bytes = raw.as_bytes();
     let mut start = 0usize;
@@ -247,6 +247,35 @@ fn split_outside_quotes(raw: &str, delim: u8) -> Vec<&str> {
     parts
 }
 
+fn unquote_http_param(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut escaped = false;
+        for ch in inner.chars() {
+            if escaped {
+                out.push(ch);
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else {
+                out.push(ch);
+            }
+        }
+        return out;
+    }
+    trimmed.to_string()
+}
+
+fn offered_media_param_matches(target_media: &str, key: &str, val: &str) -> bool {
+    // Gateway serves HTML pages as `text/html; charset=utf-8` and JSON as `application/json`.
+    if target_media.eq_ignore_ascii_case("text/html") && key.eq_ignore_ascii_case("charset") {
+        return unquote_http_param(val).eq_ignore_ascii_case("utf-8");
+    }
+    false
+}
+
 fn accept_media_weight(headers: &[(String, String)], target_media: &str) -> f32 {
     let Some(raw) = header_value(headers, "accept") else {
         return 0.0;
@@ -263,7 +292,7 @@ fn accept_media_weight(headers: &[(String, String)], target_media: &str) -> f32 
         let Some((m_type, m_subtype)) = media.split_once('/') else {
             continue;
         };
-        let specificity = if m_type == target_type && m_subtype == target_subtype {
+        let mut specificity: u8 = if m_type == target_type && m_subtype == target_subtype {
             3
         } else if m_type == target_type && m_subtype == "*" {
             2
@@ -273,14 +302,16 @@ fn accept_media_weight(headers: &[(String, String)], target_media: &str) -> f32 
             continue;
         };
         let mut weight = 1.0f32;
-        let mut has_media_param = false;
+        let mut incompatible_param = false;
+        let mut matched_media_params = 0u8;
         for param in parts {
             let trimmed = param.trim();
             if trimmed.is_empty() {
                 continue;
             }
             if let Some((key, val)) = trimmed.split_once('=') {
-                if key.trim().eq_ignore_ascii_case("q") {
+                let k = key.trim();
+                if k.eq_ignore_ascii_case("q") {
                     weight = val
                         .trim()
                         .parse::<f32>()
@@ -289,14 +320,19 @@ fn accept_media_weight(headers: &[(String, String)], target_media: &str) -> f32 
                         .unwrap_or(0.0);
                     break;
                 }
+                if specificity == 3 && offered_media_param_matches(target_media, k, val) {
+                    matched_media_params = matched_media_params.saturating_add(1);
+                    continue;
+                }
             }
-            // Parameterized media ranges (e.g. text/html;level=1) do not match unparameterized types.
-            has_media_param = true;
+            // Parameterized media ranges whose parameters are not offered by this representation do not match.
+            incompatible_param = true;
             break;
         }
-        if has_media_param {
+        if incompatible_param {
             continue;
         }
+        specificity = specificity.saturating_add(matched_media_params);
         if specificity > best_spec || (specificity == best_spec && weight > best_q) {
             best_spec = specificity;
             best_q = weight;

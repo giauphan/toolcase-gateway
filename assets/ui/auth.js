@@ -20,7 +20,7 @@
           .then(function(data) {
             clearTimeout(checkTimer);
             pendingAuthCheck = null;
-            if (data && data.authenticated) {
+            if (!data || data.authenticated !== false || data.auth_enabled === false) {
               return;
             }
             var next = window.location.pathname + window.location.search + window.location.hash;

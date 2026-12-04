@@ -14,7 +14,7 @@ use super::session_persistence::{
 };
 pub use super::types::{
     AuthCredentialSource, CredentialCheck, PasswordChangeError, PasswordChangeOutcome,
-    RevokeOutcome, SessionCreateError, SessionRotateOutcome, UiSession,
+    RevokeOutcome, SessionCreateError, SessionRotateOutcome, SetupAdminError, UiSession,
 };
 #[cfg(test)]
 use crate::config::Config;
@@ -77,15 +77,13 @@ impl UiAuthState {
         mono_clock: MonoClock,
         unix_clock: UnixClock,
     ) -> Self {
-        let now = unix_clock();
-        let store =
-            load_sessions_from_storage(storage.as_ref(), now).unwrap_or_else(|_| SessionStore {
-                restored: false,
-                dirty_revocations: false,
-                dirty_retry_not_before: None,
-                entries: HashMap::new(),
-                tombstones: HashMap::new(),
-            });
+        let store = load_sessions_from_storage(storage.as_ref()).unwrap_or_else(|_| SessionStore {
+            restored: false,
+            dirty_revocations: false,
+            dirty_retry_not_before: None,
+            entries: HashMap::new(),
+            tombstones: HashMap::new(),
+        });
         let rate_limiter = LoginRateLimiter::with_clock(Arc::clone(&mono_clock));
         Self {
             storage,
@@ -105,7 +103,7 @@ impl UiAuthState {
         if state.restored {
             return Ok(());
         }
-        *state = load_sessions_from_storage(self.storage.as_ref(), (self.unix_clock)())?;
+        *state = load_sessions_from_storage(self.storage.as_ref())?;
         Ok(())
     }
 
@@ -179,7 +177,7 @@ impl UiAuthState {
             }
         }
         staged.insert(token_hash.clone(), session);
-        self.persist_active_sessions_locked(&staged)
+        self.persist_active_sessions_at_locked(&staged, now)
             .map_err(SessionCreateError::Storage)?;
         staged.retain(|_, s| !s.revoked);
         guard.entries = staged;
@@ -371,10 +369,13 @@ impl UiAuthState {
         } else {
             self.persist_tombstones(&guard.tombstones)
         };
-        let snap_res = self.persist_active_sessions_locked(&guard.entries);
+        let snapshot_now = (self.unix_clock)();
+        let snap_res = self.persist_active_sessions_at_locked(&guard.entries, snapshot_now);
         match (tomb_res, snap_res) {
             (_, Ok(())) => {
-                guard.entries.retain(|_, s| !s.revoked);
+                guard
+                    .entries
+                    .retain(|_, s| !s.revoked && s.expires_at > snapshot_now);
                 guard.dirty_revocations = false;
                 if !guard.tombstones.is_empty() {
                     guard.tombstones.clear();
@@ -406,11 +407,12 @@ impl UiAuthState {
         persist_tombstones(self.storage.as_ref(), tombstones)
     }
 
-    fn persist_active_sessions_locked(
+    fn persist_active_sessions_at_locked(
         &self,
         map: &HashMap<String, UiSession>,
+        cutoff_now: u64,
     ) -> Result<(), String> {
-        persist_active_sessions(self.storage.as_ref(), map, (self.unix_clock)())
+        persist_active_sessions(self.storage.as_ref(), map, cutoff_now)
     }
 
     /// Atomically reserves an in-flight verification attempt for `peer_key` against the rate limit.

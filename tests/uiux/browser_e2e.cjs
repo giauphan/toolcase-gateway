@@ -46,7 +46,7 @@ async function authAndLoginWorkflow(browser) {
     (res) => res.url().includes("/api/v1/auth/status") && res.status() === 200
   );
   await page.goto(`${baseUrl}/dashboard`, { waitUntil: "domcontentloaded" });
-  assert.match(page.url(), /\/login/);
+  assert.equal(new URL(page.url()).pathname, "/login");
   await page.locator("#login-form").waitFor({ state: "visible" });
   await statusResponsePromise;
 
@@ -79,7 +79,7 @@ async function logoutWorkflow(browser) {
   await page.locator("#ui-logout-btn").click();
   await page.waitForURL((url) => url.pathname === "/login");
   await page.goto(`${baseUrl}/image-template`, { waitUntil: "domcontentloaded" });
-  assert.match(page.url(), /\/login/);
+  assert.equal(new URL(page.url()).pathname, "/login");
   assert.deepEqual(pageErrors, []);
   await context.close();
 }
@@ -220,6 +220,10 @@ async function moduleConfigAndDocsWorkflow(browser) {
   await page.goto(`${baseUrl}/logout`, { waitUntil: "domcontentloaded" });
   await page.getByText("Confirm Sign Out").waitFor({ state: "visible" });
   await page.screenshot({ path: path.join(SCREENSHOT_DIR, "gateway_logout_desktop.png"), fullPage: true });
+  // Revisit a protected page in the SAME browser context to prove GET /logout preserved the session cookie
+  await page.goto(`${baseUrl}/dashboard`, { waitUntil: "domcontentloaded" });
+  assert.equal(new URL(page.url()).pathname, "/dashboard");
+  await page.locator("#ui-logout-btn").waitFor({ state: "visible" });
 
   assert.deepEqual(pageErrors, []);
   await context.close();

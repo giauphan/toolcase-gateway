@@ -9,7 +9,7 @@ use super::session::{
 };
 use super::types::{
     AuthCredentialSource, CredentialCheck, PasswordChangeError, PasswordChangeOutcome,
-    StoredUiCredentials, UiSession,
+    SetupAdminError, StoredUiCredentials, UiSession,
 };
 use crate::config::Config;
 use std::collections::HashMap;
@@ -75,6 +75,39 @@ impl UiAuthState {
         )
     }
 
+    /// Atomically creates initial admin credentials only when no credentials exist yet,
+    /// returning a typed error distinguishing existing admin, validation errors, and storage outages.
+    pub fn setup_initial_admin_checked(
+        &self,
+        config: &Config,
+        username: &str,
+        password: &str,
+    ) -> Result<String, SetupAdminError> {
+        let _guard = self
+            .credentials_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match self.resolve_credential_source_locked(config).0 {
+            AuthCredentialSource::Unconfigured => {
+                let (saved_user, json) = Self::build_credentials_record(username, password)
+                    .map_err(SetupAdminError::Validation)?;
+                self.storage
+                    .set_setting(SETTING_UI_CREDENTIALS, &json)
+                    .map_err(|e| {
+                        SetupAdminError::Storage(format!("Failed to save credentials: {e}"))
+                    })?;
+                self.credential_version.fetch_add(1, Ordering::SeqCst);
+                Ok(saved_user)
+            }
+            AuthCredentialSource::StorageError => Err(SetupAdminError::Storage(
+                "Credential storage is currently unavailable".to_string(),
+            )),
+            AuthCredentialSource::Storage | AuthCredentialSource::EnvHash => {
+                Err(SetupAdminError::AlreadyConfigured)
+            }
+        }
+    }
+
     /// Atomically creates initial admin credentials only when no credentials exist yet.
     pub fn setup_initial_admin(
         &self,
@@ -82,17 +115,8 @@ impl UiAuthState {
         username: &str,
         password: &str,
     ) -> Result<String, String> {
-        let _guard = self
-            .credentials_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match self.resolve_credential_source_locked(config).0 {
-            AuthCredentialSource::Unconfigured => self.save_credentials_locked(username, password),
-            AuthCredentialSource::StorageError => {
-                Err("Credential storage is currently unavailable".to_string())
-            }
-            _ => Err("Admin credentials are already configured".to_string()),
-        }
+        self.setup_initial_admin_checked(config, username, password)
+            .map_err(|e| e.to_string())
     }
 
     /// Persists new hashed UI credentials to storage.
@@ -158,6 +182,42 @@ impl UiAuthState {
     }
 
     /// Atomically commits updated credentials and a single replacement session only when the
+    /// verified `expected_version` (if provided) still matches `credential_version`, or when
+    /// `expected_version` is `None` and credentials remain unconfigured under `credentials_lock`.
+    pub fn save_credentials_and_rotate_sessions_checked(
+        &self,
+        config: &Config,
+        username: &str,
+        new_password: &str,
+        ttl_secs: u64,
+        expected_version: Option<u64>,
+    ) -> Result<PasswordChangeOutcome, PasswordChangeError> {
+        let _cred_guard = self
+            .credentials_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match expected_version {
+            Some(ver) => {
+                if self.credential_version.load(Ordering::SeqCst) != ver {
+                    return Err(PasswordChangeError::StaleCredentials);
+                }
+            }
+            None => match self.resolve_credential_source_locked(config).0 {
+                AuthCredentialSource::Unconfigured => {}
+                AuthCredentialSource::StorageError => {
+                    return Err(PasswordChangeError::Storage(
+                        "UI credential storage is currently unavailable".to_string(),
+                    ));
+                }
+                AuthCredentialSource::Storage | AuthCredentialSource::EnvHash => {
+                    return Err(PasswordChangeError::StaleCredentials);
+                }
+            },
+        }
+        self.commit_credentials_and_rotate_sessions_locked(username, new_password, ttl_secs)
+    }
+
+    /// Atomically commits updated credentials and a single replacement session only when the
     /// verified `expected_version` (if provided) still matches `credential_version`.
     pub fn save_credentials_and_rotate_sessions_for_version(
         &self,
@@ -175,6 +235,15 @@ impl UiAuthState {
                 return Err(PasswordChangeError::StaleCredentials);
             }
         }
+        self.commit_credentials_and_rotate_sessions_locked(username, new_password, ttl_secs)
+    }
+
+    fn commit_credentials_and_rotate_sessions_locked(
+        &self,
+        username: &str,
+        new_password: &str,
+        ttl_secs: u64,
+    ) -> Result<PasswordChangeOutcome, PasswordChangeError> {
         let (saved_user, cred_json) = Self::build_credentials_record(username, new_password)
             .map_err(PasswordChangeError::Validation)?;
 

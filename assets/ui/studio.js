@@ -3,7 +3,7 @@
 
   function resolveInitialDark() {
     try {
-      var saved = localStorage.getItem("gw_theme");
+      var saved = localStorage.getItem("gw_theme") || localStorage.getItem("tg_theme");
       if (saved === "dark") return true;
       if (saved === "light") return false;
     } catch (_) {}
@@ -38,7 +38,9 @@
       var nextDark = !document.body.classList.contains("dark");
       applyTheme(nextDark, true);
       try {
-        localStorage.setItem("gw_theme", nextDark ? "dark" : "light");
+        var val = nextDark ? "dark" : "light";
+        localStorage.setItem("gw_theme", val);
+        localStorage.setItem("tg_theme", val);
       } catch (_) {}
     });
   }

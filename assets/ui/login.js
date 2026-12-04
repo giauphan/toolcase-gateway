@@ -48,7 +48,7 @@
   (function initTheme() {
     var dark = false;
     try {
-      var savedTheme = localStorage.getItem("gw_theme");
+      var savedTheme = localStorage.getItem("gw_theme") || localStorage.getItem("tg_theme");
       if (savedTheme === "dark") {
         dark = true;
       } else if (savedTheme === "light") {
@@ -65,7 +65,9 @@
       var dark = !document.body.classList.contains("dark");
       applyTheme(dark);
       try {
-        localStorage.setItem("gw_theme", dark ? "dark" : "light");
+        var val = dark ? "dark" : "light";
+        localStorage.setItem("gw_theme", val);
+        localStorage.setItem("tg_theme", val);
       } catch (_) {}
     });
   }
