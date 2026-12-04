@@ -5,10 +5,7 @@ use super::handlers::{acquire_attempt_or_429, write_storage_unavailable};
 use super::http_helpers::{
     parse_json_body, require_method, validate_json_mutation, write_json_response,
 };
-use super::middleware::{
-    client_ip_key, extract_session_token, format_clear_cookie_for_config,
-    format_session_cookie_for_config,
-};
+use super::middleware::{client_ip_key, extract_session_token, format_session_cookie_for_config};
 use super::session::{
     AuthCredentialSource, CredentialCheck, PasswordChangeError, PasswordChangeOutcome,
 };
@@ -126,14 +123,15 @@ pub(super) fn handle_auth_change_password(
         Ok(PasswordChangeOutcome::CommittedSessionExpired {
             username: saved_user,
         }) => {
-            let clear = format_clear_cookie_for_config(&config, &request.headers);
+            // Rotation already revoked prior sessions server-side; never emit a clearing
+            // Set-Cookie here, so a newer sign-in from another tab keeps its valid cookie.
             let resp = serde_json::json!({
                 "ok": true,
                 "username": saved_user,
                 "session_expired": true,
                 "message": "UI credentials updated; please sign in with your new password"
             });
-            write_json_response(client, 200, "OK", Some(&clear), &resp)?;
+            write_json_response(client, 200, "OK", None, &resp)?;
             Ok(200)
         }
         Err(PasswordChangeError::Validation(msg)) => {

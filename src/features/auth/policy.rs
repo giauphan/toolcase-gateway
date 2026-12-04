@@ -283,7 +283,8 @@ fn accept_media_weight(headers: &[(String, String)], target_media: &str) -> f32 
     let Some((target_type, target_subtype)) = target_media.split_once('/') else {
         return 0.0;
     };
-    let mut best_spec = 0u8;
+    // Precedence: range class (exact > type/* > */*) first, then matched offered parameters.
+    let mut best_rank = (0u8, 0u8);
     let mut best_q = 0.0f32;
     for item in split_outside_quotes(raw, b',') {
         let segments = split_outside_quotes(item, b';');
@@ -292,7 +293,7 @@ fn accept_media_weight(headers: &[(String, String)], target_media: &str) -> f32 
         let Some((m_type, m_subtype)) = media.split_once('/') else {
             continue;
         };
-        let mut specificity: u8 = if m_type == target_type && m_subtype == target_subtype {
+        let range_class: u8 = if m_type == target_type && m_subtype == target_subtype {
             3
         } else if m_type == target_type && m_subtype == "*" {
             2
@@ -318,9 +319,10 @@ fn accept_media_weight(headers: &[(String, String)], target_media: &str) -> f32 
                         .ok()
                         .filter(|q| q.is_finite() && (0.0..=1.0).contains(q))
                         .unwrap_or(0.0);
-                    break;
+                    // Keep scanning: tolerate offered parameters listed after the weight.
+                    continue;
                 }
-                if specificity == 3 && offered_media_param_matches(target_media, k, val) {
+                if offered_media_param_matches(target_media, k, val) {
                     matched_media_params = matched_media_params.saturating_add(1);
                     continue;
                 }
@@ -332,9 +334,9 @@ fn accept_media_weight(headers: &[(String, String)], target_media: &str) -> f32 
         if incompatible_param {
             continue;
         }
-        specificity = specificity.saturating_add(matched_media_params);
-        if specificity > best_spec || (specificity == best_spec && weight > best_q) {
-            best_spec = specificity;
+        let rank = (range_class, matched_media_params);
+        if rank > best_rank || (rank == best_rank && weight > best_q) {
+            best_rank = rank;
             best_q = weight;
         }
     }

@@ -115,4 +115,28 @@ fn accept_header_respects_media_weights() {
     )];
     assert!(accept_prefers_json(&h_unsupported_param));
     assert!(!accept_prefers_html(&h_unsupported_param));
+
+    // Offered parameter listed after `q` is still recognized and keeps exact-range precedence.
+    let h_param_after_q = vec![(
+        "Accept".to_string(),
+        "text/html;q=0.2;charset=utf-8, text/html;q=0.9, application/json;q=0.5".to_string(),
+    )];
+    assert!(accept_prefers_json(&h_param_after_q));
+    assert!(!accept_prefers_html(&h_param_after_q));
+
+    // Offered parameter on a wildcard range matches the UTF-8 HTML representation.
+    let h_wildcard_charset = vec![(
+        "Accept".to_string(),
+        "text/*;charset=utf-8, application/json;q=0.5".to_string(),
+    )];
+    assert!(accept_prefers_html(&h_wildcard_charset));
+    assert!(!accept_prefers_json(&h_wildcard_charset));
+
+    // An applicable exact type still outranks a parameterized wildcard.
+    let h_exact_over_wildcard = vec![(
+        "Accept".to_string(),
+        "text/*;charset=utf-8;q=1, text/html;q=0.1, application/json;q=0.5".to_string(),
+    )];
+    assert!(accept_prefers_json(&h_exact_over_wildcard));
+    assert!(!accept_prefers_html(&h_exact_over_wildcard));
 }

@@ -106,13 +106,13 @@ When the gateway initializes and handles requests, configuration resolves in the
 | `GW_LOG_MAX_SIZE_BYTES` | *(optional)* | u64 | Logging | Exact byte threshold override for log file rotation and zip compression. |
 | `GW_LOG_RETENTION_DAYS` | `2` | u64 | Logging | Days to retain rotated daily log files and archived `.zip` files before automatic daemon cleanup (defaults to 2 days). |
 | `GW_LOG_CONSOLE` | `true` | bool | Logging | Mirror formatted log entries to standard error (`stderr`). |
-| `GW_UI_AUTH_ENABLED` | `true` | bool | UI Auth | Enforce session cookie authentication on all UI pages, UI APIs, and module UI paths. |
+| `GW_UI_AUTH_ENABLED` | `true` | bool | UI Auth | Enforce session cookie authentication on protected UI pages, UI APIs, and module UI paths. Public bootstrap routes (`/login`, `/logout`, `/api/v1/auth/status`, `/api/v1/auth/setup`, `/api/v1/auth/login`, `/gateway-ui/*` assets) remain reachable without a session. |
 | `GW_UI_USERNAME` | `admin` | string | UI Auth | Default administrator username when configuring via environment credentials or initial setup. |
 | `GW_UI_PASSWORD` | *(empty)* | string | UI Auth | Optional bootstrap UI password from environment (never persisted to `gateway_config.json`). |
 | `GW_UI_PASSWORD_HASH` | *(empty)* | string | UI Auth | Optional pre-hashed PBKDF2-HMAC-SHA256 password string (`pbkdf2_sha256$...`). |
 | `GW_UI_SESSION_TTL_SECS` | `86400` | u64 | UI Auth | UI session cookie lifetime in seconds (minimum `60`). |
 | `GW_UI_COOKIE_SECURE` | `false` | bool | UI Auth | Unconditionally set the `Secure` attribute on UI session cookies. Set `true` for every HTTPS deployment path. |
-| `GW_UI_TRUST_PROXY_HEADERS` | `false` | bool | UI Auth | Derive `Secure` from `X-Forwarded-Proto` / `Forwarded` headers. Enable only behind a trusted reverse proxy that strips client-supplied forwarding headers. |
+| `GW_UI_TRUST_PROXY_HEADERS` | `false` | bool | UI Auth | Derive `Secure` from `X-Forwarded-Proto` / `Forwarded` headers and key login rate limits on the forwarded client identity (`Forwarded: for=` / `X-Forwarded-For`). Enable only behind a trusted reverse proxy that strips client-supplied forwarding headers; otherwise the socket peer IP is used. |
 
 ### Production Bootstrap and Credential Policy
 
