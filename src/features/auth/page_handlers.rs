@@ -82,9 +82,11 @@ fn handle_login_form_post(
     if let Some(status) = validate_loopback_origin(client, request)? {
         return Ok(status);
     }
-    let form = parse_form_urlencoded(&request.body);
-    let username = form.get("username").map(String::as_str).unwrap_or("");
-    let password = form.get("password").map(String::as_str).unwrap_or("");
+    let mut form = parse_form_urlencoded(&request.body);
+    let username = form.remove("username").unwrap_or_default();
+    let password = form.remove("password").unwrap_or_default();
+    let username = username.as_str();
+    let password = password.as_str();
     let next_query = extract_query_param(&request.path, "next");
     let next_path = sanitize_next_path(
         form.get("next")

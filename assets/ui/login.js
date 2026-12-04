@@ -168,7 +168,9 @@
       .then(function(data) {
         clearTimeout(timerId);
         if (data && data.authenticated) {
-          window.location.replace(nextPath);
+          // Let the server issue the redirect: GET /login with a valid session 302s to its
+          // server-side sanitized `next`, so no client-controlled value drives navigation.
+          window.location.reload();
           return data;
         }
         if (data && data.needs_setup) {
@@ -303,7 +305,8 @@
             return;
           }
           showSuccess("Authenticated. Redirecting...");
-          var target = sanitizeNext(result.json.next || nextPath);
+          // Navigate only to the server-sanitized `next` from the auth response.
+          var target = sanitizeNext(result.json && result.json.next);
           window.location.replace(target);
         })
         .catch(function(err) {

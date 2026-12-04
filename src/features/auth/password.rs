@@ -17,10 +17,8 @@ const DERIVED_KEY_LEN: usize = 32;
 fn generate_random_16() -> [u8; SALT_LEN] {
     let n1 = Aes256Gcm::generate_nonce(&mut OsRng);
     let n2 = Aes256Gcm::generate_nonce(&mut OsRng);
-    let mut out = [0u8; SALT_LEN];
-    out[..12].copy_from_slice(n1.as_slice());
-    out[12..16].copy_from_slice(&n2.as_slice()[..4]);
-    out
+    // Every byte comes from OS entropy (12 bytes from n1, 4 from n2); no fixed initializer.
+    std::array::from_fn(|i| if i < 12 { n1[i] } else { n2[i - 12] })
 }
 
 /// Generates a 256-bit cryptographically random URL-safe token.

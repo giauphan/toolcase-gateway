@@ -30,6 +30,14 @@ pub use http::*;
 pub use routes::*;
 pub use storage::*;
 
+/// Reads an environment variable, treating unset or whitespace-only values as empty.
+fn non_blank_env(key: &str) -> String {
+    std::env::var(key)
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_default()
+}
+
 pub fn run() -> io::Result<()> {
     let env_file = crate::config::resolve_env_file();
     if env_file.is_file() && dotenvy::from_path(&env_file).is_err() {
@@ -222,8 +230,8 @@ pub fn run() -> io::Result<()> {
         ui_auth_enabled: !env_or("GW_UI_AUTH_ENABLED", "true").eq_ignore_ascii_case("false"),
         ui_auth_username: env_or("GW_UI_USERNAME", "admin"),
         ui_auth_password_hash: crate::features::auth::derive_env_password_hash(
-            &env_or("GW_UI_PASSWORD_HASH", ""),
-            &env_or("GW_UI_PASSWORD", ""),
+            &non_blank_env("GW_UI_PASSWORD_HASH"),
+            &non_blank_env("GW_UI_PASSWORD"),
         )?,
         ui_session_ttl_secs: env_or("GW_UI_SESSION_TTL_SECS", "86400")
             .parse::<u64>()
