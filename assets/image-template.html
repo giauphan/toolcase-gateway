@@ -4,64 +4,51 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
+<meta name="description" content="Muse AI Image Studio for prompt composition, aspect ratio selection, job polling, and artifact downloads.">
 <title>Muse Image Studio — Toolcase Gateway</title>
-<link rel="stylesheet" href="/gateway-ui/studio.css">
+<link rel="icon" type="image/svg+xml" href="/gateway-ui/favicon.svg">
+<link rel="stylesheet" href="/gateway-ui/tokens.css?v=1">
+<link rel="stylesheet" href="/gateway-ui/studio.css?v=2">
+<script defer src="/gateway-ui/auth.js?v=2"></script>
 <style>
-.card-desc {
-  font-size: 13px;
+.prompt-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-8);
+  margin-bottom: var(--sp-8);
+}
+.prompt-label-row label {
+  margin-bottom: 0;
+}
+.prompt-meta {
+  font-size: 12px;
+  line-height: 16px;
   color: var(--text-muted);
-  margin: 0 0 14px;
-}
-label, .label {
-  display: block;
-  font-size: 13px;
-  color: var(--text-secondary);
-  margin-bottom: 6px;
-  font-weight: 600;
-}
-.req { color: var(--err); font-weight: 700; }
-textarea {
-  width: 100%;
-  padding: 12px 14px;
-  border: 1px solid var(--edge);
-  border-radius: var(--radius-md);
-  background: var(--surface-2);
-  color: var(--text-primary);
-  font: inherit;
-  resize: vertical;
-  min-height: 96px;
-  transition: border-color .15s ease;
-}
-textarea:focus {
-  outline: none;
-  border-color: var(--edge-focus);
-  box-shadow: 0 0 0 3px rgba(1, 126, 132, 0.15);
+  font-family: var(--font-mono);
 }
 .enhancers {
-  margin-top: 12px;
+  margin-top: var(--sp-16);
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: var(--sp-8);
 }
 .enhancer-label {
   font-size: 12px;
+  line-height: 16px;
   font-weight: 600;
   color: var(--text-muted);
   text-transform: uppercase;
-  letter-spacing: .04em;
+  letter-spacing: 0.04em;
 }
 .ratio-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 8px 16px;
-  font-size: 13px;
+  padding: var(--sp-8) var(--sp-12);
 }
 .ratio-icon {
   display: inline-block;
-  border: 1px solid currentColor;
+  border: 1.5px solid currentColor;
   border-radius: 2px;
-  opacity: 0.8;
+  opacity: 0.85;
 }
 .icon-1-1 { width: 12px; height: 12px; }
 .icon-16-9 { width: 16px; height: 9px; }
@@ -71,50 +58,34 @@ textarea:focus {
 
 .prompt-actions {
   display: flex;
-  gap: 8px;
-  margin-top: 10px;
+  flex-wrap: wrap;
+  gap: var(--sp-8);
+  margin-top: var(--sp-12);
 }
-.btn-mini {
-  background: var(--surface-2);
-  border: 1px solid var(--edge);
-  color: var(--text-secondary);
-  padding: 4px 10px;
-  border-radius: var(--radius-sm);
-  font-size: 12px;
-  font-weight: 600;
-  cursor: pointer;
-}
-.btn-mini:hover { border-color: var(--purple); color: var(--purple); }
-
 .btns {
   display: flex;
-  gap: 14px;
+  gap: var(--sp-16);
   flex-wrap: wrap;
   align-items: center;
-  margin-top: 20px;
+  margin-top: var(--sp-24);
+}
+.shortcut-hint {
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--text-muted);
 }
 .status {
   font-size: 14px;
+  line-height: 20px;
   font-weight: 600;
-  min-height: 22px;
+  min-height: 20px;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: var(--sp-8);
 }
 .status.ok { color: var(--ok); }
 .status.err { color: var(--err); }
 .status.busy { color: var(--busy); }
-.status-spinner {
-  display: inline-block;
-  width: 14px;
-  height: 14px;
-  border: 2px solid currentColor;
-  border-right-color: transparent;
-  border-radius: 50%;
-  animation: spin .7s linear infinite;
-}
-@keyframes spin { 100% { transform: rotate(360deg); } }
-
 .preview-wrap {
   display: none;
   text-align: center;
@@ -122,8 +93,8 @@ textarea:focus {
 .preview-box {
   background: var(--surface-2);
   border: 1px solid var(--edge);
-  border-radius: var(--radius-md);
-  padding: 16px;
+  border-radius: var(--radius-lg);
+  padding: var(--sp-16);
   display: inline-block;
   max-width: 100%;
 }
@@ -136,43 +107,29 @@ textarea:focus {
   box-shadow: var(--shadow-md);
 }
 .action-bar {
-  margin-top: 16px;
+  margin-top: var(--sp-16);
   display: flex;
-  gap: 12px;
+  gap: var(--sp-12);
   justify-content: center;
   flex-wrap: wrap;
-}
-.btn-secondary {
-  background: var(--surface-1);
-  color: var(--text-primary);
-  border: 1px solid var(--edge);
-  text-decoration: none;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 10px 18px;
-  border-radius: var(--radius-md);
-  font-weight: 600;
-  font-size: 13px;
-  transition: background .15s ease, color .15s ease, border-color .15s ease;
-  cursor: pointer;
-}
-.btn-secondary:hover {
-  border-color: var(--purple);
-  color: var(--purple);
-  background: var(--surface-2);
-}
-@media(max-width: 640px) {
-  .topbar { height: auto; padding: 12px 16px; flex-direction: column; gap: 10px; align-items: flex-start; }
-  .studio-nav { flex-wrap: wrap; }
 }
 </style>
 </head>
 <body>
+<a class="ui-skip-link" href="#main-content">Skip to main content</a>
+
 <header class="topbar">
   <div class="brand-group">
     <a href="/dashboard" class="brand-logo" aria-label="Toolcase Gateway">
-      <span>▦</span> <span>Toolcase Gateway</span>
+      <span class="brand-mark" aria-hidden="true">
+        <svg class="ui-ico" viewBox="0 0 24 24">
+          <rect x="3" y="3" width="7" height="7" rx="1.5"></rect>
+          <rect x="14" y="3" width="7" height="7" rx="1.5"></rect>
+          <rect x="3" y="14" width="7" height="7" rx="1.5"></rect>
+          <rect x="14" y="14" width="7" height="7" rx="1.5"></rect>
+        </svg>
+      </span>
+      <span>Toolcase Gateway</span>
     </a>
     <nav class="breadcrumb" aria-label="Breadcrumb">
       <span class="breadcrumb-sep">/</span>
@@ -181,87 +138,99 @@ textarea:focus {
       <span class="breadcrumb-current">Image Studio</span>
     </nav>
   </div>
-  <div class="studio-nav" aria-label="Studio Navigation">
+  <nav class="studio-nav" aria-label="Studio navigation">
     <a href="/dashboard">Gateway Console</a>
+    <a href="/image-template" class="active" aria-current="page">Image Studio</a>
     <a href="/video-template">Video Studio</a>
     <a href="/muse-config">HAR Import</a>
-    <button type="button" class="theme-btn" id="theme-toggle" aria-label="Toggle Theme">🌓</button>
-  </div>
+    <span id="ui-auth-user" class="auth-user-pill u-hidden"></span>
+    <button type="button" class="auth-logout-btn u-hidden" id="ui-logout-btn">Sign out</button>
+    <button type="button" class="theme-btn" id="theme-toggle" aria-label="Switch color theme">Dark</button>
+  </nav>
 </header>
 
-<main class="wrap">
+<main class="wrap" id="main-content" tabindex="-1">
   <div class="header-box">
-    <h1>Muse AI Image Studio <span class="badge-studio">Studio</span></h1>
-    <p>Prompt generator, aspect ratio control, asynchronous job polling, and direct artifact download via Muse.ai.</p>
+    <h1 class="ui-hero-title">Muse AI Image Studio <span class="badge-studio">Studio</span></h1>
+    <p>Compose a prompt, pick an aspect ratio, monitor generation progress, and download finished artwork through Muse.ai.</p>
   </div>
 
-  <div class="card">
+  <section class="card ui-reveal" aria-labelledby="hdr-prompt">
     <div class="card-header">
-      <h2>Prompt & Creative Enhancers</h2>
+      <h2 id="hdr-prompt">Prompt and style presets</h2>
+      <span class="shortcut-hint">Press Ctrl+Enter to generate</span>
     </div>
     <div class="row">
-      <label for="prompt">Prompt Description <span class="req">*</span></label>
-      <textarea id="prompt" placeholder="e.g. A serene mountain lake at sunrise, misty pine trees, warm golden hour reflections, 8k resolution"></textarea>
-      
+      <div class="prompt-label-row">
+        <label for="prompt">Prompt description <span class="req">*</span></label>
+        <span class="prompt-meta tabular-nums" id="prompt-count">0 chars</span>
+      </div>
+      <textarea id="prompt" placeholder="Example: A quiet mountain lake at sunrise, misty pine trees, warm golden light, crisp reflection"></textarea>
+
       <div class="prompt-actions">
-        <button type="button" class="btn-mini" id="btn-sample-1">🌅 Sunrise Lake</button>
-        <button type="button" class="btn-mini" id="btn-sample-2">🏙 Cyberpunk City</button>
-        <button type="button" class="btn-mini" id="btn-sample-3">🦊 Cozy Fox Bakery</button>
-        <button type="button" class="btn-mini" id="btn-clear-prompt">Clear</button>
+        <button type="button" class="btn-mini" id="btn-sample-1">Sunrise lake</button>
+        <button type="button" class="btn-mini" id="btn-sample-2">Neon street</button>
+        <button type="button" class="btn-mini" id="btn-sample-3">Cozy fox bakery</button>
+        <button type="button" class="btn-mini" id="btn-clear-prompt">Clear prompt</button>
       </div>
 
       <div class="enhancers">
-        <span class="enhancer-label">Quick Style & Detail Enhancers (Click to Append)</span>
+        <span class="enhancer-label">Style modifiers (click to append)</span>
         <div class="pill" id="prompt-enhancers">
-          <span class="chip" data-append=", 8k resolution, cinematic lighting, photorealistic">✨ Photoreal 8K</span>
-          <span class="chip" data-append=", warm golden hour, soft volumetric rays">☀️ Golden Hour</span>
-          <span class="chip" data-append=", studio ghibli anime style, vibrant pastel tones">🎨 Anime Art</span>
-          <span class="chip" data-append=", neon cyberpunk aesthetic, octane render 3D">⚡ Cyberpunk</span>
-          <span class="chip" data-append=", macro close-up photography, sharp focus on subject">🔍 Macro Lens</span>
-          <span class="chip" data-append=", minimalist isometric illustration, vector art">📐 Minimalist 3D</span>
+          <button type="button" class="chip" data-append=", 8k resolution, cinematic lighting, photorealistic">Photoreal 8K</button>
+          <button type="button" class="chip" data-append=", warm golden hour, soft volumetric rays">Golden hour</button>
+          <button type="button" class="chip" data-append=", hand painted studio anime style, soft pastel palette">Painted anime</button>
+          <button type="button" class="chip" data-append=", neon night city atmosphere, detailed 3D render">Neon 3D</button>
+          <button type="button" class="chip" data-append=", macro lens photography, sharp focus on subject">Macro lens</button>
+          <button type="button" class="chip" data-append=", minimalist isometric illustration, clean geometry">Minimalist 3D</button>
         </div>
       </div>
     </div>
-  </div>
+  </section>
 
-  <div class="card">
+  <section class="card ui-reveal" aria-labelledby="hdr-aspect">
     <div class="card-header">
-      <h2>Aspect Ratio & Generation</h2>
+      <h2 id="hdr-aspect">Aspect Ratio and Generation</h2>
     </div>
     <div class="row">
       <div class="label" id="aspect-label">Aspect Ratio</div>
-      <div class="pill" id="aspect-pills">
-        <span class="chip ratio-chip on" data-v="1:1"><span class="ratio-icon icon-1-1"></span> 1:1 (Square)</span>
-        <span class="chip ratio-chip" data-v="16:9"><span class="ratio-icon icon-16-9"></span> 16:9 (Landscape)</span>
-        <span class="chip ratio-chip" data-v="9:16"><span class="ratio-icon icon-9-16"></span> 9:16 (Portrait)</span>
-        <span class="chip ratio-chip" data-v="4:3"><span class="ratio-icon icon-4-3"></span> 4:3 (Photo)</span>
-        <span class="chip ratio-chip" data-v="3:2"><span class="ratio-icon icon-3-2"></span> 3:2 (35mm)</span>
+      <div class="pill" id="aspect-pills" role="group" aria-labelledby="aspect-label">
+        <button type="button" class="chip ratio-chip on" data-v="1:1" aria-pressed="true"><span class="ratio-icon icon-1-1"></span> 1:1 Square</button>
+        <button type="button" class="chip ratio-chip" data-v="16:9" aria-pressed="false"><span class="ratio-icon icon-16-9"></span> 16:9 Landscape</button>
+        <button type="button" class="chip ratio-chip" data-v="9:16" aria-pressed="false"><span class="ratio-icon icon-9-16"></span> 9:16 Portrait</button>
+        <button type="button" class="chip ratio-chip" data-v="4:3" aria-pressed="false"><span class="ratio-icon icon-4-3"></span> 4:3 Photo</button>
+        <button type="button" class="chip ratio-chip" data-v="3:2" aria-pressed="false"><span class="ratio-icon icon-3-2"></span> 3:2 Classic</button>
       </div>
     </div>
 
     <div class="btns">
-      <button id="btn-create" type="button">Generate Image</button>
-      <span class="status" id="status"></span>
+      <button id="btn-create" type="button">Generate image</button>
+      <span class="status" id="status" role="status" aria-live="polite"></span>
     </div>
-    <div class="err-box" id="errbox"></div>
-  </div>
+    <div class="err-box" id="errbox" role="alert"></div>
+  </section>
 
-  <div class="card preview-wrap" id="result-card">
+  <section class="card preview-wrap" id="result-card" aria-labelledby="hdr-result">
     <div class="card-header">
-      <h2>Preview & Download Artifact</h2>
+      <h2 id="hdr-result">Preview and download</h2>
     </div>
     <div class="preview-box">
-      <img id="image-viewer" class="preview-img" alt="Generated Artwork" />
+      <img id="image-viewer" class="preview-img" alt="Generated image artwork preview" />
       <div class="action-bar">
         <a id="btn-download" class="btn-secondary" href="#" download>Download Image</a>
-        <a id="btn-open" class="btn-secondary" href="#" target="_blank">Open Full Image</a>
-        <button type="button" id="btn-copy-url" class="btn-secondary">Copy Image URL</button>
+        <a id="btn-open" class="btn-secondary" href="#" target="_blank" rel="noopener noreferrer">Open full image</a>
+        <button type="button" id="btn-copy-url" class="btn-secondary">Copy image URL</button>
       </div>
     </div>
-  </div>
+  </section>
+
+  <footer class="studio-footer">
+    <span>Toolcase Gateway · Muse AI Image Studio</span>
+    <a href="/dashboard">Back to Gateway Console</a>
+  </footer>
 </main>
 
-<script src="/gateway-ui/studio.js"></script>
+<script src="/gateway-ui/studio.js?v=2"></script>
 <script>
 (function(){
   "use strict";
@@ -270,13 +239,18 @@ textarea:focus {
   var pills = document.getElementById("aspect-pills").querySelectorAll(".chip");
   pills.forEach(function(pill){
     pill.addEventListener("click", function(){
-      pills.forEach(function(p){ p.classList.remove("on"); });
+      pills.forEach(function(p){
+        p.classList.remove("on");
+        p.setAttribute("aria-pressed", "false");
+      });
       pill.classList.add("on");
+      pill.setAttribute("aria-pressed", "true");
       selectedAspect = pill.dataset.v || "1:1";
     });
   });
 
   var promptEl = document.getElementById("prompt");
+  var promptCountEl = document.getElementById("prompt-count");
   var btnCreate = document.getElementById("btn-create");
   var statusEl = document.getElementById("status");
   var errBox = document.getElementById("errbox");
@@ -286,7 +260,22 @@ textarea:focus {
   var btnOpen = document.getElementById("btn-open");
   var btnCopyUrl = document.getElementById("btn-copy-url");
 
-  // Prompt enhancers
+  function updatePromptCount() {
+    if (promptCountEl && promptEl) {
+      var len = promptEl.value.length;
+      promptCountEl.textContent = len + (len === 1 ? " char" : " chars");
+    }
+  }
+  if (promptEl) {
+    promptEl.addEventListener("input", updatePromptCount);
+    promptEl.addEventListener("keydown", function(ev) {
+      if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter" && !btnCreate.disabled) {
+        ev.preventDefault();
+        btnCreate.click();
+      }
+    });
+  }
+
   var enhancerPills = document.querySelectorAll("#prompt-enhancers .chip");
   enhancerPills.forEach(function(chip){
     chip.addEventListener("click", function(){
@@ -296,30 +285,32 @@ textarea:focus {
       } else {
         promptEl.value = toAppend.replace(/^[,\s]+/, "");
       }
+      updatePromptCount();
       promptEl.focus();
     });
   });
 
-  // Prompt preset samples
   var samples = {
     "btn-sample-1": "A serene mountain lake at sunrise, misty pine trees, warm golden hour reflections, 8k resolution, cinematic lighting",
-    "btn-sample-2": "Neon-drenched cyberpunk alleyway in Tokyo at midnight, flying vehicles, holographic signs, ultra detailed, octane render 3D",
-    "btn-sample-3": "A round orange fox baker kneading dough in a cozy rustic kitchen, soft morning light, big expressive eyes, studio ghibli anime style"
+    "btn-sample-2": "Neon lit street in Tokyo at midnight, rain reflections on pavement, atmospheric lighting, detailed 3D render",
+    "btn-sample-3": "A round orange fox baker kneading dough in a warm rustic kitchen, soft morning light, expressive eyes, painted anime style"
   };
   Object.keys(samples).forEach(function(id){
     var el = document.getElementById(id);
-    if(el) {
+    if (el) {
       el.addEventListener("click", function(){
         promptEl.value = samples[id];
+        updatePromptCount();
         promptEl.focus();
       });
     }
   });
 
   var btnClear = document.getElementById("btn-clear-prompt");
-  if(btnClear) {
+  if (btnClear) {
     btnClear.addEventListener("click", function(){
       promptEl.value = "";
+      updatePromptCount();
       promptEl.focus();
     });
   }
@@ -335,20 +326,20 @@ textarea:focus {
 
   var pollTimer = null;
   function pollImage(id){
-    if(pollTimer){ clearTimeout(pollTimer); }
+    if (pollTimer) { clearTimeout(pollTimer); }
     fetch("/muse-ai/v1/images/" + encodeURIComponent(id))
       .then(function(res){ return res.json(); })
       .then(function(data){
-        if(data.status === "completed" && (data.image_url || data.preview_url)){
-          setStatus("Image Ready!", "ok");
+        if (data.status === "completed" && (data.image_url || data.preview_url)) {
+          setStatus("Image ready.", "ok");
           btnCreate.disabled = false;
           showResult(data);
           return;
         }
-        if(data.status === "failed"){
+        if (data.status === "failed") {
           setStatus("", "");
           btnCreate.disabled = false;
-          setError(data.error || "Image generation failed.");
+          setError(data.error || "Image generation failed. Try adjusting the prompt and retrying.");
           return;
         }
         setStatus("Generating image…", "busy");
@@ -376,7 +367,7 @@ textarea:focus {
       if (src && navigator.clipboard) {
         navigator.clipboard.writeText(src).then(function(){
           var orig = btnCopyUrl.textContent;
-          btnCopyUrl.textContent = "Copied!";
+          btnCopyUrl.textContent = "Copied";
           setTimeout(function(){ btnCopyUrl.textContent = orig; }, 1800);
         });
       }
@@ -386,8 +377,9 @@ textarea:focus {
   btnCreate.addEventListener("click", function(){
     setError("");
     var prompt = promptEl.value.trim();
-    if(!prompt){
-      setError("Please enter a prompt description.");
+    if (!prompt) {
+      setError("Enter a prompt description before generating an image.");
+      promptEl.focus();
       return;
     }
 
@@ -405,13 +397,13 @@ textarea:focus {
     })
     .then(function(res){
       return res.json().then(function(json){
-        if(!res.ok){ throw new Error(json.error && json.error.message ? json.error.message : "Request failed"); }
+        if (!res.ok) { throw new Error(json.error && json.error.message ? json.error.message : "Request failed"); }
         return json;
       });
     })
     .then(function(data){
-      if(data.status === "completed" && data.image_url){
-        setStatus("Image Ready!", "ok");
+      if (data.status === "completed" && data.image_url) {
+        setStatus("Image ready.", "ok");
         btnCreate.disabled = false;
         showResult(data);
       } else {

@@ -4,82 +4,225 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<title>Muse Config — HAR Import</title>
+<meta name="description" content="Import Muse.ai DevTools HAR captures or cookie files directly into live Toolcase Gateway configuration.">
+<title>Muse Config — HAR Import — Toolcase Gateway</title>
+<link rel="icon" type="image/svg+xml" href="/gateway-ui/favicon.svg">
+<link rel="stylesheet" href="/gateway-ui/tokens.css?v=1">
+<link rel="stylesheet" href="/gateway-ui/studio.css?v=2">
+<script defer src="/gateway-ui/auth.js?v=2"></script>
 <style>
-:root{--bg:#0f1117;--panel:#171a23;--panel2:#1e2230;--text:#e8eaf0;--muted:#9aa0b0;--accent:#5b8cff;--ok:#3fd08a;--err:#ff6b6b;--border:#2a2f3f;--radius:12px}
-@media (prefers-color-scheme: light){:root{--bg:#f4f5f8;--panel:#fff;--panel2:#eef0f6;--text:#1a1c24;--muted:#5a5f6e;--accent:#2f5be0;--ok:#1b9e68;--err:#d63;--border:#d8dbe4}}
-*{box-sizing:border-box}
-html,body{margin:0;min-height:100%}
-body{background:var(--bg);color:var(--text);font:15px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;padding:24px 16px 60px}
-.wrap{max-width:760px;margin:0 auto}
-h1{font-size:22px;margin:0 0 4px}
-.sub{color:var(--muted);margin:0 0 20px;font-size:14px}
-.card{background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);padding:18px;margin-bottom:16px}
-.card h2{font-size:14px;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);margin:0 0 14px;font-weight:700}
-.drop{border:2px dashed var(--border);border-radius:10px;padding:26px;text-align:center;color:var(--muted);cursor:pointer}
-.drop.on{border-color:var(--accent);color:var(--text)}
-.drop input{display:none}
-.btns{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:14px}
-button{font:inherit;font-weight:700;cursor:pointer;border:none;border-radius:10px;padding:12px 20px;background:var(--accent);color:#fff}
-button:disabled{opacity:.5;cursor:not-allowed}
-.status{font-size:13px;font-weight:600;min-height:20px}
-.status.ok{color:var(--ok)}
-.status.err{color:var(--err)}
-.status.busy{color:var(--accent)}
-.mono{font-family:ui-monospace,Menlo,Consolas,monospace;word-break:break-all;font-size:13px}
-.report{display:none;margin-top:14px}
-.report.show{display:block}
-.kv{display:grid;grid-template-columns:minmax(210px,auto) 1fr;gap:10px 12px;font-size:13px;margin-top:8px;align-items:center}
-.kv .k{color:var(--muted)}
-.value-row{display:flex;gap:8px;align-items:center;min-width:0}
-.value-row .mono{flex:1;min-width:0}
-.copy{padding:5px 9px;border:1px solid var(--border);border-radius:7px;background:var(--panel2);color:var(--text);font-size:11px;white-space:nowrap}
-.tag{display:inline-block;padding:2px 8px;border-radius:999px;background:var(--panel2);border:1px solid var(--border);font-size:11px;font-weight:700;color:var(--muted);margin-left:6px}
-.err-box{background:rgba(255,107,107,.12);border:1px solid var(--err);border-radius:8px;padding:12px;font-size:13px;color:var(--err);margin-top:12px;display:none;white-space:pre-wrap}
-.ok-box{background:rgba(63,208,138,.12);border:1px solid var(--ok);border-radius:8px;padding:12px;font-size:13px;color:var(--ok);margin-top:12px;display:none}
-a{color:var(--accent)}
-.studio-nav{display:flex;gap:12px;flex-wrap:wrap;margin:0 0 16px;font-size:13px}.studio-nav a{color:var(--accent);font-weight:600}
+.btns {
+  display: flex;
+  gap: var(--sp-12);
+  flex-wrap: wrap;
+  align-items: center;
+  margin-top: var(--sp-16);
+}
+.status {
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 600;
+  min-height: 20px;
+}
+.status.ok { color: var(--ok); }
+.status.err { color: var(--err); }
+.status.busy { color: var(--busy); }
+.mono {
+  font-family: var(--font-mono);
+  word-break: break-all;
+  font-size: 12px;
+  line-height: 16px;
+}
+.report {
+  display: none;
+}
+.report.show {
+  display: block;
+}
+.kv {
+  display: grid;
+  grid-template-columns: minmax(220px, auto) 1fr;
+  gap: var(--sp-12) var(--sp-16);
+  font-size: 14px;
+  line-height: 20px;
+  margin-top: var(--sp-12);
+  align-items: center;
+}
+.kv .k {
+  color: var(--text-secondary);
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--sp-8);
+}
+.value-row {
+  display: flex;
+  gap: var(--sp-8);
+  align-items: center;
+  min-width: 0;
+}
+.value-row .mono {
+  flex: 1;
+  min-width: 0;
+  color: var(--text-primary);
+}
+.copy {
+  padding: var(--sp-4) var(--sp-8);
+  border: 1px solid var(--edge);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color var(--dur-color) var(--ease-out),
+              color var(--dur-color) var(--ease-out),
+              transform var(--dur-color) var(--ease-out);
+}
+.copy:hover {
+  border-color: var(--accent-ink);
+  color: var(--accent-ink);
+}
+.copy:active {
+  transform: scale(0.98);
+}
+.tag {
+  display: inline-flex;
+  align-items: center;
+  padding: var(--sp-2) var(--sp-8);
+  border-radius: var(--radius-xs);
+  background: var(--surface-2);
+  border: 1px solid var(--edge);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+.kept-note {
+  margin-top: var(--sp-12);
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--text-muted);
+}
+.drop-title {
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.drop-sub {
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--text-muted);
+}
+.pool-field {
+  margin-top: var(--sp-16);
+}
+@media (max-width: 640px) {
+  .kv {
+    grid-template-columns: 1fr;
+    gap: var(--sp-8);
+  }
+}
 </style>
 </head>
 <body>
-<div class="wrap">
-  <nav class="studio-nav" aria-label="Gateway navigation"><a href="/dashboard">Gateway Console</a><a href="/image-template">Image Studio</a><a href="/video-template">Video Studio</a></nav>
-  <h1>Muse Config — HAR import</h1>
-  <p class="sub">Current effective Muse config loads automatically. Upload a DevTools HAR capture (<b>muse-ai.har</b>) to replace or complete it; values apply live and persist to <code>.env</code>.</p>
+<a class="ui-skip-link" href="#main-content">Skip to main content</a>
 
-  <div class="card">
-    <h2>1. HAR / Cookie file</h2>
+<header class="topbar">
+  <div class="brand-group">
+    <a href="/dashboard" class="brand-logo" aria-label="Toolcase Gateway">
+      <span class="brand-mark" aria-hidden="true">
+        <svg class="ui-ico" viewBox="0 0 24 24">
+          <rect x="3" y="3" width="7" height="7" rx="1.5"></rect>
+          <rect x="14" y="3" width="7" height="7" rx="1.5"></rect>
+          <rect x="3" y="14" width="7" height="7" rx="1.5"></rect>
+          <rect x="14" y="14" width="7" height="7" rx="1.5"></rect>
+        </svg>
+      </span>
+      <span>Toolcase Gateway</span>
+    </a>
+    <nav class="breadcrumb" aria-label="Breadcrumb">
+      <span class="breadcrumb-sep">/</span>
+      <a href="/dashboard">Gateway Console</a>
+      <span class="breadcrumb-sep">/</span>
+      <span class="breadcrumb-current">HAR Import</span>
+    </nav>
+  </div>
+  <nav class="studio-nav" aria-label="Gateway navigation">
+    <a href="/dashboard">Gateway Console</a>
+    <a href="/image-template">Image Studio</a>
+    <a href="/video-template">Video Studio</a>
+    <a href="/muse-config" class="active" aria-current="page">HAR Import</a>
+    <span id="ui-auth-user" class="auth-user-pill u-hidden"></span>
+    <button type="button" class="auth-logout-btn u-hidden" id="ui-logout-btn">Sign out</button>
+    <button type="button" class="theme-btn" id="theme-toggle" aria-label="Switch color theme">Dark</button>
+  </nav>
+</header>
+
+<main class="wrap wrap-narrow" id="main-content" tabindex="-1">
+  <div class="header-box">
+    <h1 class="ui-hero-title">Muse Config HAR Import <span class="badge-studio">Config</span></h1>
+    <p>Current effective Muse config loads automatically. Upload a DevTools HAR capture (<strong>muse-ai.har</strong>) or cookie file to update live values and persist them to <code>.env</code>.</p>
+  </div>
+
+  <section class="card ui-reveal" aria-labelledby="hdr-har-upload">
+    <div class="card-header">
+      <h2 id="hdr-har-upload">1. HAR or cookie file</h2>
+      <span class="badge badge-idle">Live apply · No restart</span>
+    </div>
     <label class="drop" id="drop" for="har-file">
-      <span id="drop-label">Click to choose or drop a .har or cookie.txt file</span>
+      <svg class="ui-ico ui-ico-lg" viewBox="0 0 24 24" aria-hidden="true">
+        <path d="M12 16V4"></path>
+        <polyline points="7 9 12 4 17 9"></polyline>
+        <path d="M4 16v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"></path>
+      </svg>
+      <span class="drop-title" id="drop-label">Choose or drop a .har or cookie.txt file</span>
+      <span class="drop-sub">Supports DevTools HAR JSON exports and cookie text files</span>
       <input type="file" id="har-file" accept=".har,.json,.txt">
     </label>
-    <div style="margin-top:12px">
-      <label for="pool-label" style="display:block;font-size:12px;color:var(--muted);margin-bottom:4px">Optional Pool Account Label (leave blank to update default account; enter a label to add to multi-account round-robin pool)</label>
-      <input type="text" id="pool-label" placeholder="e.g. muse-account-2" style="width:100%;padding:9px 11px;border-radius:8px;border:1px solid var(--border);background:var(--panel2);color:var(--text);font:inherit;font-size:13px">
+    <div class="field-group pool-field">
+      <label for="pool-label">Optional pool account label</label>
+      <input type="text" id="pool-label" placeholder="Leave blank for default account, or enter e.g. muse account 2">
+      <div class="hint">Leave blank to update the default Muse account, or provide a label to add a pooled round robin account.</div>
     </div>
     <div class="btns">
-      <button id="apply" type="button" disabled>Parse &amp; apply</button>
-      <span class="status" id="status"></span>
+      <button id="apply" type="button" class="btn-solid" disabled>Parse and apply</button>
+      <button id="clear-file" type="button" class="btn-secondary u-hidden">Clear file</button>
+      <span class="status" id="status" role="status" aria-live="polite"></span>
     </div>
-    <div class="ok-box" id="okbox"></div>
-    <div class="err-box" id="errbox"></div>
-  </div>
+    <div class="ok-box" id="okbox" role="status"></div>
+    <div class="err-box" id="errbox" role="alert"></div>
+  </section>
 
-  <div class="card report" id="report">
-    <h2>2. Effective Muse config</h2>
-    <p style="margin:0 0 12px;color:var(--muted);font-size:13px">Secret values are masked only on this page. Their complete values are saved directly to the env file; do not copy the masked text.</p>
+  <section class="card report" id="report" aria-labelledby="hdr-effective">
+    <div class="card-header">
+      <h2 id="hdr-effective">2. Effective Muse config</h2>
+      <span class="badge badge-ok">Active</span>
+    </div>
+    <p class="card-desc">Secret values are masked only on this page. Their complete values are saved directly to the env file; do not copy the masked text.</p>
     <div class="kv" id="kv"></div>
-    <div style="margin-top:10px" id="kept"></div>
-  </div>
+    <div class="kept-note" id="kept"></div>
+  </section>
 
-  <div class="card">
-    <h2>Next</h2>
-    <p style="margin:0;font-size:14px;color:var(--muted)">
-      Config is live now — no restart needed. <a href="/video-template">Open Video Template Studio</a> to generate.
+  <section class="card ui-reveal" aria-labelledby="hdr-next">
+    <div class="card-header">
+      <h2 id="hdr-next">Next step</h2>
+    </div>
+    <p class="subtitle">
+      Config applies immediately with no restart needed. Continue to <a href="/video-template">Video Studio</a> or <a href="/image-template">Image Studio</a> to run a generation.
     </p>
-  </div>
-</div>
+  </section>
 
+  <footer class="studio-footer">
+    <span>Toolcase Gateway · Muse HAR Import</span>
+    <a href="/dashboard">Back to Gateway Console</a>
+  </footer>
+</main>
+
+<script src="/gateway-ui/studio.js?v=2"></script>
 <script>
 (function(){
   "use strict";
@@ -89,21 +232,37 @@ a{color:var(--accent)}
   var label=document.getElementById("drop-label");
   var input=document.getElementById("har-file");
   var btn=document.getElementById("apply");
+  var clearBtn=document.getElementById("clear-file");
+
+  function setSelectedFile(f){
+    file=f||null;
+    if(file){
+      var sizeText=file.size>=1048576 ? (file.size/1048576).toFixed(1)+" MB" : Math.max(1,Math.round(file.size/1024))+" KB";
+      label.textContent=file.name+" ("+sizeText+")";
+      if(clearBtn) clearBtn.classList.remove("u-hidden");
+    } else {
+      label.textContent="Choose or drop a .har or cookie.txt file";
+      if(clearBtn) clearBtn.classList.add("u-hidden");
+    }
+    btn.disabled=!file;
+  }
 
   input.addEventListener("change",function(){
-    file=input.files[0]||null;
-    if(file){label.textContent=file.name+" ("+(file.size/1048576).toFixed(1)+" MB)";}
-    else{label.textContent="Click to choose or drop a .har file";}
-    btn.disabled=!file;
+    setSelectedFile(input.files[0]||null);
   });
+
+  if(clearBtn){
+    clearBtn.addEventListener("click",function(){
+      input.value="";
+      setSelectedFile(null);
+    });
+  }
 
   ["dragover","dragleave","drop"].forEach(function(ev){
     drop.addEventListener(ev,function(e){
       e.preventDefault();
       if(ev==="drop"){
-        file=e.dataTransfer.files[0]||null;
-        if(file){label.textContent=file.name;}
-        btn.disabled=!file;
+        setSelectedFile(e.dataTransfer.files[0]||null);
       }
       drop.classList.toggle("on",ev==="dragover");
     });
@@ -161,7 +320,7 @@ a{color:var(--accent)}
     });
 
     var kept=document.getElementById("kept");
-    kept.innerHTML=(d.kept&&d.kept.length)
+    kept.textContent=(d.kept&&d.kept.length)
       ? "Retained existing values not present in this HAR: "+d.kept.join(", ")
       : "";
 

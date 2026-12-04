@@ -4,14 +4,29 @@ This document specifies the exact baseline route contracts, JSON request/respons
 
 ## 1. System UI and Asset Routes
 
+All protected UI page routes require an active `gw_session` cookie when `GW_UI_AUTH_ENABLED=true` (default). Unauthenticated browser navigation redirects (`302`) to `/login`, while unauthenticated UI API requests return `401 Unauthorized`.
+
 | Method | Path | Request Body | Response Content-Type | Status | Description |
 |---|---|---|---|---|---|
-| `GET`, `HEAD` | `/dashboard` | None | `text/html; charset=utf-8` | 200 | Serves single-binary embedded dashboard HTML bootstrapped with security headers. Legacy `/` and `/gateway-config/dashboard` were removed and return 404. |
-| `GET`, `HEAD` | `/gateway-ui/dashboard.css` | None | `text/css; charset=utf-8` | 200 / 404 | Allowlisted self-hosted styling asset. |
+| `GET`, `HEAD`, `POST` | `/login` | Optional form | `text/html; charset=utf-8` | 200 / 302 | Public login & first-time admin setup page. |
+| `GET`, `POST` | `/logout` | None | `text/html` / `application/json` | 200 / 302 | `GET` renders sign-out confirmation form; `POST` revokes current UI session and clears `gw_session` cookie. |
+| `GET` | `/api/v1/auth/status` | None | `application/json` | 200 | Public auth status (`auth_enabled`, `authenticated`, `needs_setup`, `username`, `default_username`). `username` is the signed-in administrator and is `null` without a valid session (including every unauthenticated request during first-time setup). `default_username` carries the configured setup default only while `needs_setup` is `true`, and is `null` otherwise. |
+| `POST` | `/api/v1/auth/setup` | JSON `{username, password}` | `application/json` | 200 / 400 / 403 / 500 / 503 | Initial admin setup (only allowed when `needs_setup` is true). Invalid inputs (including passwords `< 8` characters) return `400`; existing admin returns `403`; credential storage unavailability returns `503`. Setup may persist the admin account yet return `500` or `503` without issuing a session cookie (for example `session_expired: true`), in which case clients should direct the administrator to sign in rather than retrying setup. |
+| `POST` | `/api/v1/auth/login` | JSON `{username, password}` | `application/json` | 200 / 401 / 409 / 429 / 500 / 503 | Authenticates UI administrator and sets `HttpOnly` `gw_session` cookie. Returns `409 Conflict` when initial setup is required (clients should direct the administrator to setup rather than retrying the password), `401` on invalid credentials or when the credentials changed after verification (message `Credentials changed during sign-in; please retry` — clients should retry sign-in), `429` when rate-limited, `500` if persisting the new session fails, and `503` on credential-storage outage or expired initial session. |
+| `POST` | `/api/v1/auth/logout` | `{}` | `application/json` | 200 / 500 | Revokes active session and clears `gw_session` cookie. |
+| `POST` | `/api/v1/auth/change-password` | JSON `{current_password, new_password}` | `application/json` | 200 / 400 / 401 / 409 / 429 / 500 / 503 | Authenticated credential update & session rotation. Returns `400` on invalid new credentials, `401` on incorrect current password or missing session, `409` on concurrent credential-version conflict (retryable), `429` when the login-attempt limiter denies the request, `500` if committing updated credentials and sessions fails, and `503` on credential-read storage outage. |
+| `GET`, `HEAD` | `/dashboard` | None | `text/html; charset=utf-8` | 200 / 302 | Serves single-binary embedded dashboard HTML bootstrapped with security headers. |
+| `GET`, `HEAD` | `/gateway-ui/tokens.css` | None | `text/css; charset=utf-8` | 200 | Public shared design-system tokens (surfaces, typography, spacing, radii, motion, focus, skeleton primitives). |
+| `GET`, `HEAD` | `/gateway-ui/favicon.svg` | None | `image/svg+xml` | 200 | Public geometric SVG favicon shared across all UI pages. |
+| `GET`, `HEAD` | `/gateway-ui/dashboard.css` | None | `text/css; charset=utf-8` | 200 / 404 | Allowlisted self-hosted styling asset built on `tokens.css`. |
 | `GET`, `HEAD` | `/gateway-ui/dashboard.js` | None | `application/javascript; charset=utf-8` | 200 / 404 | Allowlisted self-hosted client router and component controller. |
-| `GET` | `/image-template` | None | `text/html; charset=utf-8` | 200 | Direct URL to dedicated Muse Image Generation Studio. |
-| `GET` | `/video-template` | None | `text/html; charset=utf-8` | 200 | Direct URL to dedicated Muse Video Generation Studio. |
-| `GET` | `/muse-config` | None | `text/html; charset=utf-8` | 200 | Direct URL to Muse HAR Import and Credentials Configuration. |
+| `GET`, `HEAD` | `/gateway-ui/studio.css`, `studio.js` | None | `text/css` / `application/javascript` | 200 | Public shared shell stylesheet and theme/reveal controller for studios, config, docs, and logout pages. |
+| `GET`, `HEAD` | `/gateway-ui/login.css`, `login.js`, `auth.js` | None | `text/css` / `application/javascript` | 200 | Public self-hosted login styling, login controller, and shared session/logout script. |
+| `GET` | `/image-template` | None | `text/html; charset=utf-8` | 200 / 302 | Direct URL to dedicated Muse Image Generation Studio. |
+| `GET` | `/video-template` | None | `text/html; charset=utf-8` | 200 / 302 | Direct URL to dedicated Muse Video Generation Studio. |
+| `GET` | `/muse-config` | None | `text/html; charset=utf-8` | 200 / 302 | Direct URL to Muse HAR Import and Credentials Configuration. |
+| `GET` | `/modules/{id}/config` | None | `text/html; charset=utf-8` | 200 / 302 | Schema-driven Module UI Configuration page (supports light/dark theme). |
+| `GET` | `/modules/{id}/doc` | None | `text/html; charset=utf-8` | 200 / 302 | Module documentation viewer rendered with unified light/dark prose shell. |
 
 ## 2. Dashboard REST Endpoints
 

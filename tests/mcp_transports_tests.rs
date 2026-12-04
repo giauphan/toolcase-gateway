@@ -11,7 +11,11 @@ use toolcase_gateway::routes::route_request;
 
 fn test_store() -> ConfigStore {
     let tmp_env = std::env::temp_dir().join(format!("mcp_test_env_{}", uuid::Uuid::new_v4()));
-    ConfigStore::new(Config::default(), tmp_env)
+    let cfg = Config {
+        ui_auth_enabled: false,
+        ..Config::default()
+    };
+    ConfigStore::new(cfg, tmp_env)
 }
 
 fn read_until(stream: &mut TcpStream, output: &mut String, marker: &str) {

@@ -25,6 +25,8 @@ pub const RESERVED_PREFIXES: &[&str] = &[
     "/gateway",
     "/gateway-config",
     "/gateway-ui",
+    "/login",
+    "/logout",
     "/video-template",
     "/image-template",
 ];

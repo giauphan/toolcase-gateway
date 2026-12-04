@@ -33,6 +33,14 @@ pub fn handle_dashboard_asset(
     include_body: bool,
 ) -> io::Result<bool> {
     let (content_type, body) = match path {
+        "/gateway-ui/tokens.css" => (
+            "text/css; charset=utf-8",
+            include_str!("../../../assets/ui/tokens.css"),
+        ),
+        "/gateway-ui/favicon.svg" => (
+            "image/svg+xml; charset=utf-8",
+            include_str!("../../../assets/ui/favicon.svg"),
+        ),
         "/gateway-ui/dashboard.css" => (
             "text/css; charset=utf-8",
             include_str!("../../../assets/ui/dashboard.css"),
@@ -48,6 +56,18 @@ pub fn handle_dashboard_asset(
         "/gateway-ui/studio.js" => (
             "application/javascript; charset=utf-8",
             include_str!("../../../assets/ui/studio.js"),
+        ),
+        "/gateway-ui/login.css" => (
+            "text/css; charset=utf-8",
+            include_str!("../../../assets/ui/login.css"),
+        ),
+        "/gateway-ui/login.js" => (
+            "application/javascript; charset=utf-8",
+            include_str!("../../../assets/ui/login.js"),
+        ),
+        "/gateway-ui/auth.js" => (
+            "application/javascript; charset=utf-8",
+            include_str!("../../../assets/ui/auth.js"),
         ),
         _ => return Ok(false),
     };

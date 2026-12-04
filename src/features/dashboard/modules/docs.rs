@@ -280,7 +280,7 @@ fn generate_doc_page_html(desc: &ModuleDescriptor) -> String {
     let ext_link_btn = if doc_url_val.starts_with("http://") || doc_url_val.starts_with("https://")
     {
         format!(
-            "<a href=\"{}\" class=\"nav-btn ext-btn\" target=\"_blank\" rel=\"noopener noreferrer\">Official External Docs ↗</a>",
+            "<a href=\"{}\" class=\"btn-secondary\" target=\"_blank\" rel=\"noopener noreferrer\">Official external docs</a>",
             escape_html(&doc_url_val)
         )
     } else {
@@ -294,11 +294,11 @@ fn generate_doc_page_html(desc: &ModuleDescriptor) -> String {
     } else {
         format!(
             "<div class=\"empty-docs\">
-              <h3>No Document Block Configured</h3>
-              <p>Module <code>{id}</code> has no inline document block yet.</p>
-              <p>You can add a document block or link an external documentation URL in the module configuration.</p>
-              <div class=\"btns\" style=\"margin-top:16px;\">
-                <a href=\"/modules/{id}/config\" class=\"nav-btn primary-btn\">Open Module Configuration ↗</a>
+              <h3>No documentation configured yet</h3>
+              <p>Module <code>{id}</code> does not have an inline document block yet.</p>
+              <p>Add a documentation block or link an external reference URL from module configuration.</p>
+              <div class=\"action-row\">
+                <a href=\"/modules/{id}/config\" class=\"btn-solid\">Open module configuration</a>
               </div>
             </div>"
         )
@@ -307,96 +307,98 @@ fn generate_doc_page_html(desc: &ModuleDescriptor) -> String {
     let caps_html = desc
         .capabilities
         .iter()
-        .map(|c| format!("<span class=\"pill cap\">{}</span>", escape_html(c)))
+        .map(|c| {
+            format!(
+                "<span class=\"badge badge-accent\">{}</span>",
+                escape_html(c)
+            )
+        })
         .collect::<Vec<_>>()
         .join(" ");
 
     format!(
-        r#"<!DOCTYPE html>
+        r##"<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="color-scheme" content="light dark">
 <title>{name} Documentation — Toolcase Gateway</title>
+<link rel="icon" type="image/svg+xml" href="/gateway-ui/favicon.svg">
+<link rel="stylesheet" href="/gateway-ui/tokens.css?v=1">
+<link rel="stylesheet" href="/gateway-ui/studio.css?v=2">
+<script defer src="/gateway-ui/auth.js?v=2"></script>
+<script defer src="/gateway-ui/studio.js?v=2"></script>
 <style>
-  *, *::before, *::after {{ box-sizing: border-box; margin: 0; padding: 0; }}
-  body {{
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-    background: #0d0f14; color: #e2e8f0; min-height: 100vh; padding: 32px 20px; line-height: 1.6;
-  }}
-  .container {{ max-width: 860px; margin: 0 auto; }}
-  .header {{
-    display: flex; justify-content: space-between; align-items: flex-start;
-    margin-bottom: 24px; gap: 16px; flex-wrap: wrap; padding-bottom: 20px;
-    border-bottom: 1px solid #1e2433;
-  }}
-  h1 {{ font-size: 1.6rem; font-weight: 700; color: #f8fafc; display: flex; align-items: center; gap: 10px; }}
-  h2 {{ font-size: 1.25rem; font-weight: 600; color: #f1f5f9; margin: 20px 0 10px 0; }}
-  h3 {{ font-size: 1.05rem; font-weight: 600; color: #cbd5e1; margin: 16px 0 8px 0; }}
-  p {{ margin-bottom: 12px; color: #cbd5e1; font-size: 0.95rem; }}
-  li {{ margin-left: 20px; margin-bottom: 6px; color: #cbd5e1; font-size: 0.92rem; }}
-  .spacer {{ height: 12px; }}
-  .meta-bar {{ display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-top: 8px; }}
-  .pill {{ padding: 3px 10px; border-radius: 999px; font-size: 0.78rem; font-weight: 600; background: #1e293b; color: #94a3b8; border: 1px solid #334155; }}
-  .pill.cap {{ background: #0c4a6e; color: #7dd3fc; border-color: #0284c7; }}
-  .pill.route {{ background: #132e27; color: #6ee7b7; border-color: #059669; font-family: monospace; }}
-  .nav-actions {{ display: flex; gap: 10px; flex-wrap: wrap; }}
-  .nav-btn {{
-    display: inline-flex; align-items: center; gap: 6px; padding: 8px 14px; border-radius: 8px;
-    background: #1e2433; border: 1px solid #2e364f; color: #cbd5e1; text-decoration: none;
-    font-size: 0.85rem; font-weight: 600; transition: all 0.15s ease;
-  }}
-  .nav-btn:hover {{ background: #262f42; color: #fff; }}
-  .primary-btn {{ background: #0284c7; border-color: #0369a1; color: #fff; }}
-  .primary-btn:hover {{ background: #0369a1; }}
-  .ext-btn {{ background: #1e3a8a; border-color: #1d4ed8; color: #bfdbfe; }}
-  .ext-btn:hover {{ background: #1d4ed8; color: #fff; }}
-  .card {{
-    background: #151922; border: 1px solid #232a3b; border-radius: 12px; padding: 28px;
-    margin-bottom: 24px; box-shadow: 0 4px 12px rgba(0,0,0,0.3);
-  }}
-  code {{
-    background: #090d14; padding: 2px 6px; border-radius: 4px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 0.88em; color: #38bdf8; border: 1px solid #1e2638;
-  }}
-  .code-block {{
-    background: #090d14; border: 1px solid #222b3e; border-radius: 8px; padding: 14px 16px;
-    margin: 14px 0; overflow-x: auto;
-  }}
-  .code-block code {{ background: transparent; padding: 0; border: none; color: #e2e8f0; font-size: 0.88rem; }}
-  .empty-docs {{ padding: 24px; background: #12161f; border-radius: 8px; border: 1px dashed #2e364f; text-align: center; }}
-  .footer {{ text-align: center; font-size: 0.8rem; color: #64748b; margin-top: 32px; }}
-  .footer a {{ color: #94a3b8; text-decoration: none; }}
-  .footer a:hover {{ color: #38bdf8; }}
+  .meta-bar {{ display: flex; gap: var(--sp-8); align-items: center; flex-wrap: wrap; margin-top: var(--sp-12); }}
+  .doc-actions {{ display: flex; gap: var(--sp-8); flex-wrap: wrap; align-items: center; }}
+  .action-row {{ margin-top: var(--sp-16); display: flex; justify-content: center; }}
 </style>
 </head>
 <body>
-<div class="container">
-  <div class="header">
-    <div>
-      <h1><span>{icon}</span> {name}</h1>
-      <div class="meta-bar">
-        <span class="pill">v{ver}</span>
-        <span class="pill route">{ns}</span>
-        {caps_html}
+<a class="ui-skip-link" href="#main-content">Skip to documentation</a>
+
+<header class="topbar">
+  <div class="brand-group">
+    <a href="/dashboard" class="brand-logo" aria-label="Toolcase Gateway">
+      <span class="brand-mark" aria-hidden="true">
+        <svg class="ui-ico" viewBox="0 0 24 24">
+          <rect x="3" y="3" width="7" height="7" rx="1.5"></rect>
+          <rect x="14" y="3" width="7" height="7" rx="1.5"></rect>
+          <rect x="3" y="14" width="7" height="7" rx="1.5"></rect>
+          <rect x="14" y="14" width="7" height="7" rx="1.5"></rect>
+        </svg>
+      </span>
+      <span>Toolcase Gateway</span>
+    </a>
+    <nav class="breadcrumb" aria-label="Breadcrumb">
+      <span class="breadcrumb-sep">/</span>
+      <a href="/dashboard">Gateway Console</a>
+      <span class="breadcrumb-sep">/</span>
+      <a href="/dashboard#modules-section">Modules</a>
+      <span class="breadcrumb-sep">/</span>
+      <span class="breadcrumb-current">{name}</span>
+    </nav>
+  </div>
+  <nav class="studio-nav" aria-label="Documentation navigation">
+    <a href="/dashboard">Gateway Console</a>
+    <a href="/modules/{id}/config">Configure</a>
+    <span id="ui-auth-user" class="auth-user-pill u-hidden"></span>
+    <button type="button" class="auth-logout-btn u-hidden" id="ui-logout-btn">Sign out</button>
+    <button type="button" class="theme-btn" id="theme-toggle" aria-label="Switch color theme">Dark</button>
+  </nav>
+</header>
+
+<main class="wrap wrap-narrow" id="main-content" tabindex="-1">
+  <div class="header-box">
+    <div class="header-box-row">
+      <div>
+        <h1 class="ui-hero-title"><span>{icon}</span> {name}</h1>
+        <div class="meta-bar">
+          <span class="badge badge-idle tabular-nums">v{ver}</span>
+          <code>{ns}</code>
+          {caps_html}
+        </div>
+      </div>
+      <div class="doc-actions">
+        {ext_link_btn}
+        <a href="/modules/{id}/config" class="btn-secondary">Module settings</a>
       </div>
     </div>
-    <div class="nav-actions">
-      {ext_link_btn}
-      <a href="/modules/{id}/config" class="nav-btn">Configure ↗</a>
-      <a href="/dashboard" class="nav-btn">Dashboard</a>
-    </div>
   </div>
 
-  <div class="card">
+  <article class="card doc-prose ui-reveal">
     {content_body}
-  </div>
+  </article>
 
-  <div class="footer">
-    Toolcase Gateway Module Documentation · <a href="/modules/{id}/config">Module Settings</a> · <a href="/dashboard">Overview</a>
-  </div>
-</div>
+  <footer class="studio-footer">
+    <span>Toolcase Gateway · Module Documentation</span>
+    <div>
+      <a href="/modules/{id}/config">Module Settings</a> · <a href="/dashboard">Overview</a>
+    </div>
+  </footer>
+</main>
 </body>
-</html>"#
+</html>"##
     )
 }

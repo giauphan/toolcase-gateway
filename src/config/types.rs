@@ -120,6 +120,12 @@ pub struct Config {
     pub default_tier: ModelTier,
     pub muse_approval: MuseApprovalConfig,
     pub default_video_prompt: String,
+    pub ui_auth_enabled: bool,
+    pub ui_auth_username: String,
+    pub ui_auth_password_hash: String,
+    pub ui_session_ttl_secs: u64,
+    pub ui_cookie_secure: bool,
+    pub ui_trust_proxy_headers: bool,
 }
 
 impl Default for Config {
@@ -166,6 +172,12 @@ impl Default for Config {
             muse_approval: MuseApprovalConfig::default(),
             default_video_prompt:
                 "A colorful butterfly landing gently on a blooming sunflower, macro video".into(),
+            ui_auth_enabled: true,
+            ui_auth_username: "admin".into(),
+            ui_auth_password_hash: String::new(),
+            ui_session_ttl_secs: 86_400,
+            ui_cookie_secure: false,
+            ui_trust_proxy_headers: false,
         }
     }
 }

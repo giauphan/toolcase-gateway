@@ -143,6 +143,22 @@ pub fn route_request_dispatch(
         return Ok(200);
     }
 
+    // 0. UI authentication endpoints (/login, /logout, /api/v1/auth/*) & UI path auth middleware
+    if let Some(code) =
+        crate::features::auth::dispatch_auth_route(client, request, store, clean_path)?
+    {
+        return Ok(code);
+    }
+    if let Some(code) = crate::features::auth::enforce_ui_auth(client, request, store, clean_path)?
+    {
+        return Ok(code);
+    }
+    if let Some(code) =
+        crate::features::auth::dispatch_protected_auth_route(client, request, store, clean_path)?
+    {
+        return Ok(code);
+    }
+
     // 1. System Dashboard and configuration routes
     if let Some(code) = dispatch_dashboard_route(client, request, store, clean_path)? {
         return Ok(code);

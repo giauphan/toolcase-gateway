@@ -299,8 +299,10 @@
     }
 
     const sidebar = byId("sidebar");
+    const backdrop = byId("sidebar-backdrop");
     const menubtn = byId("menubtn");
     if (sidebar) sidebar.classList.remove("open");
+    if (backdrop) backdrop.classList.remove("open");
     if (menubtn) menubtn.setAttribute("aria-expanded", "false");
 
     window.scrollTo(0, 0);
@@ -358,36 +360,68 @@
       });
     });
 
-    // Theme toggle
+    // Theme toggle (synced across all gateway UI pages via gw_theme + legacy tg_theme)
     const themebtn = byId("themebtn");
+    function applyDashboardTheme(isDark) {
+      document.documentElement.classList.add("theme-switching");
+      document.body.classList.toggle("dark", isDark);
+      if (themebtn) {
+        themebtn.textContent = isDark ? "Light" : "Dark";
+        themebtn.setAttribute("aria-pressed", isDark ? "true" : "false");
+        themebtn.setAttribute("aria-label", isDark ? "Switch to light theme" : "Switch to dark theme");
+        themebtn.setAttribute("title", isDark ? "Switch to light theme" : "Switch to dark theme");
+      }
+      void document.body.offsetHeight;
+      document.documentElement.classList.remove("theme-switching");
+    }
+
     if (themebtn) {
       themebtn.onclick = function() {
-        document.body.classList.toggle("dark");
-        const isDark = document.body.classList.contains("dark");
+        const nextDark = !document.body.classList.contains("dark");
+        applyDashboardTheme(nextDark);
         try {
-          localStorage.setItem("tg_theme", isDark ? "dark" : "light");
+          const val = nextDark ? "dark" : "light";
+          localStorage.setItem("gw_theme", val);
+          localStorage.setItem("tg_theme", val);
         } catch (_) {}
       };
     }
 
-    // Restore saved theme
-    try {
-      if (localStorage.getItem("tg_theme") === "dark") {
-        document.body.classList.add("dark");
-      }
-    } catch (_) {}
+    // Restore saved theme (falling back to system preference when unset)
+    (function restoreDashboardTheme() {
+      let dark = false;
+      try {
+        const saved = localStorage.getItem("gw_theme") || localStorage.getItem("tg_theme");
+        if (saved === "dark") {
+          dark = true;
+        } else if (saved === "light") {
+          dark = false;
+        } else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) {
+          dark = true;
+        }
+      } catch (_) {}
+      applyDashboardTheme(dark);
+    })();
 
-    // Mobile drawer button
+    // Mobile drawer button & backdrop
     const menubtn = byId("menubtn");
+    const sidebarBackdrop = byId("sidebar-backdrop");
+    function setSidebarOpen(isOpen) {
+      const sidebar = byId("sidebar");
+      if (sidebar) sidebar.classList.toggle("open", isOpen);
+      if (sidebarBackdrop) sidebarBackdrop.classList.toggle("open", isOpen);
+      if (menubtn) menubtn.setAttribute("aria-expanded", isOpen ? "true" : "false");
+    }
     if (menubtn) {
       menubtn.onclick = function() {
         const sidebar = byId("sidebar");
-        if (sidebar) {
-          sidebar.classList.toggle("open");
-          const isOpen = sidebar.classList.contains("open");
-          menubtn.setAttribute("aria-expanded", isOpen ? "true" : "false");
-        }
+        setSidebarOpen(Boolean(sidebar && !sidebar.classList.contains("open")));
       };
+    }
+    if (sidebarBackdrop) {
+      sidebarBackdrop.addEventListener("click", function() {
+        setSidebarOpen(false);
+      });
     }
 
     // Apps button
@@ -429,7 +463,10 @@
     }
     if (e.key === "Escape") {
       const sidebar = byId("sidebar");
+      const backdrop = byId("sidebar-backdrop");
+      const menubtn = byId("menubtn");
       if (sidebar) sidebar.classList.remove("open");
+      if (backdrop) backdrop.classList.remove("open");
       if (menubtn) menubtn.setAttribute("aria-expanded", "false");
     }
   });
@@ -2551,6 +2588,82 @@
     });
   }
 
+  function initAuthPasswordForm() {
+    const form = byId("auth-password-form");
+    if (!form) return;
+    form.addEventListener("submit", function(ev) {
+      ev.preventDefault();
+      const okBox = byId("auth-pw-ok-msg");
+      const errBox = byId("auth-pw-err-msg");
+      const btn = byId("save-auth-pw-btn");
+      setMessageVisible(okBox, false);
+      setMessageVisible(errBox, false);
+
+      const username = (byId("auth-username")?.value || "").trim();
+      const currentPassword = byId("auth-current-password")?.value || "";
+      const newPassword = byId("auth-new-password")?.value || "";
+      const confirmPassword = byId("auth-confirm-password")?.value || "";
+
+      if (newPassword.length < 8) {
+        if (errBox) {
+          errBox.textContent = "New password must be at least 8 characters.";
+          setMessageVisible(errBox, true);
+        }
+        return;
+      }
+      if (newPassword !== confirmPassword) {
+        if (errBox) {
+          errBox.textContent = "New password and confirmation do not match.";
+          setMessageVisible(errBox, true);
+        }
+        return;
+      }
+
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "Updating...";
+      }
+      postJson("/api/v1/auth/change-password", {
+        username: username || undefined,
+        current_password: currentPassword,
+        new_password: newPassword
+      })
+        .then(function(result) {
+          if (btn) {
+            btn.disabled = false;
+            btn.textContent = "Update UI Credentials";
+          }
+          if (!result.ok) {
+            if (errBox) {
+              errBox.textContent = (result.json.error && result.json.error.message) || result.json.message || ("Failed to update credentials (HTTP " + result.status + ")");
+              setMessageVisible(errBox, true);
+            }
+          } else {
+            if (byId("auth-current-password")) byId("auth-current-password").value = "";
+            if (byId("auth-new-password")) byId("auth-new-password").value = "";
+            if (byId("auth-confirm-password")) byId("auth-confirm-password").value = "";
+            if (result.json.username && byId("ui-auth-user")) {
+              byId("ui-auth-user").textContent = result.json.username;
+            }
+            if (okBox) {
+              okBox.textContent = result.json.message || "UI credentials updated.";
+              setMessageVisible(okBox, true);
+            }
+          }
+        })
+        .catch(function(err) {
+          if (btn) {
+            btn.disabled = false;
+            btn.textContent = "Update UI Credentials";
+          }
+          if (errBox) {
+            errBox.textContent = "Network error: " + err.message;
+            setMessageVisible(errBox, true);
+          }
+        });
+    });
+  }
+
   // App Shell Console Facade
   const GatewayConsole = {
     syncHashNavigation: function() {
@@ -2572,6 +2685,7 @@
       initMuseForm();
       initJevConfigForm();
       initAddAccountForm();
+      initAuthPasswordForm();
       this.syncHashNavigation();
       window.addEventListener("hashchange", this.syncHashNavigation.bind(this));
       loadOverview();

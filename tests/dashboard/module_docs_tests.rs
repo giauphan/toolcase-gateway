@@ -265,6 +265,18 @@ fn test_get_module_doc_html_rendering_and_content() {
     assert!(html.contains("<h1>OmniRoute LLM Proxy</h1>"));
     assert!(html.contains("/ominroute/v1/chat/completions"));
     assert!(html.contains("/dashboard"));
+    assert!(html.contains("/gateway-ui/tokens.css"));
+    assert!(html.contains("/gateway-ui/favicon.svg"));
+    assert!(html.contains("/gateway-ui/studio.css"));
+    assert!(html.contains("/gateway-ui/auth.js"));
+    assert!(html.contains("/gateway-ui/studio.js"));
+    assert!(html.contains("id=\"theme-toggle\""));
+    assert!(html.contains("id=\"ui-logout-btn\""));
+    assert!(html.contains("ui-skip-link"));
+    assert!(
+        !html.contains("href=\"/logout\""),
+        "module doc header must not render a duplicate /logout link alongside #ui-logout-btn"
+    );
 
     // GET /modules/muse/docs
     let (head, body) = request_gateway("GET", "/modules/muse/docs", &[], &store);
