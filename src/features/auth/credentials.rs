@@ -292,6 +292,7 @@ impl UiAuthState {
         guard.dirty_retry_not_before = None;
         if (self.unix_clock)() >= expires_at {
             guard.entries.remove(&token_hash);
+            self.retire_unissued_session_locked(&mut guard, token_hash, expires_at);
             return Ok(PasswordChangeOutcome::CommittedSessionExpired {
                 username: saved_user,
             });

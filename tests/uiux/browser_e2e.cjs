@@ -48,13 +48,21 @@ async function authAndLoginWorkflow(browser) {
   await page.goto(`${baseUrl}/dashboard`, { waitUntil: "domcontentloaded" });
   assert.equal(new URL(page.url()).pathname, "/login");
   await page.locator("#login-form").waitFor({ state: "visible" });
-  await statusResponsePromise;
+  const statusResponse = await statusResponsePromise;
+  const statusBody = await statusResponse.json();
+  // login.js keeps the submit button disabled until it has applied the status to the DOM.
+  await page.waitForFunction(() => {
+    const btn = document.getElementById("login-submit-btn");
+    return Boolean(btn) && !btn.disabled;
+  });
 
   await page.locator("#login-username").fill(UI_USERNAME);
   await page.locator("#login-password").fill(UI_PASSWORD);
-  const confirmVisible = await page.locator("#confirm-password-group").isVisible();
-  if (confirmVisible) {
+  if (statusBody.needs_setup) {
+    await page.locator("#confirm-password-group").waitFor({ state: "visible" });
     await page.locator("#login-password-confirm").fill(UI_PASSWORD);
+  } else {
+    assert.equal(await page.locator("#confirm-password-group").isVisible(), false);
   }
   await page.screenshot({ path: path.join(SCREENSHOT_DIR, "gateway_login_desktop.png"), fullPage: true });
   // Verify dark theme toggle on /login

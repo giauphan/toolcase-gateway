@@ -137,7 +137,12 @@ fn delayed_session_commit_at_capacity_distinguishes_committed_expired_and_evicti
             "remaining active session sess_hash_{idx} must be preserved"
         );
     }
-    assert_eq!(persisted.len(), MAX_ACTIVE_SESSIONS);
+    // The committed-but-unissued (expired) replacement is durably excluded; the eviction stands.
+    assert!(
+        persisted.values().all(|s| s.username != "late_user"),
+        "unissued expired replacement must be durably excluded from the snapshot"
+    );
+    assert_eq!(persisted.len(), MAX_ACTIVE_SESSIONS - 1);
 
     // A subsequent timely sign-in still succeeds and returns a valid session token.
     let fresh_token = auth

@@ -191,9 +191,31 @@ impl UiAuthState {
         }
         if (self.unix_clock)() >= expires_at {
             guard.entries.remove(&token_hash);
+            self.retire_unissued_session_locked(&mut guard, token_hash, expires_at);
             return Err(SessionCreateError::CommittedExpired { evicted_session });
         }
         Ok(raw_token)
+    }
+
+    /// Durably excludes a committed-but-never-issued replacement session (expired before it
+    /// could be returned) so a clock rollback plus restart cannot restore it and consume capacity.
+    /// Falls back to the revocation ledger if the snapshot cleanup fails.
+    pub(super) fn retire_unissued_session_locked(
+        &self,
+        guard: &mut SessionStore,
+        token_hash: String,
+        expires_at: u64,
+    ) {
+        let now = (self.unix_clock)();
+        if let Err(snap_err) = self.persist_active_sessions_at_locked(&guard.entries, now) {
+            guard.tombstones.insert(token_hash, expires_at);
+            guard.dirty_revocations = true;
+            if let Err(tomb_err) = self.persist_tombstones(&guard.tombstones) {
+                eprintln!(
+                    "warning: failed to retire unissued UI session (snapshot: {snap_err}; ledger: {tomb_err})"
+                );
+            }
+        }
     }
 
     /// Validates a raw session token, returning the active session if valid and unexpired.
@@ -227,11 +249,17 @@ impl UiAuthState {
                     .dirty_retry_not_before
                     .map_or(true, |retry_at| now_write >= retry_at);
             if retry_due {
-                // Coalesce repeated retries under storage outage to once per REVOCATION_RETRY_INTERVAL.
-                guard.dirty_retry_not_before = Some(now_write + REVOCATION_RETRY_INTERVAL);
-                if let Ok(RevokeOutcome::Durable) = self.flush_revocations_locked(&mut guard) {
-                    guard.dirty_retry_not_before = None;
-                }
+                // Coalesce repeated retries under storage outage to once per REVOCATION_RETRY_INTERVAL,
+                // measured from when the (possibly slow) storage calls return.
+                let durable = matches!(
+                    self.flush_revocations_locked(&mut guard),
+                    Ok(RevokeOutcome::Durable)
+                );
+                guard.dirty_retry_not_before = if durable {
+                    None
+                } else {
+                    Some((self.mono_clock)() + REVOCATION_RETRY_INTERVAL)
+                };
             }
             guard.entries.get(&token_hash).cloned()?
         } else {
@@ -332,6 +360,7 @@ impl UiAuthState {
         guard.dirty_retry_not_before = None;
         if (self.unix_clock)() >= expires_at {
             guard.entries.remove(&token_hash);
+            self.retire_unissued_session_locked(&mut guard, token_hash, expires_at);
             return Ok(SessionRotateOutcome::CommittedExpired);
         }
         Ok(SessionRotateOutcome::Rotated(raw_token))

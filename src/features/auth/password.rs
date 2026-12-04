@@ -240,7 +240,9 @@ mod tests {
             out
         }
 
-        // Standard RFC 7914 / PBKDF2-HMAC-SHA256 vectors + independently generated >64-byte key vector.
+        // Widely published community PBKDF2-HMAC-SHA256 vectors for ("password", "salt") with
+        // c = 1, 2, 4096 and a 32-byte output (the SHA-256 analogue of RFC 6070's SHA-1 cases;
+        // they are NOT the RFC 7914 §11 vectors), plus an independently generated >64-byte key vector.
         let vectors: &[(&[u8], &[u8], u32, &str)] = &[
             (
                 b"password",
