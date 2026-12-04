@@ -4,16 +4,19 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
+<meta name="description" content="Muse Video Template Studio for multi-turn scene prompts, reference images, live preview, and playback.">
 <title>Muse Video Studio — Toolcase Gateway</title>
-<link rel="stylesheet" href="/gateway-ui/studio.css">
-<script defer src="/gateway-ui/auth.js?v=1"></script>
+<link rel="icon" type="image/svg+xml" href="/gateway-ui/favicon.svg">
+<link rel="stylesheet" href="/gateway-ui/tokens.css?v=1">
+<link rel="stylesheet" href="/gateway-ui/studio.css?v=2">
+<script defer src="/gateway-ui/auth.js?v=2"></script>
 <style>
 .turns-bar {
   display: flex;
-  gap: 8px;
+  gap: var(--sp-8);
   align-items: center;
-  margin-bottom: 18px;
-  padding-bottom: 12px;
+  margin-bottom: var(--sp-16);
+  padding-bottom: var(--sp-12);
   border-bottom: 1px solid var(--edge);
   flex-wrap: wrap;
 }
@@ -21,154 +24,236 @@
   background: var(--surface-2);
   border: 1px solid var(--edge);
   color: var(--text-secondary);
-  padding: 6px 14px;
+  padding: var(--sp-8) var(--sp-12);
   border-radius: var(--radius-md);
   font-size: 12px;
+  line-height: 16px;
   font-weight: 600;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  transition: background .15s ease, color .15s ease, border-color .15s ease;
+  gap: var(--sp-4);
+  transition: background-color var(--dur-color) var(--ease-out),
+              color var(--dur-color) var(--ease-out),
+              border-color var(--dur-color) var(--ease-out),
+              transform var(--dur-color) var(--ease-out);
 }
 .turn-tab:hover {
-  border-color: var(--purple);
-  color: var(--purple);
+  border-color: var(--accent-ink);
+  color: var(--text-primary);
+}
+.turn-tab:active {
+  transform: scale(0.98);
 }
 .turn-tab.active {
-  background: var(--purple);
-  border-color: var(--purple);
-  color: #fff;
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-text);
 }
 .turn-add {
   background: transparent;
-  border: 1px dashed var(--edge);
+  border: 1px dashed var(--input-border);
   color: var(--text-muted);
-  padding: 6px 12px;
+  padding: var(--sp-8) var(--sp-12);
   border-radius: var(--radius-md);
   font-size: 12px;
+  line-height: 16px;
   font-weight: 600;
   cursor: pointer;
+  transition: border-color var(--dur-color) var(--ease-out),
+              color var(--dur-color) var(--ease-out),
+              transform var(--dur-color) var(--ease-out);
 }
 .turn-add:hover {
-  border-color: var(--mint);
-  color: var(--mint);
+  border-color: var(--accent-ink);
+  color: var(--accent-ink);
 }
-
+.turn-add:active {
+  transform: scale(0.98);
+}
 .grid {
   display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 16px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--sp-16);
 }
-@media(max-width: 640px) {
+@media (max-width: 640px) {
   .grid { grid-template-columns: 1fr; }
-  .topbar { height: auto; padding: 12px 16px; flex-direction: column; gap: 10px; align-items: flex-start; }
-  .studio-nav { flex-wrap: wrap; }
 }
-label, .label {
-  display: block;
-  font-size: 13px;
-  color: var(--text-secondary);
-  margin-bottom: 6px;
-  font-weight: 600;
-}
-.req { color: var(--err); font-weight: 700; }
-input[type=text], select, textarea {
-  width: 100%;
-  padding: 10px 14px;
-  border: 1px solid var(--edge);
-  border-radius: var(--radius-md);
-  background: var(--surface-2);
-  color: var(--text-primary);
-  font: inherit;
-  transition: border-color .15s ease;
-}
-input:focus, select:focus, textarea:focus {
-  outline: none;
-  border-color: var(--edge-focus);
-  box-shadow: 0 0 0 3px rgba(1, 126, 132, 0.15);
-}
-.row { margin-bottom: 16px; }
-.row:last-child { margin-bottom: 0; }
 .preview {
   background: var(--surface-2);
   border: 1px solid var(--edge);
   border-radius: var(--radius-md);
-  padding: 14px;
-  font-size: 13px;
+  padding: var(--sp-12) var(--sp-16);
+  font-size: 12px;
+  line-height: 16px;
   white-space: pre-wrap;
-  font-family: ui-monospace, Menlo, Consolas, monospace;
+  font-family: var(--font-mono);
   color: var(--text-primary);
-  min-height: 60px;
+  min-height: 56px;
+}
+.preview-spaced {
+  margin-top: var(--sp-12);
 }
 .pipeline-steps {
-  display: flex;
-  gap: 12px;
-  margin-bottom: 18px;
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--sp-12);
+  margin-bottom: var(--sp-16);
+}
+@media (max-width: 720px) {
+  .pipeline-steps { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 .pipe-step {
-  flex: 1;
-  min-width: 160px;
   background: var(--surface-2);
   border: 1px solid var(--edge);
   border-radius: var(--radius-md);
-  padding: 10px 12px;
-  font-size: 12px;
+  padding: var(--sp-12);
 }
 .pipe-step-num {
-  font-weight: 700;
-  color: var(--purple);
-  margin-bottom: 2px;
-  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent-fg);
+  margin-bottom: var(--sp-4);
+  font-size: 12px;
+  line-height: 16px;
   text-transform: uppercase;
+  letter-spacing: 0.04em;
 }
 .pipe-step-title {
   font-weight: 600;
+  font-size: 14px;
+  line-height: 20px;
   color: var(--text-primary);
 }
-
 .btns {
   display: flex;
-  gap: 14px;
+  gap: var(--sp-16);
   flex-wrap: wrap;
   align-items: center;
 }
 .status {
   font-size: 14px;
+  line-height: 20px;
   font-weight: 600;
   min-height: 20px;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: var(--sp-8);
 }
 .status.ok { color: var(--ok); }
 .status.err { color: var(--err); }
 .status.busy { color: var(--busy); }
-.mono { font-family: ui-monospace, Menlo, Consolas, monospace; word-break: break-all; font-size: 12px; color: var(--text-muted); }
+.mono {
+  font-family: var(--font-mono);
+  word-break: break-all;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--text-muted);
+}
 .helper-actions {
   display: flex;
-  gap: 6px;
+  gap: var(--sp-8);
   flex-wrap: wrap;
-  margin-top: 6px;
+  margin-top: var(--sp-8);
 }
-.btn-quick {
-  background: var(--surface-1);
-  border: 1px solid var(--edge);
-  color: var(--text-muted);
-  font-size: 11px;
-  padding: 2px 8px;
-  border-radius: 4px;
+.attach-row {
+  display: flex;
+  gap: var(--sp-8);
+  align-items: center;
+}
+.attach-add-btn {
+  white-space: nowrap;
+  padding: var(--sp-8) var(--sp-12);
+  min-height: 40px;
+}
+.attach-upload-label {
   cursor: pointer;
+  margin-bottom: 0;
 }
-.btn-quick:hover { border-color: var(--mint); color: var(--mint); }
+.attach-file-hidden {
+  display: none;
+}
+.attach-gallery {
+  display: none;
+  margin-top: var(--sp-12);
+  gap: var(--sp-12);
+  flex-wrap: wrap;
+}
+.attach-preview-wrap {
+  display: none;
+  margin-top: var(--sp-12);
+}
+.attach-preview-img {
+  max-height: 140px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--edge);
+}
+.video-output-row {
+  margin-top: var(--sp-16);
+}
+.video-player-el {
+  display: none;
+  width: 100%;
+  max-height: 500px;
+  border-radius: var(--radius-lg);
+  background: #000000;
+  box-shadow: var(--shadow-md);
+}
+.video-download-wrap {
+  margin-top: var(--sp-12);
+}
+.video-download-link {
+  display: none;
+  font-weight: 600;
+  color: var(--accent-fg);
+  text-decoration: none;
+  padding: var(--sp-8) var(--sp-16);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--accent-ink);
+  background: var(--accent-soft);
+}
+.video-meta-block {
+  display: none;
+  margin-top: var(--sp-12);
+}
+.video-raw-block {
+  margin-top: var(--sp-12);
+}
+.note-muted {
+  color: var(--text-muted);
+  margin: 0 0 var(--sp-16);
+  font-size: 14px;
+  line-height: 20px;
+}
+.note-muted-top {
+  color: var(--text-muted);
+  margin: var(--sp-16) 0 0;
+  font-size: 12px;
+  line-height: 16px;
+}
+.model-tag {
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  margin-left: var(--sp-8);
+}
 </style>
 </head>
 <body>
+<a class="ui-skip-link" href="#main-content">Skip to main content</a>
+
 <header class="topbar">
   <div class="brand-group">
     <a href="/dashboard" class="brand-logo" aria-label="Toolcase Gateway">
-      <span>▦</span> <span>Toolcase Gateway</span>
+      <span class="brand-mark" aria-hidden="true">
+        <svg class="ui-ico" viewBox="0 0 24 24">
+          <rect x="3" y="3" width="7" height="7" rx="1.5"></rect>
+          <rect x="14" y="3" width="7" height="7" rx="1.5"></rect>
+          <rect x="3" y="14" width="7" height="7" rx="1.5"></rect>
+          <rect x="14" y="14" width="7" height="7" rx="1.5"></rect>
+        </svg>
+      </span>
+      <span>Toolcase Gateway</span>
     </a>
     <nav class="breadcrumb" aria-label="Breadcrumb">
       <span class="breadcrumb-sep">/</span>
@@ -177,38 +262,39 @@ input:focus, select:focus, textarea:focus {
       <span class="breadcrumb-current">Video Studio</span>
     </nav>
   </div>
-  <div class="studio-nav" aria-label="Studio Navigation">
+  <nav class="studio-nav" aria-label="Studio navigation">
     <a href="/dashboard">Gateway Console</a>
     <a href="/image-template">Image Studio</a>
+    <a href="/video-template" class="active" aria-current="page">Video Studio</a>
     <a href="/muse-config">HAR Import</a>
     <span id="ui-auth-user" class="auth-user-pill u-hidden"></span>
     <button type="button" class="auth-logout-btn u-hidden" id="ui-logout-btn">Sign out</button>
-    <button type="button" class="theme-btn" id="theme-toggle" aria-label="Toggle Theme">🌓</button>
-  </div>
+    <button type="button" class="theme-btn" id="theme-toggle" aria-label="Switch color theme">Dark</button>
+  </nav>
 </header>
 
-<main class="wrap">
+<main class="wrap" id="main-content" tabindex="-1">
   <div class="header-box">
-    <h1>Video Template Studio <span class="badge-studio">Studio</span></h1>
-    <p class="sub">Fill Topic + Character. We auto-derive the rest, preview the exact template prompt, then generate via Muse.ai.</p>
+    <h1 class="ui-hero-title">Video Template Studio <span class="badge-studio">Studio</span></h1>
+    <p class="sub">Fill Topic and Character. We derive the remaining beats, preview the exact template prompt, then generate via Muse.ai.</p>
   </div>
 
-  <div class="card">
+  <section class="card ui-reveal" aria-labelledby="hdr-builder">
     <div class="card-header">
-      <h2>Multi-Turn Video Prompt Builder & Fields</h2>
+      <h2 id="hdr-builder">Scene prompt builder</h2>
     </div>
 
     <div class="turns-bar" id="turns-container">
-      <button type="button" class="turn-tab active" data-turn="1">🎬 Turn 1: Main Action</button>
-      <button type="button" class="turn-tab" data-turn="2">🔄 Turn 2: Motion Beat</button>
-      <button type="button" class="turn-tab" data-turn="3">✨ Turn 3: Reaction Climax</button>
+      <button type="button" class="turn-tab active" data-turn="1">Turn 1: Main Action</button>
+      <button type="button" class="turn-tab" data-turn="2">Turn 2: Motion Beat</button>
+      <button type="button" class="turn-tab" data-turn="3">Turn 3: Reaction Climax</button>
       <button type="button" class="turn-add" id="btn-add-turn">+ New Scene Turn</button>
     </div>
 
     <div class="grid">
       <div class="row">
         <label for="topic">Topic <span class="req">*</span></label>
-        <input type="text" id="topic" name="topic" placeholder="e.g. a cozy bakery at dawn">
+        <input type="text" id="topic" name="topic" placeholder="Example: a cozy bakery at dawn">
         <div class="helper-actions">
           <button type="button" class="btn-quick" data-for="topic" data-val="a cozy rustic bakery at sunrise">Bakery</button>
           <button type="button" class="btn-quick" data-for="topic" data-val="a futuristic neon cyber ramen shop in Tokyo">Ramen Shop</button>
@@ -217,7 +303,7 @@ input:focus, select:focus, textarea:focus {
       </div>
       <div class="row">
         <label for="character">Character <span class="req">*</span></label>
-        <input type="text" id="character" name="character" placeholder="e.g. a round orange fox baker, big eyes, apron">
+        <input type="text" id="character" name="character" placeholder="Example: a round orange fox baker, big eyes, apron">
         <div class="helper-actions">
           <button type="button" class="btn-quick" data-for="character" data-val="a round orange fox baker, big eyes, flour on paws, apron">Fox Baker</button>
           <button type="button" class="btn-quick" data-for="character" data-val="a tiny friendly robot with glowing cyan eyes and brass gears">Robot</button>
@@ -226,37 +312,37 @@ input:focus, select:focus, textarea:focus {
       </div>
       <div class="row">
         <label for="setting">Setting</label>
-        <input type="text" id="setting" name="setting" placeholder="auto-derived from topic">
+        <input type="text" id="setting" name="setting" placeholder="Derived automatically from topic">
       </div>
       <div class="row">
-        <label for="action">Action (ONE beat only)</label>
-        <input type="text" id="action" name="action" placeholder="auto-derived from topic">
+        <label for="action">Action (one beat only)</label>
+        <input type="text" id="action" name="action" placeholder="Derived automatically from topic">
       </div>
       <div class="row">
         <label for="camera">Camera</label>
-        <input type="text" id="camera" name="camera" placeholder="slow push-in / gentle pan / static">
+        <input type="text" id="camera" name="camera" placeholder="Slow push in, gentle pan, or static">
         <div class="helper-actions">
-          <button type="button" class="btn-quick" data-for="camera" data-val="slow push-in with gentle focal rack">Push-in</button>
-          <button type="button" class="btn-quick" data-for="camera" data-val="smooth cinematic lateral pan left to right">Pan Left</button>
-          <button type="button" class="btn-quick" data-for="camera" data-val="low-angle dramatic static hero framing">Low Angle</button>
+          <button type="button" class="btn-quick" data-for="camera" data-val="slow push-in with gentle focal rack">Push in</button>
+          <button type="button" class="btn-quick" data-for="camera" data-val="smooth cinematic lateral pan left to right">Pan left</button>
+          <button type="button" class="btn-quick" data-for="camera" data-val="low-angle dramatic static hero framing">Low angle</button>
         </div>
       </div>
       <div class="row">
         <label for="sound">Sound</label>
-        <input type="text" id="sound" name="sound" placeholder="music mood + 1-2 SFX">
+        <input type="text" id="sound" name="sound" placeholder="Music mood and 1 or 2 ambient effects">
         <div class="helper-actions">
-          <button type="button" class="btn-quick" data-for="sound" data-val="warm lo-fi acoustic guitar, soft sizzle ambient SFX">Lo-Fi Acoustic</button>
-          <button type="button" class="btn-quick" data-for="sound" data-val="ambient synth pads, distant electronic rain SFX">Synth Ambient</button>
+          <button type="button" class="btn-quick" data-for="sound" data-val="warm lo-fi acoustic guitar, soft sizzle ambient SFX">Warm acoustic</button>
+          <button type="button" class="btn-quick" data-for="sound" data-val="ambient synth pads, distant electronic rain SFX">Synth ambient</button>
         </div>
       </div>
     </div>
-  </div>
+  </section>
 
-  <div class="card">
+  <section class="card ui-reveal" aria-labelledby="hdr-pipeline">
     <div class="card-header">
-      <h2>Pipeline Options & Execution Settings</h2>
+      <h2 id="hdr-pipeline">Pipeline options and execution settings</h2>
     </div>
-    <p style="color:var(--text-muted);margin:0 0 14px;font-size:13px">Experimental legacy Muse test harness. OpenMontage owns creative profiles and final production orchestration.</p>
+    <p class="note-muted">Experimental legacy Muse test harness. OpenMontage owns creative profiles and final production orchestration.</p>
 
     <div class="pipeline-steps">
       <div class="pipe-step">
@@ -288,11 +374,11 @@ input:focus, select:focus, textarea:focus {
     </div>
 
     <div class="row">
-      <div class="label" id="model-label">Model <span style="font-size:11px;color:var(--text-muted);text-transform:uppercase;margin-left:6px">Legacy experimental</span></div>
+      <div class="label" id="model-label">Model <span class="model-tag">Legacy experimental</span></div>
       <div class="pill" id="model">
         <span class="chip on" data-v="muse-video">Muse Video</span>
       </div>
-      <p style="color:var(--text-muted);margin:6px 0 0;font-size:13px">Muse uses its built-in video model. Duration and aspect ratio are requests, not guaranteed output settings.</p>
+      <p class="hint">Muse uses its built in video model. Duration and aspect ratio are requests, not guaranteed output settings.</p>
     </div>
 
     <div class="row">
@@ -307,57 +393,62 @@ input:focus, select:focus, textarea:focus {
 
     <div class="row">
       <label for="image-attachment">Reference Images (Image-to-Video List, up to 5)</label>
-      <div style="display:flex;gap:8px">
+      <div class="attach-row">
         <input type="text" id="image-attachment" name="image_url" placeholder="Paste HTTPS image URL, /muse-ai/v1/images/{id}/content, or data:image/*">
-        <button type="button" class="btn-quick" id="btn-add-url" style="white-space:nowrap;padding:8px 12px">+ Add to List</button>
+        <button type="button" class="btn-quick attach-add-btn" id="btn-add-url">+ Add to list</button>
       </div>
-      <div class="helper-actions" style="margin-top:8px">
-        <label class="btn-quick" style="cursor:pointer;display:inline-flex;align-items:center;gap:4px">
-          <span>📁 Upload Image Files (Multi)</span>
-          <input type="file" id="image-file-input" accept="image/png,image/jpeg,image/webp" multiple style="display:none">
+      <div class="helper-actions">
+        <label class="btn-quick attach-upload-label">
+          <span>Upload image files</span>
+          <input type="file" id="image-file-input" accept="image/png,image/jpeg,image/webp" multiple class="attach-file-hidden">
         </label>
-        <button type="button" class="btn-quick" id="btn-clear-image" style="display:none">Clear All Images</button>
+        <button type="button" class="btn-quick attach-file-hidden" id="btn-clear-image">Clear all images</button>
       </div>
-      <div id="image-gallery" style="display:none;margin-top:12px;gap:10px;flex-wrap:wrap"></div>
-      <div id="image-preview-wrap" style="display:none;margin-top:10px">
-        <img id="image-preview" src="" alt="Reference preview" style="max-height:140px;border-radius:6px;border:1px solid var(--edge)">
+      <div id="image-gallery" class="attach-gallery"></div>
+      <div id="image-preview-wrap" class="attach-preview-wrap">
+        <img id="image-preview" src="" alt="Reference preview" class="attach-preview-img">
       </div>
     </div>
-  </div>
+  </section>
 
-  <div class="card">
+  <section class="card ui-reveal" aria-labelledby="hdr-preview">
     <div class="card-header">
-      <h2>Live request preview</h2>
+      <h2 id="hdr-preview">Live request preview</h2>
     </div>
-    <p style="color:var(--text-muted);margin:0 0 10px;font-size:13px">This exact compiled prompt and requested settings are submitted to the legacy Muse route.</p>
+    <p class="note-muted">This exact compiled prompt and requested settings are submitted to the legacy Muse route.</p>
     <div class="preview" id="settings-preview"></div>
-    <div class="preview" id="preview" style="margin-top:10px"></div>
-  </div>
+    <div class="preview preview-spaced" id="preview"></div>
+  </section>
 
-  <div class="card">
+  <section class="card ui-reveal" aria-labelledby="hdr-exec">
     <div class="card-header">
-      <h2>Execute & Video Playback</h2>
+      <h2 id="hdr-exec">Execute and video playback</h2>
     </div>
     <div class="btns">
       <button id="go" type="button">Generate video</button>
-      <span class="status" id="status"></span>
+      <span class="status" id="status" role="status" aria-live="polite"></span>
     </div>
 
-    <div class="row" style="margin-top:16px">
-      <video id="video-player" controls style="display:none;width:100%;max-height:500px;border-radius:10px;background:#000;box-shadow:var(--shadow-md)"></video>
-      <div style="margin-top:10px">
-        <a id="video-download" href="" download style="display:none;font-weight:700;color:var(--mint);text-decoration:none;padding:8px 16px;border-radius:6px;border:1px solid var(--mint);background:var(--surface-2)">Download video</a>
+    <div class="row video-output-row">
+      <video id="video-player" controls class="video-player-el"></video>
+      <div class="video-download-wrap">
+        <a id="video-download" href="" download class="video-download-link">Download video</a>
       </div>
-      <div class="mono" id="video-url" style="display:none;margin-top:10px"></div>
-      <div id="raw" style="margin-top:10px"></div>
-      <div class="err-box" id="errbox"></div>
+      <div class="mono video-meta-block" id="video-url"></div>
+      <div id="raw" class="video-raw-block"></div>
+      <div class="err-box" id="errbox" role="alert"></div>
     </div>
 
-    <p style="color:var(--text-muted);margin:14px 0 0;font-size:13px">Video generation requires an authorized Muse session with video capabilities. Returned artifact URLs are unverified; OpenMontage owns download, decode, review, and publishing checks.</p>
-  </div>
+    <p class="note-muted-top">Video generation requires an authorized Muse session with video capabilities. Returned artifact URLs are unverified; OpenMontage owns download, decode, review, and publishing checks.</p>
+  </section>
+
+  <footer class="studio-footer">
+    <span>Toolcase Gateway · Muse Video Studio</span>
+    <a href="/dashboard">Back to Gateway Console</a>
+  </footer>
 </main>
 
-<script src="/gateway-ui/studio.js"></script>
+<script src="/gateway-ui/studio.js?v=2"></script>
 <script>
 (function(){
   "use strict";

@@ -57,6 +57,12 @@ async function authAndLoginWorkflow(browser) {
     await page.locator("#login-password-confirm").fill(UI_PASSWORD);
   }
   await page.screenshot({ path: path.join(SCREENSHOT_DIR, "gateway_login_desktop.png"), fullPage: true });
+  // Verify dark theme toggle on /login
+  await page.locator("#login-theme-btn").click();
+  assert.equal(await page.evaluate(() => document.body.classList.contains("dark")), true);
+  await page.screenshot({ path: path.join(SCREENSHOT_DIR, "gateway_login_dark.png"), fullPage: true });
+  await page.locator("#login-theme-btn").click();
+  assert.equal(await page.evaluate(() => document.body.classList.contains("dark")), false);
   await page.locator("#login-submit-btn").click();
   await page.waitForURL((url) => url.pathname === "/dashboard");
   await page.locator("#ui-logout-btn").waitFor({ state: "visible" });
@@ -139,6 +145,7 @@ async function videoSuccess(browser) {
   await page.locator("#video-player").waitFor({ state: "visible" });
   assert.equal(await page.locator("#video-player").getAttribute("src"), "/muse-ai/v1/videos/fixture/content");
   assert.equal((await contentResponse).ok(), true);
+  await page.evaluate(() => window.scrollTo(0, 0));
   await page.screenshot({ path: path.join(SCREENSHOT_DIR, "video_studio_desktop.png"), fullPage: true });
   assert.deepEqual(pageErrors, []);
   await context.close();
@@ -177,6 +184,43 @@ async function harFailure(browser) {
   await page.locator("#apply").click();
   await page.getByText("Fixture HAR failure").waitFor();
   assert.equal(await page.locator("#apply").isDisabled(), false);
+  await page.screenshot({ path: path.join(SCREENSHOT_DIR, "muse_config_desktop.png"), fullPage: true });
+  assert.deepEqual(pageErrors, []);
+  await context.close();
+}
+
+async function moduleConfigAndDocsWorkflow(browser) {
+  const { context, page, pageErrors } = await newPage(browser, { width: 1440, height: 900 });
+
+  // 1. Module Configuration page (/modules/omniroute/config)
+  await page.goto(`${baseUrl}/modules/omniroute/config`, { waitUntil: "domcontentloaded" });
+  await page.locator("#dynamic-config-form").waitFor({ state: "visible" });
+  await page.locator("#save-btn").waitFor({ state: "visible" });
+  await page.waitForTimeout(250);
+  await page.screenshot({ path: path.join(SCREENSHOT_DIR, "module_config_desktop.png"), fullPage: true });
+
+  // Theme toggle on module config
+  await page.locator("#theme-toggle").click();
+  assert.equal(await page.evaluate(() => document.body.classList.contains("dark")), true);
+  await page.locator("#theme-toggle").click();
+  assert.equal(await page.evaluate(() => document.body.classList.contains("dark")), false);
+
+  // 2. Module Documentation page (/modules/omniroute/doc)
+  await page.goto(`${baseUrl}/modules/omniroute/doc`, { waitUntil: "domcontentloaded" });
+  await page.locator("article.doc-prose").waitFor({ state: "visible" });
+  assert.match(await page.locator("article.doc-prose").textContent(), /OmniRoute LLM Proxy/);
+  await page.screenshot({ path: path.join(SCREENSHOT_DIR, "module_doc_desktop.png"), fullPage: true });
+  await page.locator("#theme-toggle").click();
+  assert.equal(await page.evaluate(() => document.body.classList.contains("dark")), true);
+  await page.screenshot({ path: path.join(SCREENSHOT_DIR, "module_doc_dark.png"), fullPage: true });
+  await page.locator("#theme-toggle").click();
+  assert.equal(await page.evaluate(() => document.body.classList.contains("dark")), false);
+
+  // 3. Logout confirmation page (/logout GET does not revoke session)
+  await page.goto(`${baseUrl}/logout`, { waitUntil: "domcontentloaded" });
+  await page.getByText("Confirm Sign Out").waitFor({ state: "visible" });
+  await page.screenshot({ path: path.join(SCREENSHOT_DIR, "gateway_logout_desktop.png"), fullPage: true });
+
   assert.deepEqual(pageErrors, []);
   await context.close();
 }
@@ -237,15 +281,23 @@ async function dashboardOverviewAndNavigation(browser) {
   assert.equal(await page.locator("#view-mcp").isVisible(), true);
   assert.equal(await page.locator("#mcp-tools-list").isVisible(), true);
 
-  // 10. Test Theme Toggle
+  // 10. Test Theme Toggle & Capture Dark Overview Screenshot
+  await page.locator('.side-nav [data-go="overview"]').click();
   await page.locator("#themebtn").click();
   const isDark = await page.evaluate(() => document.body.classList.contains("dark"));
   assert.equal(isDark, true);
+  await page.screenshot({ path: path.join(SCREENSHOT_DIR, "gateway_desktop_overview_dark.png"), fullPage: true });
+
+  // Verify dark theme persists across navigation to Image Studio via shared gw_theme key
+  await page.goto(`${baseUrl}/image-template`, { waitUntil: "domcontentloaded" });
+  const studioInheritedDark = await page.evaluate(() => document.body.classList.contains("dark"));
+  assert.equal(studioInheritedDark, true, "Dark theme must persist from dashboard to studios");
+
+  // Switch back to light on dashboard and capture light overview screenshot
+  await page.goto(`${baseUrl}/dashboard`, { waitUntil: "domcontentloaded" });
   await page.locator("#themebtn").click();
   const isLight = await page.evaluate(() => document.body.classList.contains("dark"));
   assert.equal(isLight, false);
-
-  // Save screenshot of desktop overview
   await page.locator('.side-nav [data-go="overview"]').click();
   await page.screenshot({ path: path.join(SCREENSHOT_DIR, "gateway_desktop_overview.png"), fullPage: true });
 
@@ -358,6 +410,8 @@ async function dashboardModuleUpgradeQueueWorkflow(browser) {
     await videoNetworkFailure(browser);
     console.log("Running HAR workflow tests...");
     await harFailure(browser);
+    console.log("Running module config, docs, and logout confirmation page tests...");
+    await moduleConfigAndDocsWorkflow(browser);
     console.log("Running dashboard overview and navigation tests...");
     await dashboardOverviewAndNavigation(browser);
     console.log("Running module upgrade queue and notification across different pages tests...");

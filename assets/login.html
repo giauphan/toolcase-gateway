@@ -4,29 +4,41 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<title>Sign In — Toolcase Gateway</title>
-<link rel="stylesheet" href="/gateway-ui/login.css?v=1">
-<script defer src="/gateway-ui/login.js?v=1"></script>
+<meta name="description" content="Sign in to Toolcase Gateway web interfaces, creative studios, and module configuration.">
+<title>Sign in — Toolcase Gateway</title>
+<link rel="icon" type="image/svg+xml" href="/gateway-ui/favicon.svg">
+<link rel="stylesheet" href="/gateway-ui/tokens.css?v=1">
+<link rel="stylesheet" href="/gateway-ui/login.css?v=2">
+<script defer src="/gateway-ui/login.js?v=2"></script>
 </head>
 <body>
-<main class="login-shell">
-  <div class="login-topbar">
+<a class="ui-skip-link" href="#login-main">Skip to sign in</a>
+
+<main class="login-shell" id="login-main" tabindex="-1">
+  <header class="login-topbar">
     <div class="login-brand">
-      <span class="login-logo" aria-hidden="true">▦</span>
+      <span class="login-logo" aria-hidden="true">
+        <svg class="ui-ico" viewBox="0 0 24 24">
+          <rect x="3" y="3" width="7" height="7" rx="1.5"></rect>
+          <rect x="14" y="3" width="7" height="7" rx="1.5"></rect>
+          <rect x="3" y="14" width="7" height="7" rx="1.5"></rect>
+          <rect x="14" y="14" width="7" height="7" rx="1.5"></rect>
+        </svg>
+      </span>
       <span class="login-brand-text">Toolcase Gateway</span>
     </div>
-    <button type="button" class="theme-toggle" id="login-theme-btn" title="Toggle theme" aria-label="Toggle theme">◐</button>
-  </div>
+    <button type="button" class="theme-toggle" id="login-theme-btn" title="Switch color theme" aria-label="Switch color theme">Dark</button>
+  </header>
 
   <section class="login-card" aria-labelledby="login-heading">
     <div class="login-header">
       <span class="login-badge" id="login-mode-badge">UI Authentication</span>
-      <h1 id="login-heading">Sign in to Gateway UI</h1>
-      <p class="login-sub" id="login-subtitle">Enter your administrator credentials to access the dashboard, studios, and module UIs.</p>
+      <h1 id="login-heading" class="ui-hero-title">Sign in to Gateway UI</h1>
+      <p class="login-sub" id="login-subtitle">Enter your administrator credentials to manage providers, studios, and installed modules.</p>
     </div>
 
     <div class="login-alert login-alert-info is-hidden" id="login-setup-banner" role="status">
-      No administrator password is configured yet. Create your initial admin credentials below to lock all gateway UI routes.
+      No administrator account exists yet. Create your initial credentials below to protect all gateway web interfaces.
     </div>
 
     <div class="login-alert login-alert-err is-hidden" id="login-error" role="alert" aria-live="assertive"></div>
@@ -57,30 +69,30 @@
             autocomplete="current-password"
             required
             minlength="8"
-            placeholder="Enter password"
+            placeholder="Enter your password"
           >
           <button type="button" class="toggle-pw" id="toggle-pw-btn" aria-label="Show password">Show</button>
         </div>
       </div>
 
       <div class="field-group is-hidden" id="confirm-password-group">
-        <label for="login-password-confirm">Confirm Password</label>
+        <label for="login-password-confirm">Confirm password</label>
         <input
           type="password"
           id="login-password-confirm"
           autocomplete="new-password"
           minlength="8"
-          placeholder="Re-enter password (min 8 characters)"
+          placeholder="Repeat your password (at least 8 characters)"
         >
       </div>
 
-      <button type="submit" class="btn-submit" id="login-submit-btn">Sign In</button>
+      <button type="submit" class="btn-submit" id="login-submit-btn">Sign in</button>
     </form>
 
-    <div class="login-footer">
-      <span>Protected scope: Gateway UI, Studios, Config &amp; Module UIs.</span>
-      <span class="login-footer-note">API, LLM proxy, and MCP endpoints remain unaffected.</span>
-    </div>
+    <footer class="login-footer">
+      <span class="login-footer-title">Protected scope</span>
+      <span>Gateway dashboard, creative studios, HAR import, and module configuration pages. API proxy and MCP endpoints remain unaffected.</span>
+    </footer>
   </section>
 </main>
 </body>

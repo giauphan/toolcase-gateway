@@ -3,27 +3,39 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="dark">
+<meta name="color-scheme" content="light dark">
+<meta name="description" content="Toolcase Gateway management console for providers, installed modules, creative studios, and MCP control plane.">
 <title>Gateway Dashboard — Provider &amp; Pipeline Control</title>
-<link rel="stylesheet" href="/gateway-ui/dashboard.css?v=2">
-<script defer src="/gateway-ui/auth.js?v=1"></script>
-<script defer src="/gateway-ui/dashboard.js?v=2"></script>
+<link rel="icon" type="image/svg+xml" href="/gateway-ui/favicon.svg">
+<link rel="stylesheet" href="/gateway-ui/tokens.css?v=1">
+<link rel="stylesheet" href="/gateway-ui/dashboard.css?v=3">
+<script defer src="/gateway-ui/auth.js?v=2"></script>
+<script defer src="/gateway-ui/dashboard.js?v=3"></script>
 </head>
 <body>
 <a class="ui-skip-link" href="#dashboard-main">Skip to main content</a>
 
 <div class="app">
   <header class="topbar nav-bar">
-    <button class="iconbtn mobile-only" id="menubtn" aria-label="Open navigation" aria-expanded="false">☰</button>
+    <button class="iconbtn mobile-only" id="menubtn" aria-label="Open navigation" aria-expanded="false">
+      <svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><line x1="4" y1="6" x2="20" y2="6"></line><line x1="4" y1="12" x2="20" y2="12"></line><line x1="4" y1="18" x2="20" y2="18"></line></svg>
+    </button>
     <a class="brand" href="#overview">
-      <span class="logo brand-mark" aria-hidden="true">▦</span>
+      <span class="logo brand-mark" aria-hidden="true">
+        <svg class="ui-ico" viewBox="0 0 24 24">
+          <rect x="3" y="3" width="7" height="7" rx="1.5"></rect>
+          <rect x="14" y="3" width="7" height="7" rx="1.5"></rect>
+          <rect x="3" y="14" width="7" height="7" rx="1.5"></rect>
+          <rect x="14" y="14" width="7" height="7" rx="1.5"></rect>
+        </svg>
+      </span>
       <span class="brand-name">Gateway Dashboard</span>
     </a>
-    <button class="apps-button" id="appsbtn"><span>▦</span> Apps ⌄</button>
+    <button class="apps-button" id="appsbtn" type="button">Apps</button>
     <div class="top-search" role="search" aria-label="Global search">
-      <span aria-hidden="true">⌕</span>
-      <input id="topsearch" aria-label="Search modules and settings" placeholder="Search modules, providers, settings…" autocomplete="off">
-      <span class="kbd-shortcut" aria-hidden="true">⌘ K</span>
+      <svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><line x1="16.5" y1="16.5" x2="21" y2="21"></line></svg>
+      <input id="topsearch" aria-label="Search modules and settings" placeholder="Search modules, providers, settings" autocomplete="off">
+      <span class="kbd-shortcut" aria-hidden="true">Ctrl K</span>
     </div>
     <button id="upgrade-queue-pill" class="upgrade-queue-pill u-hidden" type="button" title="View module upgrade queue" aria-label="Module upgrade queue">
       <span class="queue-icon-spin" aria-hidden="true">⟳</span>
@@ -33,12 +45,13 @@
       <span class="dot pulse-dot" aria-hidden="true"></span>
       <span id="connection-status-label">Local management console</span>
     </div>
-    <button class="iconbtn" id="themebtn" title="Toggle theme" aria-label="Toggle theme">◐</button>
+    <button class="iconbtn" id="themebtn" type="button" title="Switch color theme" aria-label="Switch color theme">Dark</button>
     <span id="ui-auth-user" class="auth-user-pill u-hidden" title="Signed in administrator"></span>
     <button type="button" class="btn small auth-logout-btn u-hidden" id="ui-logout-btn" title="Sign out of Gateway UI">Sign out</button>
     <span class="avatar" aria-hidden="true">TG</span>
   </header>
 
+  <div class="sidebar-backdrop" id="sidebar-backdrop" aria-hidden="true"></div>
   <aside class="side ui-sidebar" id="sidebar" aria-label="Gateway sections">
     <div class="sidebar-label ui-sidebar-label">WORKSPACE</div>
     <nav class="side-nav" aria-label="Primary navigation">
@@ -92,12 +105,12 @@
     <section class="view visible" id="view-overview" aria-labelledby="heading-overview">
       <div class="head">
         <div>
-          <h1 id="heading-overview">Gateway Overview</h1>
+          <h1 id="heading-overview" class="ui-hero-title">Gateway Overview</h1>
           <p class="sub">Monitor registered modules, manage provider failover policies, and inspect MCP control planes.</p>
         </div>
         <div class="actions">
-          <a class="btn" data-go="modules" href="#modules-section">View Modules</a>
-          <a class="btn primary" data-go="catalog" href="#module-catalog">＋ Install Module</a>
+          <a class="btn" data-go="modules" href="#modules-section">View modules</a>
+          <a class="btn primary" data-go="catalog" href="#module-catalog">Install module</a>
         </div>
       </div>
 
@@ -263,7 +276,16 @@
               </tr>
             </thead>
             <tbody id="modules-tbody">
-              <tr><td colspan="8" class="empty-hint">Loading installed modules...</td></tr>
+              <tr>
+                <td><span class="ui-skeleton ui-skeleton-w-md"></span></td>
+                <td><span class="ui-skeleton ui-skeleton-w-lg"></span></td>
+                <td><span class="ui-skeleton ui-skeleton-w-sm"></span></td>
+                <td><span class="ui-skeleton ui-skeleton-w-sm"></span></td>
+                <td><span class="ui-skeleton ui-skeleton-w-md"></span></td>
+                <td><span class="ui-skeleton ui-skeleton-w-md"></span></td>
+                <td><span class="ui-skeleton ui-skeleton-w-sm"></span></td>
+                <td><span class="ui-skeleton ui-skeleton-w-sm"></span></td>
+              </tr>
             </tbody>
           </table>
         </div>
@@ -909,28 +931,28 @@ Accept: text/event-stream</pre>
         <h2>UI Authentication &amp; Session Security</h2>
         <p class="sub" id="ui-auth-status-text">UI authentication active across all dashboard, studio, and module UI routes.</p>
         <form id="auth-password-form" class="mt-12">
-          <div class="grid2">
-            <div class="fg">
+          <div class="grid-2 formgrid">
+            <div class="field-group formgroup">
               <label for="auth-username">Username (optional)</label>
-              <input class="field" type="text" id="auth-username" autocomplete="username" maxlength="64" placeholder="Keep current username">
+              <input class="field" type="text" id="auth-username" autocomplete="username" placeholder="Keep current username">
             </div>
-            <div class="fg">
-              <label for="auth-current-password">Current Password</label>
+            <div class="field-group formgroup">
+              <label for="auth-current-password">Current password</label>
               <input class="field" type="password" id="auth-current-password" autocomplete="current-password" placeholder="Enter current password">
             </div>
           </div>
-          <div class="grid2 mt-8">
-            <div class="fg">
-              <label for="auth-new-password">New Password</label>
-              <input class="field" type="password" id="auth-new-password" autocomplete="new-password" minlength="8" maxlength="256" required placeholder="Minimum 8 characters">
+          <div class="grid-2 formgrid mt-8">
+            <div class="field-group formgroup">
+              <label for="auth-new-password">New password</label>
+              <input class="field" type="password" id="auth-new-password" autocomplete="new-password" minlength="8" required placeholder="At least 8 characters">
             </div>
-            <div class="fg">
-              <label for="auth-confirm-password">Confirm New Password</label>
-              <input class="field" type="password" id="auth-confirm-password" autocomplete="new-password" minlength="8" maxlength="256" required placeholder="Repeat new password">
+            <div class="field-group formgroup">
+              <label for="auth-confirm-password">Confirm new password</label>
+              <input class="field" type="password" id="auth-confirm-password" autocomplete="new-password" minlength="8" required placeholder="Repeat new password">
             </div>
           </div>
           <div class="actions mt-12">
-            <button type="submit" class="btn primary" id="save-auth-pw-btn">Update UI Credentials</button>
+            <button type="submit" class="btn primary" id="save-auth-pw-btn">Update UI credentials</button>
           </div>
           <p id="auth-pw-ok-msg" class="ui-msg ok is-hidden" aria-live="polite"></p>
           <p id="auth-pw-err-msg" class="ui-msg err is-hidden" aria-live="assertive"></p>

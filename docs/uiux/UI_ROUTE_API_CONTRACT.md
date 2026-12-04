@@ -16,12 +16,17 @@ All protected UI page routes require an active `gw_session` cookie when `GW_UI_A
 | `POST` | `/api/v1/auth/logout` | `{}` | `application/json` | 200 | Revokes active session and clears `gw_session` cookie. |
 | `POST` | `/api/v1/auth/change-password` | JSON `{current_password, new_password}` | `application/json` | 200 / 401 | Authenticated credential update & session rotation. |
 | `GET`, `HEAD` | `/dashboard` | None | `text/html; charset=utf-8` | 200 / 302 | Serves single-binary embedded dashboard HTML bootstrapped with security headers. |
-| `GET`, `HEAD` | `/gateway-ui/dashboard.css` | None | `text/css; charset=utf-8` | 200 / 404 | Allowlisted self-hosted styling asset. |
+| `GET`, `HEAD` | `/gateway-ui/tokens.css` | None | `text/css; charset=utf-8` | 200 | Public shared design-system tokens (surfaces, typography, spacing, radii, motion, focus, skeleton primitives). |
+| `GET`, `HEAD` | `/gateway-ui/favicon.svg` | None | `image/svg+xml` | 200 | Public geometric SVG favicon shared across all UI pages. |
+| `GET`, `HEAD` | `/gateway-ui/dashboard.css` | None | `text/css; charset=utf-8` | 200 / 404 | Allowlisted self-hosted styling asset built on `tokens.css`. |
 | `GET`, `HEAD` | `/gateway-ui/dashboard.js` | None | `application/javascript; charset=utf-8` | 200 / 404 | Allowlisted self-hosted client router and component controller. |
+| `GET`, `HEAD` | `/gateway-ui/studio.css`, `studio.js` | None | `text/css` / `application/javascript` | 200 | Public shared shell stylesheet and theme/reveal controller for studios, config, docs, and logout pages. |
 | `GET`, `HEAD` | `/gateway-ui/login.css`, `login.js`, `auth.js` | None | `text/css` / `application/javascript` | 200 | Public self-hosted login styling, login controller, and shared session/logout script. |
 | `GET` | `/image-template` | None | `text/html; charset=utf-8` | 200 / 302 | Direct URL to dedicated Muse Image Generation Studio. |
 | `GET` | `/video-template` | None | `text/html; charset=utf-8` | 200 / 302 | Direct URL to dedicated Muse Video Generation Studio. |
 | `GET` | `/muse-config` | None | `text/html; charset=utf-8` | 200 / 302 | Direct URL to Muse HAR Import and Credentials Configuration. |
+| `GET` | `/modules/{id}/config` | None | `text/html; charset=utf-8` | 200 / 302 | Schema-driven Module UI Configuration page (supports light/dark theme). |
+| `GET` | `/modules/{id}/doc` | None | `text/html; charset=utf-8` | 200 / 302 | Module documentation viewer rendered with unified light/dark prose shell. |
 
 ## 2. Dashboard REST Endpoints
 

@@ -421,13 +421,23 @@ fn login_page_setup_signin_change_password_and_logout_flow() {
         Some("DENY")
     );
 
-    for asset in [
-        "/gateway-ui/login.css",
-        "/gateway-ui/login.js",
-        "/gateway-ui/auth.js",
+    for (asset, expected_ct) in [
+        ("/gateway-ui/tokens.css", "text/css"),
+        ("/gateway-ui/favicon.svg", "image/svg+xml"),
+        ("/gateway-ui/login.css", "text/css"),
+        ("/gateway-ui/login.js", "application/javascript"),
+        ("/gateway-ui/auth.js", "application/javascript"),
+        ("/gateway-ui/studio.css", "text/css"),
+        ("/gateway-ui/studio.js", "application/javascript"),
     ] {
-        let (asset_head, _) = send_request("GET", asset, &[], b"", store);
+        let (asset_head, asset_body) = send_request("GET", asset, &[], b"", store);
         assert_eq!(asset_head.status, 200, "asset {asset} must be public");
+        assert!(!asset_body.is_empty(), "asset {asset} must not be empty");
+        let ct = header_value(&asset_head.headers, "content-type").unwrap_or("");
+        assert!(
+            ct.contains(expected_ct),
+            "asset {asset} expected content-type containing {expected_ct}, got {ct}"
+        );
     }
 
     // 2. Auth status reports needs_setup: true before any admin is created
@@ -688,6 +698,14 @@ fn all_ui_templates_include_auth_controls() {
             include_str!("../assets/module-config.html"),
         ),
     ] {
+        assert!(
+            html.contains("/gateway-ui/tokens.css"),
+            "{name} must include /gateway-ui/tokens.css"
+        );
+        assert!(
+            html.contains("/gateway-ui/favicon.svg"),
+            "{name} must include /gateway-ui/favicon.svg"
+        );
         assert!(
             html.contains("/gateway-ui/auth.js"),
             "{name} must include /gateway-ui/auth.js"

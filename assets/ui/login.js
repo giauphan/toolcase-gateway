@@ -30,18 +30,36 @@
     return trimmed;
   }
 
+  var themeBtn = byId("login-theme-btn");
+
   function applyTheme(dark) {
+    document.documentElement.classList.add("theme-switching");
     document.body.classList.toggle("dark", dark);
+    if (themeBtn) {
+      themeBtn.textContent = dark ? "Light" : "Dark";
+      themeBtn.setAttribute("aria-pressed", dark ? "true" : "false");
+      themeBtn.setAttribute("aria-label", dark ? "Switch to light theme" : "Switch to dark theme");
+      themeBtn.setAttribute("title", dark ? "Switch to light theme" : "Switch to dark theme");
+    }
+    void document.body.offsetHeight;
+    document.documentElement.classList.remove("theme-switching");
   }
 
-  try {
-    var savedTheme = localStorage.getItem("gw_theme");
-    if (savedTheme === "dark") {
-      applyTheme(true);
-    }
-  } catch (_) {}
+  (function initTheme() {
+    var dark = false;
+    try {
+      var savedTheme = localStorage.getItem("gw_theme");
+      if (savedTheme === "dark") {
+        dark = true;
+      } else if (savedTheme === "light") {
+        dark = false;
+      } else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) {
+        dark = true;
+      }
+    } catch (_) {}
+    applyTheme(dark);
+  })();
 
-  var themeBtn = byId("login-theme-btn");
   if (themeBtn) {
     themeBtn.addEventListener("click", function() {
       var dark = !document.body.classList.contains("dark");

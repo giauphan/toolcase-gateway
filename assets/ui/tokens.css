@@ -1,0 +1,322 @@
+/* Toolcase Gateway — Unified Design System Tokens & Core Primitives */
+/* Single source of truth shared across Dashboard, Studios, Config, Docs, and Auth pages */
+
+:root {
+  /* Typography */
+  --font-sans: "Geist", "Manrope", "Poppins", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  /* Light Theme Neutral Surfaces */
+  --bg: #f6f6f7;
+  --surface-1: #ffffff;
+  --surface-2: #f1f2f4;
+  --surface-3: #e7e9ed;
+  --surface-translucent: rgba(255, 255, 255, 0.86);
+  --edge: #e2e4e8;
+  --border: #e2e4e8;
+  --input-border: #767b87;
+
+  /* Light Theme Typography Colors (WCAG AA >= 4.5:1) */
+  --text-primary: #141414;
+  --text-secondary: #3f424a;
+  --text-muted: #575b66;
+  --text-subtle: #656a75;
+
+  /* Single Considered Brand Accent (Calm Deep Teal, < 80% sat, 6.0:1 on #fff) */
+  --accent: #0f6e6a;
+  --accent-hover: #0b5754;
+  --accent-ink: #0f6e6a;
+  --accent-soft: #e6f4f3;
+  --accent-fg: #0b5754;
+  --accent-text: #ffffff;
+  --border-focus: #0f6e6a;
+  --edge-focus: #0f6e6a;
+  --focus-ring: rgba(15, 110, 106, 0.28);
+
+  /* Semantic Feedback Colors (WCAG AA >= 4.5:1) */
+  --ok: #146c43;
+  --ok-bg: #e8f5ee;
+  --good: #146c43;
+  --err: #a13426;
+  --err-bg: #fdeceb;
+  --bad: #a13426;
+  --warn: #8a5300;
+  --warn-bg: #fef6e4;
+  --info-bg: #e6f4f3;
+  --busy: #0f6e6a;
+
+  /* Hero Heading Text Gradient (Light) */
+  --hero-grad-start: #000000;
+  --hero-grad-end: #666666;
+
+  /* Legacy Aliases (Unified to Single Accent) */
+  --ui-brand: var(--accent);
+  --ui-accent: var(--accent-ink);
+  --purple: var(--accent);
+  --purple2: var(--surface-1);
+  --purple-hover: var(--accent-hover);
+  --purple-light: var(--accent-hover);
+  --purple-dark: var(--accent-hover);
+  --mint: var(--accent-ink);
+  --mint-light: var(--accent-hover);
+  --mint-dark: var(--accent-hover);
+  --shade: var(--accent-soft);
+  --badge-fg: var(--accent-fg);
+
+  /* Spacing Scale (0, 2, 4, 8, 12, 16, 24, 32, 40, 48, 64, 80, 96px) */
+  --sp-0: 0px;
+  --sp-2: 2px;
+  --sp-4: 4px;
+  --sp-8: 8px;
+  --sp-12: 12px;
+  --sp-16: 16px;
+  --sp-24: 24px;
+  --sp-32: 32px;
+  --sp-40: 40px;
+  --sp-48: 48px;
+  --sp-64: 64px;
+
+  /* Tailwind Corner Radii */
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-xl: 16px;
+  --radius-full: 9999px;
+
+  /* Tinted Shadows (Single top-down light source) */
+  --shadow-sm: 0 1px 2px rgba(20, 20, 20, 0.05);
+  --shadow: 0 4px 16px rgba(20, 20, 20, 0.06);
+  --shadow-md: 0 8px 24px rgba(20, 20, 20, 0.08);
+  --shadow-lg: 0 16px 40px rgba(20, 20, 20, 0.12);
+
+  /* Weighted Motion System */
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --dur-color: 300ms;
+  --dur-move: 500ms;
+
+  /* Z-index Scale */
+  --z-sticky: 30;
+  --z-backdrop: 40;
+  --z-drawer: 50;
+  --z-toast: 60;
+  --z-skip: 100;
+}
+
+body.dark {
+  /* Approved Dark Mode Surfaces (#181818 · #1F1F1F · #272727 · #313131) */
+  --bg: #181818;
+  --surface-1: #1F1F1F;
+  --surface-2: #272727;
+  --surface-3: #313131;
+  --surface-translucent: rgba(24, 24, 24, 0.86);
+  --edge: #313131;
+  --border: #313131;
+  --input-border: #525252;
+
+  /* Dark Theme Typography Colors (WCAG AA >= 4.5:1) */
+  --text-primary: #f5f5f5;
+  --text-secondary: #d4d4d4;
+  --text-muted: #a3a3a3;
+  --text-subtle: #8f8f8f;
+
+  /* Dark Theme Single Accent */
+  --accent: #0f766e;
+  --accent-hover: #138a80;
+  --accent-ink: #5eead4;
+  --accent-soft: rgba(94, 234, 212, 0.12);
+  --accent-fg: #5eead4;
+  --accent-text: #ffffff;
+  --border-focus: #5eead4;
+  --edge-focus: #5eead4;
+  --focus-ring: rgba(94, 234, 212, 0.24);
+
+  /* Dark Theme Semantic Feedback */
+  --ok: #6ee7b7;
+  --ok-bg: rgba(110, 231, 183, 0.14);
+  --good: #6ee7b7;
+  --err: #fca5a5;
+  --err-bg: rgba(252, 165, 165, 0.14);
+  --bad: #fca5a5;
+  --warn: #fcd34d;
+  --warn-bg: rgba(252, 211, 77, 0.14);
+  --info-bg: rgba(94, 234, 212, 0.12);
+  --busy: #5eead4;
+
+  /* Hero Heading Text Gradient (Dark) */
+  --hero-grad-start: #FFFFFF;
+  --hero-grad-end: #9B9B9B;
+
+  /* Shadows */
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --shadow: 0 8px 24px rgba(0, 0, 0, 0.42);
+  --shadow-md: 0 12px 32px rgba(0, 0, 0, 0.48);
+  --shadow-lg: 0 20px 48px rgba(0, 0, 0, 0.56);
+}
+
+*, *::before, *::after {
+  box-sizing: border-box;
+}
+
+html {
+  scroll-behavior: smooth;
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+  min-height: 100dvh;
+  background: var(--bg);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 20px;
+  font-style: normal;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+h1, h2, h3, h4 {
+  text-wrap: balance;
+  font-style: normal;
+}
+
+p, .sub, .card-sub, .hint, .subtitle {
+  text-wrap: pretty;
+}
+
+button, input, select, textarea {
+  font-family: inherit;
+  font-style: normal;
+}
+
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+a:focus-visible,
+summary:focus-visible {
+  outline: 2px solid var(--border-focus);
+  outline-offset: 2px;
+}
+
+/* Skip to main content link (Keyboard accessibility) */
+.ui-skip-link {
+  position: fixed;
+  left: var(--sp-16);
+  top: var(--sp-16);
+  z-index: var(--z-skip);
+  padding: var(--sp-8) var(--sp-12);
+  border-radius: var(--radius-md);
+  background: var(--accent);
+  color: var(--accent-text);
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 600;
+  text-decoration: none;
+  transform: translateY(-160%);
+  opacity: 0;
+  transition: transform var(--dur-move) var(--ease-out), opacity var(--dur-color) var(--ease-out);
+}
+
+.ui-skip-link:focus {
+  transform: translateY(0);
+  opacity: 1;
+}
+
+/* Approved Hero Text-Only Gradient */
+.ui-hero-title {
+  background-image: linear-gradient(90deg, var(--hero-grad-start), var(--hero-grad-end));
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+/* Tabular Numbers for Metrics & Tables */
+.tabular-nums,
+table,
+.stat-value,
+.navcount,
+.mono,
+.smallmono {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Consistent SVG Icon Sizing */
+.ui-ico {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  fill: none;
+  stroke: currentColor;
+}
+
+.ui-ico-lg {
+  width: 20px;
+  height: 20px;
+}
+
+/* Layout-shaped Skeleton Loaders */
+@keyframes ui-skeleton-pulse {
+  0%, 100% { opacity: 0.45; }
+  50% { opacity: 0.85; }
+}
+
+.ui-skeleton {
+  display: inline-block;
+  height: 16px;
+  border-radius: var(--radius-xs);
+  background: var(--surface-3);
+  animation: ui-skeleton-pulse 1.6s var(--ease-out) infinite;
+}
+
+.ui-skeleton-w-sm { width: 64px; }
+.ui-skeleton-w-md { width: 128px; }
+.ui-skeleton-w-lg { width: 200px; }
+
+/* Crisp theme switching without mid-transition ghost flashes */
+.theme-switching *,
+.theme-switching *::before,
+.theme-switching *::after {
+  transition: none !important;
+}
+
+/* Subtle Card Entrance Primitive (always legible, weighted motion) */
+@keyframes ui-card-enter {
+  from {
+    opacity: 0.92;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.ui-reveal {
+  animation: ui-card-enter var(--dur-color) var(--ease-out) both;
+}
+
+.u-hidden {
+  display: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+  .ui-reveal {
+    animation: none;
+    opacity: 1;
+    transform: none;
+  }
+}

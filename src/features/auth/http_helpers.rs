@@ -239,20 +239,34 @@ pub(super) fn write_logout_confirm_html(
     let html = concat!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">",
         "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">",
-        "<title>Sign Out — Toolcase Gateway</title>",
-        "<link rel=\"stylesheet\" href=\"/gateway-ui/login.css?v=1\"></head>",
-        "<body><main class=\"login-shell\"><section class=\"login-card\">",
+        "<meta name=\"color-scheme\" content=\"light dark\">",
+        "<title>Sign out — Toolcase Gateway</title>",
+        "<link rel=\"icon\" type=\"image/svg+xml\" href=\"/gateway-ui/favicon.svg\">",
+        "<link rel=\"stylesheet\" href=\"/gateway-ui/tokens.css?v=1\">",
+        "<link rel=\"stylesheet\" href=\"/gateway-ui/login.css?v=2\">",
+        "<script defer src=\"/gateway-ui/studio.js?v=2\"></script></head>",
+        "<body><a class=\"ui-skip-link\" href=\"#logout-main\">Skip to sign out confirmation</a>",
+        "<main class=\"login-shell\" id=\"logout-main\" tabindex=\"-1\">",
+        "<header class=\"login-topbar\"><div class=\"login-brand\">",
+        "<span class=\"login-logo\" aria-hidden=\"true\"><svg class=\"ui-ico\" viewBox=\"0 0 24 24\">",
+        "<rect x=\"3\" y=\"3\" width=\"7\" height=\"7\" rx=\"1.5\"></rect>",
+        "<rect x=\"14\" y=\"3\" width=\"7\" height=\"7\" rx=\"1.5\"></rect>",
+        "<rect x=\"3\" y=\"14\" width=\"7\" height=\"7\" rx=\"1.5\"></rect>",
+        "<rect x=\"14\" y=\"14\" width=\"7\" height=\"7\" rx=\"1.5\"></rect></svg></span>",
+        "<span class=\"login-brand-text\">Toolcase Gateway</span></div>",
+        "<button type=\"button\" class=\"theme-toggle\" id=\"theme-toggle\" aria-label=\"Switch color theme\">Dark</button></header>",
+        "<section class=\"login-card\" aria-labelledby=\"logout-heading\">",
         "<div class=\"login-header\"><span class=\"login-badge\">Session</span>",
-        "<h1>Sign out of Gateway UI</h1>",
-        "<p class=\"login-sub\">Confirm below to end your active management session.</p></div>",
+        "<h1 id=\"logout-heading\" class=\"ui-hero-title\">Sign out of Gateway UI</h1>",
+        "<p class=\"login-sub\">Confirm below to end your active management session on this browser.</p></div>",
         "<form method=\"post\" action=\"/logout\">",
         "<button type=\"submit\" class=\"btn-submit\">Confirm Sign Out</button></form>",
-        "<div class=\"login-footer\"><a href=\"/dashboard\">Cancel and return to Dashboard</a></div>",
+        "<footer class=\"login-footer\"><a href=\"/dashboard\">Cancel and return to Dashboard</a></footer>",
         "</section></main></body></html>"
     );
     write!(
         client,
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-cache, no-store, must-revalidate\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'self'; style-src 'self'; form-action 'self'; frame-ancestors 'none'\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-cache, no-store, must-revalidate\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         html.len()
     )?;
     if include_body {

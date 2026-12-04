@@ -299,8 +299,10 @@
     }
 
     const sidebar = byId("sidebar");
+    const backdrop = byId("sidebar-backdrop");
     const menubtn = byId("menubtn");
     if (sidebar) sidebar.classList.remove("open");
+    if (backdrop) backdrop.classList.remove("open");
     if (menubtn) menubtn.setAttribute("aria-expanded", "false");
 
     window.scrollTo(0, 0);
@@ -358,36 +360,68 @@
       });
     });
 
-    // Theme toggle
+    // Theme toggle (synced across all gateway UI pages via gw_theme + legacy tg_theme)
     const themebtn = byId("themebtn");
+    function applyDashboardTheme(isDark) {
+      document.documentElement.classList.add("theme-switching");
+      document.body.classList.toggle("dark", isDark);
+      if (themebtn) {
+        themebtn.textContent = isDark ? "Light" : "Dark";
+        themebtn.setAttribute("aria-pressed", isDark ? "true" : "false");
+        themebtn.setAttribute("aria-label", isDark ? "Switch to light theme" : "Switch to dark theme");
+        themebtn.setAttribute("title", isDark ? "Switch to light theme" : "Switch to dark theme");
+      }
+      void document.body.offsetHeight;
+      document.documentElement.classList.remove("theme-switching");
+    }
+
     if (themebtn) {
       themebtn.onclick = function() {
-        document.body.classList.toggle("dark");
-        const isDark = document.body.classList.contains("dark");
+        const nextDark = !document.body.classList.contains("dark");
+        applyDashboardTheme(nextDark);
         try {
-          localStorage.setItem("tg_theme", isDark ? "dark" : "light");
+          const val = nextDark ? "dark" : "light";
+          localStorage.setItem("gw_theme", val);
+          localStorage.setItem("tg_theme", val);
         } catch (_) {}
       };
     }
 
-    // Restore saved theme
-    try {
-      if (localStorage.getItem("tg_theme") === "dark") {
-        document.body.classList.add("dark");
-      }
-    } catch (_) {}
+    // Restore saved theme (falling back to system preference when unset)
+    (function restoreDashboardTheme() {
+      let dark = false;
+      try {
+        const saved = localStorage.getItem("gw_theme") || localStorage.getItem("tg_theme");
+        if (saved === "dark") {
+          dark = true;
+        } else if (saved === "light") {
+          dark = false;
+        } else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) {
+          dark = true;
+        }
+      } catch (_) {}
+      applyDashboardTheme(dark);
+    })();
 
-    // Mobile drawer button
+    // Mobile drawer button & backdrop
     const menubtn = byId("menubtn");
+    const sidebarBackdrop = byId("sidebar-backdrop");
+    function setSidebarOpen(isOpen) {
+      const sidebar = byId("sidebar");
+      if (sidebar) sidebar.classList.toggle("open", isOpen);
+      if (sidebarBackdrop) sidebarBackdrop.classList.toggle("open", isOpen);
+      if (menubtn) menubtn.setAttribute("aria-expanded", isOpen ? "true" : "false");
+    }
     if (menubtn) {
       menubtn.onclick = function() {
         const sidebar = byId("sidebar");
-        if (sidebar) {
-          sidebar.classList.toggle("open");
-          const isOpen = sidebar.classList.contains("open");
-          menubtn.setAttribute("aria-expanded", isOpen ? "true" : "false");
-        }
+        setSidebarOpen(Boolean(sidebar && !sidebar.classList.contains("open")));
       };
+    }
+    if (sidebarBackdrop) {
+      sidebarBackdrop.addEventListener("click", function() {
+        setSidebarOpen(false);
+      });
     }
 
     // Apps button
@@ -429,7 +463,10 @@
     }
     if (e.key === "Escape") {
       const sidebar = byId("sidebar");
+      const backdrop = byId("sidebar-backdrop");
+      const menubtn = byId("menubtn");
       if (sidebar) sidebar.classList.remove("open");
+      if (backdrop) backdrop.classList.remove("open");
       if (menubtn) menubtn.setAttribute("aria-expanded", "false");
     }
   });
