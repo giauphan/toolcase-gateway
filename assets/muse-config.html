@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <title>Muse Config — HAR Import</title>
+<script defer src="/gateway-ui/auth.js?v=1"></script>
 <style>
 :root{--bg:#0f1117;--panel:#171a23;--panel2:#1e2230;--text:#e8eaf0;--muted:#9aa0b0;--accent:#5b8cff;--ok:#3fd08a;--err:#ff6b6b;--border:#2a2f3f;--radius:12px}
 @media (prefers-color-scheme: light){:root{--bg:#f4f5f8;--panel:#fff;--panel2:#eef0f6;--text:#1a1c24;--muted:#5a5f6e;--accent:#2f5be0;--ok:#1b9e68;--err:#d63;--border:#d8dbe4}}
@@ -38,12 +39,12 @@ button:disabled{opacity:.5;cursor:not-allowed}
 .err-box{background:rgba(255,107,107,.12);border:1px solid var(--err);border-radius:8px;padding:12px;font-size:13px;color:var(--err);margin-top:12px;display:none;white-space:pre-wrap}
 .ok-box{background:rgba(63,208,138,.12);border:1px solid var(--ok);border-radius:8px;padding:12px;font-size:13px;color:var(--ok);margin-top:12px;display:none}
 a{color:var(--accent)}
-.studio-nav{display:flex;gap:12px;flex-wrap:wrap;margin:0 0 16px;font-size:13px}.studio-nav a{color:var(--accent);font-weight:600}
+.studio-nav{display:flex;gap:12px;flex-wrap:wrap;align-items:center;margin:0 0 16px;font-size:13px}.studio-nav a{color:var(--accent);font-weight:600}.u-hidden{display:none !important}.auth-user-pill{padding:3px 10px;border-radius:999px;background:var(--panel2);border:1px solid var(--border);font-size:12px;font-weight:600}.auth-logout-btn{padding:6px 12px;border-radius:8px;background:var(--panel2);border:1px solid var(--border);color:var(--text);font-size:12px;font-weight:600}
 </style>
 </head>
 <body>
 <div class="wrap">
-  <nav class="studio-nav" aria-label="Gateway navigation"><a href="/dashboard">Gateway Console</a><a href="/image-template">Image Studio</a><a href="/video-template">Video Studio</a></nav>
+  <nav class="studio-nav" aria-label="Gateway navigation"><a href="/dashboard">Gateway Console</a><a href="/image-template">Image Studio</a><a href="/video-template">Video Studio</a><span id="ui-auth-user" class="auth-user-pill u-hidden"></span><button type="button" class="auth-logout-btn u-hidden" id="ui-logout-btn">Sign out</button></nav>
   <h1>Muse Config — HAR import</h1>
   <p class="sub">Current effective Muse config loads automatically. Upload a DevTools HAR capture (<b>muse-ai.har</b>) to replace or complete it; values apply live and persist to <code>.env</code>.</p>
 

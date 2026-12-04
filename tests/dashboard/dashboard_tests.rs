@@ -32,6 +32,7 @@ pub(crate) fn test_config() -> Config {
             "sk-glm5-secondkey1234567890abcdef".into(),
         ],
         jev_base_url: "https://jev-ai.org".into(),
+        ui_auth_enabled: false,
         ..Config::default()
     }
 }

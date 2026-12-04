@@ -385,6 +385,7 @@ fn generate_doc_page_html(desc: &ModuleDescriptor) -> String {
       {ext_link_btn}
       <a href="/modules/{id}/config" class="nav-btn">Configure ↗</a>
       <a href="/dashboard" class="nav-btn">Dashboard</a>
+      <a href="/logout" class="nav-btn">Sign Out</a>
     </div>
   </div>
 

@@ -95,6 +95,10 @@ pub struct PersistentConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub module_configs:
         Option<std::collections::HashMap<String, serde_json::Map<String, serde_json::Value>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_auth_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_session_ttl_secs: Option<u64>,
 }
 
 impl PersistentConfig {
@@ -156,6 +160,8 @@ impl PersistentConfig {
             personal_modules: None,
             module_positions: None,
             module_configs: None,
+            ui_auth_enabled: Some(config.ui_auth_enabled),
+            ui_session_ttl_secs: Some(config.ui_session_ttl_secs),
         }
     }
 
@@ -315,6 +321,14 @@ impl PersistentConfig {
         }
         if let Some(timeout) = self.muse_approval_timeout_secs {
             config.muse_approval.approval_timeout_secs = timeout;
+        }
+        if let Some(enabled) = self.ui_auth_enabled {
+            config.ui_auth_enabled = enabled;
+        }
+        if let Some(ttl) = self.ui_session_ttl_secs {
+            if ttl >= 60 {
+                config.ui_session_ttl_secs = ttl;
+            }
         }
     }
 }

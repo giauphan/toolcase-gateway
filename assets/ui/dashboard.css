@@ -955,6 +955,22 @@ body .mt-12,
   margin-top: 12px;
 }
 
+.auth-user-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  border: 1px solid var(--edge);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.auth-logout-btn {
+  white-space: nowrap;
+}
+
 /* DIALOGS */
 .ui-dialog {
   background: var(--surface-1);

@@ -29,6 +29,7 @@ pub(crate) fn test_config() -> Config {
         museai_thread_retention_secs: 86400,
         jev_api_keys: vec!["sk-test-key-1".into()],
         jev_base_url: "https://jev-ai.org".into(),
+        ui_auth_enabled: false,
         ..Config::default()
     }
 }
@@ -114,6 +115,8 @@ fn test_persistent_config_save_load_round_trip() {
         personal_modules: None,
         module_positions: None,
         module_configs: None,
+        ui_auth_enabled: None,
+        ui_session_ttl_secs: None,
     };
 
     save_persistent_config(&tmp_file, &original).unwrap();

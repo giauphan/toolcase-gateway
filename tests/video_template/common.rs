@@ -12,6 +12,7 @@ pub(crate) fn test_config() -> Config {
         target_host: "127.0.0.1".into(),
         target_port: 8080,
         museai_base_url: "https://muse.ai".into(),
+        ui_auth_enabled: false,
         ..Config::default()
     }
 }

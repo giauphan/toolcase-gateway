@@ -10,7 +10,11 @@ use toolcase_gateway::routes::route_request;
 #[test]
 fn test_dashboard_module_api_lifecycle() {
     let temp_env = std::env::temp_dir().join(format!("test_store_{}.env", uuid::Uuid::new_v4()));
-    let store = ConfigStore::new(Config::default(), temp_env.clone());
+    let cfg = Config {
+        ui_auth_enabled: false,
+        ..Config::default()
+    };
+    let store = ConfigStore::new(cfg, temp_env.clone());
 
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -114,7 +118,11 @@ fn test_system_catalog_and_one_click_installation() {
     cleanup_module_files("another-cohere", &state_dir);
 
     let temp_env = std::env::temp_dir().join(format!("cat_test_{}.env", uuid::Uuid::new_v4()));
-    let store = ConfigStore::new(Config::default(), temp_env.clone());
+    let cfg = Config {
+        ui_auth_enabled: false,
+        ..Config::default()
+    };
+    let store = ConfigStore::new(cfg, temp_env.clone());
 
     // 1. Install cohere-provider from catalog by ID
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();

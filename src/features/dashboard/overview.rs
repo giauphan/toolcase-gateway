@@ -49,6 +49,18 @@ pub fn handle_dashboard_asset(
             "application/javascript; charset=utf-8",
             include_str!("../../../assets/ui/studio.js"),
         ),
+        "/gateway-ui/login.css" => (
+            "text/css; charset=utf-8",
+            include_str!("../../../assets/ui/login.css"),
+        ),
+        "/gateway-ui/login.js" => (
+            "application/javascript; charset=utf-8",
+            include_str!("../../../assets/ui/login.js"),
+        ),
+        "/gateway-ui/auth.js" => (
+            "application/javascript; charset=utf-8",
+            include_str!("../../../assets/ui/auth.js"),
+        ),
         _ => return Ok(false),
     };
     write!(

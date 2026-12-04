@@ -157,6 +157,13 @@ pub trait StorageRepository: Send + Sync {
     /// Sets or updates a generic configuration or state string by key.
     fn set_setting(&self, key: &str, value: &str) -> Result<(), StorageError>;
 
+    /// Atomically persists multiple settings in a single storage transaction.
+    fn set_settings_atomic(&self, _entries: &[(&str, &str)]) -> Result<(), StorageError> {
+        Err(StorageError::UnsupportedEngine(
+            "Atomic multi-setting transactions are not supported by this storage backend".into(),
+        ))
+    }
+
     /// Retrieves all persisted accounts.
     fn get_accounts(&self) -> Result<Vec<StoredAccount>, StorageError>;
 

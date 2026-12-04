@@ -6,6 +6,7 @@
 <meta name="color-scheme" content="dark">
 <title>Gateway Dashboard — Provider &amp; Pipeline Control</title>
 <link rel="stylesheet" href="/gateway-ui/dashboard.css?v=2">
+<script defer src="/gateway-ui/auth.js?v=1"></script>
 <script defer src="/gateway-ui/dashboard.js?v=2"></script>
 </head>
 <body>
@@ -33,6 +34,8 @@
       <span id="connection-status-label">Local management console</span>
     </div>
     <button class="iconbtn" id="themebtn" title="Toggle theme" aria-label="Toggle theme">◐</button>
+    <span id="ui-auth-user" class="auth-user-pill u-hidden" title="Signed in administrator"></span>
+    <button type="button" class="btn small auth-logout-btn u-hidden" id="ui-logout-btn" title="Sign out of Gateway UI">Sign out</button>
     <span class="avatar" aria-hidden="true">TG</span>
   </header>
 
@@ -900,6 +903,38 @@ Accept: text/event-stream</pre>
         <div class="actions">
           <a class="btn" id="museHar" href="/muse-config">Open Muse HAR Import (/muse-config) ↗</a>
         </div>
+      </div>
+
+      <div class="card padding mt-12">
+        <h2>UI Authentication &amp; Session Security</h2>
+        <p class="sub" id="ui-auth-status-text">UI authentication active across all dashboard, studio, and module UI routes.</p>
+        <form id="auth-password-form" class="mt-12">
+          <div class="grid2">
+            <div class="fg">
+              <label for="auth-username">Username (optional)</label>
+              <input class="field" type="text" id="auth-username" autocomplete="username" maxlength="64" placeholder="Keep current username">
+            </div>
+            <div class="fg">
+              <label for="auth-current-password">Current Password</label>
+              <input class="field" type="password" id="auth-current-password" autocomplete="current-password" placeholder="Enter current password">
+            </div>
+          </div>
+          <div class="grid2 mt-8">
+            <div class="fg">
+              <label for="auth-new-password">New Password</label>
+              <input class="field" type="password" id="auth-new-password" autocomplete="new-password" minlength="8" maxlength="256" required placeholder="Minimum 8 characters">
+            </div>
+            <div class="fg">
+              <label for="auth-confirm-password">Confirm New Password</label>
+              <input class="field" type="password" id="auth-confirm-password" autocomplete="new-password" minlength="8" maxlength="256" required placeholder="Repeat new password">
+            </div>
+          </div>
+          <div class="actions mt-12">
+            <button type="submit" class="btn primary" id="save-auth-pw-btn">Update UI Credentials</button>
+          </div>
+          <p id="auth-pw-ok-msg" class="ui-msg ok is-hidden" aria-live="polite"></p>
+          <p id="auth-pw-err-msg" class="ui-msg err is-hidden" aria-live="assertive"></p>
+        </form>
       </div>
     </section>
 

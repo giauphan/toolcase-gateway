@@ -2551,6 +2551,82 @@
     });
   }
 
+  function initAuthPasswordForm() {
+    const form = byId("auth-password-form");
+    if (!form) return;
+    form.addEventListener("submit", function(ev) {
+      ev.preventDefault();
+      const okBox = byId("auth-pw-ok-msg");
+      const errBox = byId("auth-pw-err-msg");
+      const btn = byId("save-auth-pw-btn");
+      setMessageVisible(okBox, false);
+      setMessageVisible(errBox, false);
+
+      const username = (byId("auth-username")?.value || "").trim();
+      const currentPassword = byId("auth-current-password")?.value || "";
+      const newPassword = byId("auth-new-password")?.value || "";
+      const confirmPassword = byId("auth-confirm-password")?.value || "";
+
+      if (newPassword.length < 8) {
+        if (errBox) {
+          errBox.textContent = "New password must be at least 8 characters.";
+          setMessageVisible(errBox, true);
+        }
+        return;
+      }
+      if (newPassword !== confirmPassword) {
+        if (errBox) {
+          errBox.textContent = "New password and confirmation do not match.";
+          setMessageVisible(errBox, true);
+        }
+        return;
+      }
+
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "Updating...";
+      }
+      postJson("/api/v1/auth/change-password", {
+        username: username || undefined,
+        current_password: currentPassword,
+        new_password: newPassword
+      })
+        .then(function(result) {
+          if (btn) {
+            btn.disabled = false;
+            btn.textContent = "Update UI Credentials";
+          }
+          if (!result.ok) {
+            if (errBox) {
+              errBox.textContent = (result.json.error && result.json.error.message) || result.json.message || ("Failed to update credentials (HTTP " + result.status + ")");
+              setMessageVisible(errBox, true);
+            }
+          } else {
+            if (byId("auth-current-password")) byId("auth-current-password").value = "";
+            if (byId("auth-new-password")) byId("auth-new-password").value = "";
+            if (byId("auth-confirm-password")) byId("auth-confirm-password").value = "";
+            if (result.json.username && byId("ui-auth-user")) {
+              byId("ui-auth-user").textContent = result.json.username;
+            }
+            if (okBox) {
+              okBox.textContent = result.json.message || "UI credentials updated.";
+              setMessageVisible(okBox, true);
+            }
+          }
+        })
+        .catch(function(err) {
+          if (btn) {
+            btn.disabled = false;
+            btn.textContent = "Update UI Credentials";
+          }
+          if (errBox) {
+            errBox.textContent = "Network error: " + err.message;
+            setMessageVisible(errBox, true);
+          }
+        });
+    });
+  }
+
   // App Shell Console Facade
   const GatewayConsole = {
     syncHashNavigation: function() {
@@ -2572,6 +2648,7 @@
       initMuseForm();
       initJevConfigForm();
       initAddAccountForm();
+      initAuthPasswordForm();
       this.syncHashNavigation();
       window.addEventListener("hashchange", this.syncHashNavigation.bind(this));
       loadOverview();

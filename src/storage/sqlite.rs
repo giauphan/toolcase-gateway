@@ -252,12 +252,50 @@ impl StorageRepository for SqliteStorage {
             .conn
             .lock()
             .map_err(|e| StorageError::Database(e.to_string()))?;
-        conn.execute(
-            "INSERT INTO settings (key, value, updated_at) VALUES (?1, ?2, CURRENT_TIMESTAMP)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP",
-            params![key, value],
-        )?;
-        Ok(())
+        let durable = key.starts_with("ui_auth_");
+        if durable {
+            conn.execute_batch("PRAGMA synchronous = FULL;")?;
+        }
+        let write_res = conn
+            .execute(
+                "INSERT INTO settings (key, value, updated_at) VALUES (?1, ?2, CURRENT_TIMESTAMP)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP",
+                params![key, value],
+            )
+            .map(|_| ())
+            .map_err(StorageError::from);
+        if durable {
+            if let Err(err) = conn.execute_batch("PRAGMA synchronous = NORMAL;") {
+                eprintln!("warning: failed to restore SQLite synchronous=NORMAL: {err}");
+            }
+        }
+        write_res
+    }
+
+    fn set_settings_atomic(&self, entries: &[(&str, &str)]) -> Result<(), StorageError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|e| StorageError::Database(e.to_string()))?;
+        // Enforce FULL durability for atomic security-state commits (e.g. password rotation)
+        // so SQLite fsyncs the WAL commit before reporting success.
+        conn.execute_batch("PRAGMA synchronous = FULL;")?;
+        let commit_res = (|| -> Result<(), StorageError> {
+            let tx = conn.transaction()?;
+            for (key, value) in entries {
+                tx.execute(
+                    "INSERT INTO settings (key, value, updated_at) VALUES (?1, ?2, CURRENT_TIMESTAMP)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP",
+                    params![key, value],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })();
+        if let Err(err) = conn.execute_batch("PRAGMA synchronous = NORMAL;") {
+            eprintln!("warning: failed to restore SQLite synchronous=NORMAL: {err}");
+        }
+        commit_res
     }
 
     fn get_accounts(&self) -> Result<Vec<StoredAccount>, StorageError> {

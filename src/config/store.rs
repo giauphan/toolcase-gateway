@@ -41,6 +41,7 @@ pub struct ConfigStore {
     admission: Arc<crate::runtime::admission::AdmissionController>,
     pub module_registry: Arc<RwLock<crate::gateway::modules::ModuleRegistry>>,
     pub storage: Arc<dyn crate::storage::StorageRepository>,
+    ui_auth: Arc<crate::features::auth::UiAuthState>,
     started_at: Instant,
     last_addon_rescan_tick_ms: Arc<AtomicU64>,
 }
@@ -153,10 +154,15 @@ impl ConfigStore {
                 max_in_flight_bytes,
             )),
             module_registry: Arc::new(RwLock::new(reg)),
+            ui_auth: Arc::new(crate::features::auth::UiAuthState::new(storage.clone())),
             storage,
             started_at: Instant::now(),
             last_addon_rescan_tick_ms: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    pub fn ui_auth(&self) -> Arc<crate::features::auth::UiAuthState> {
+        self.ui_auth.clone()
     }
 
     pub fn storage(&self) -> Arc<dyn crate::storage::StorageRepository> {

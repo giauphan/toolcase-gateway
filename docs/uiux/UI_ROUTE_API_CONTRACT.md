@@ -4,14 +4,24 @@ This document specifies the exact baseline route contracts, JSON request/respons
 
 ## 1. System UI and Asset Routes
 
+All protected UI page routes require an active `gw_session` cookie when `GW_UI_AUTH_ENABLED=true` (default). Unauthenticated browser navigation redirects (`302`) to `/login`, while unauthenticated UI API requests return `401 Unauthorized`.
+
 | Method | Path | Request Body | Response Content-Type | Status | Description |
 |---|---|---|---|---|---|
-| `GET`, `HEAD` | `/dashboard` | None | `text/html; charset=utf-8` | 200 | Serves single-binary embedded dashboard HTML bootstrapped with security headers. Legacy `/` and `/gateway-config/dashboard` were removed and return 404. |
+| `GET`, `HEAD`, `POST` | `/login` | Optional form | `text/html; charset=utf-8` | 200 / 302 | Public login & first-time admin setup page. |
+| `GET`, `POST` | `/logout` | None | `text/html` / `application/json` | 200 / 302 | `GET` renders sign-out confirmation form; `POST` revokes current UI session and clears `gw_session` cookie. |
+| `GET` | `/api/v1/auth/status` | None | `application/json` | 200 | Public auth status (`auth_enabled`, `authenticated`, `needs_setup`, `username`). |
+| `POST` | `/api/v1/auth/setup` | JSON `{username, password}` | `application/json` | 200 / 403 | Initial admin setup (only allowed when `needs_setup` is true). |
+| `POST` | `/api/v1/auth/login` | JSON `{username, password}` | `application/json` | 200 / 401 / 429 | Authenticates UI administrator and sets `HttpOnly` `gw_session` cookie. |
+| `POST` | `/api/v1/auth/logout` | `{}` | `application/json` | 200 | Revokes active session and clears `gw_session` cookie. |
+| `POST` | `/api/v1/auth/change-password` | JSON `{current_password, new_password}` | `application/json` | 200 / 401 | Authenticated credential update & session rotation. |
+| `GET`, `HEAD` | `/dashboard` | None | `text/html; charset=utf-8` | 200 / 302 | Serves single-binary embedded dashboard HTML bootstrapped with security headers. |
 | `GET`, `HEAD` | `/gateway-ui/dashboard.css` | None | `text/css; charset=utf-8` | 200 / 404 | Allowlisted self-hosted styling asset. |
 | `GET`, `HEAD` | `/gateway-ui/dashboard.js` | None | `application/javascript; charset=utf-8` | 200 / 404 | Allowlisted self-hosted client router and component controller. |
-| `GET` | `/image-template` | None | `text/html; charset=utf-8` | 200 | Direct URL to dedicated Muse Image Generation Studio. |
-| `GET` | `/video-template` | None | `text/html; charset=utf-8` | 200 | Direct URL to dedicated Muse Video Generation Studio. |
-| `GET` | `/muse-config` | None | `text/html; charset=utf-8` | 200 | Direct URL to Muse HAR Import and Credentials Configuration. |
+| `GET`, `HEAD` | `/gateway-ui/login.css`, `login.js`, `auth.js` | None | `text/css` / `application/javascript` | 200 | Public self-hosted login styling, login controller, and shared session/logout script. |
+| `GET` | `/image-template` | None | `text/html; charset=utf-8` | 200 / 302 | Direct URL to dedicated Muse Image Generation Studio. |
+| `GET` | `/video-template` | None | `text/html; charset=utf-8` | 200 / 302 | Direct URL to dedicated Muse Video Generation Studio. |
+| `GET` | `/muse-config` | None | `text/html; charset=utf-8` | 200 / 302 | Direct URL to Muse HAR Import and Credentials Configuration. |
 
 ## 2. Dashboard REST Endpoints
 

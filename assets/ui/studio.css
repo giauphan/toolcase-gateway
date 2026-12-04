@@ -335,3 +335,26 @@ body {
     transform: none;
   }
 }
+.u-hidden { display: none !important; }
+.auth-user-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  border: 1px solid var(--edge);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 600;
+}
+.auth-logout-btn {
+  background: transparent;
+  border: 1px solid var(--edge);
+  color: var(--text-secondary);
+  border-radius: var(--radius-sm);
+  padding: 6px 10px;
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+}
+.auth-logout-btn:hover { border-color: var(--purple); color: var(--purple); }

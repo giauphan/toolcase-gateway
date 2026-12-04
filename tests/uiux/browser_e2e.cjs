@@ -15,15 +15,67 @@ const path = require("node:path");
 const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
 const baseUrl = process.env.GATEWAY_BASE_URL || "http://127.0.0.1:28130";
 const DEFAULT_VIEWPORT = Object.freeze({ width: 1440, height: 900 });
+const UI_USERNAME = process.env.GW_UI_USERNAME || "admin";
+const UI_PASSWORD = process.env.GW_UI_PASSWORD || "TestGatewayAuth123!";
 const SCREENSHOT_DIR = path.resolve(__dirname, "../../target/screenshots");
 fs.mkdirSync(SCREENSHOT_DIR, { recursive: true });
 
+let sharedStorageState = null;
+
 async function newPage(browser, viewport = DEFAULT_VIEWPORT) {
-  const context = await browser.newContext({ viewport });
+  const options = sharedStorageState ? { viewport, storageState: sharedStorageState } : { viewport };
+  const context = await browser.newContext(options);
   const page = await context.newPage();
   const pageErrors = [];
   page.on("pageerror", (error) => pageErrors.push(error.message));
   return { context, page, pageErrors };
+}
+
+async function authAndLoginWorkflow(browser) {
+  const context = await browser.newContext({ viewport: DEFAULT_VIEWPORT });
+  const page = await context.newPage();
+  const pageErrors = [];
+  page.on("pageerror", (error) => pageErrors.push(error.message));
+
+  // 1. Non-UI API endpoint works without browser UI login
+  const apiRes = await page.request.get(`${baseUrl}/muse-ai/models`);
+  assert.equal(apiRes.status(), 200);
+
+  // 2. Unauthenticated UI page redirects to /login; wait for auth status probe before inspecting setup/login mode
+  const statusResponsePromise = page.waitForResponse(
+    (res) => res.url().includes("/api/v1/auth/status") && res.status() === 200
+  );
+  await page.goto(`${baseUrl}/dashboard`, { waitUntil: "domcontentloaded" });
+  assert.match(page.url(), /\/login/);
+  await page.locator("#login-form").waitFor({ state: "visible" });
+  await statusResponsePromise;
+
+  await page.locator("#login-username").fill(UI_USERNAME);
+  await page.locator("#login-password").fill(UI_PASSWORD);
+  const confirmVisible = await page.locator("#confirm-password-group").isVisible();
+  if (confirmVisible) {
+    await page.locator("#login-password-confirm").fill(UI_PASSWORD);
+  }
+  await page.screenshot({ path: path.join(SCREENSHOT_DIR, "gateway_login_desktop.png"), fullPage: true });
+  await page.locator("#login-submit-btn").click();
+  await page.waitForURL((url) => url.pathname === "/dashboard");
+  await page.locator("#ui-logout-btn").waitFor({ state: "visible" });
+
+  sharedStorageState = await context.storageState();
+  assert.deepEqual(pageErrors, []);
+  await context.close();
+}
+
+async function logoutWorkflow(browser) {
+  const { context, page, pageErrors } = await newPage(browser);
+  await page.goto(`${baseUrl}/dashboard`, { waitUntil: "domcontentloaded" });
+  await page.locator("#ui-logout-btn").waitFor({ state: "visible" });
+  await page.locator("#ui-logout-btn").click();
+  await page.waitForURL((url) => url.pathname === "/login");
+  await page.goto(`${baseUrl}/image-template`, { waitUntil: "domcontentloaded" });
+  assert.match(page.url(), /\/login/);
+  assert.deepEqual(pageErrors, []);
+  await context.close();
 }
 
 async function imageSuccess(browser) {
@@ -296,6 +348,8 @@ async function dashboardModuleUpgradeQueueWorkflow(browser) {
     executablePath,
   });
   try {
+    console.log("Running UI auth middleware & login workflow tests...");
+    await authAndLoginWorkflow(browser);
     console.log("Running image workflow tests...");
     await imageSuccess(browser);
     await imageFailure(browser);
@@ -310,6 +364,8 @@ async function dashboardModuleUpgradeQueueWorkflow(browser) {
     await dashboardModuleUpgradeQueueWorkflow(browser);
     console.log("Running mobile responsive and drawer tests...");
     await dashboardResponsiveMobile(browser);
+    console.log("Running logout workflow test...");
+    await logoutWorkflow(browser);
     console.log("ALL browser workflow and UI/UX checks passed successfully!");
   } finally {
     await browser.close();

@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Sign In — Toolcase Gateway</title>
+<link rel="stylesheet" href="/gateway-ui/login.css?v=1">
+<script defer src="/gateway-ui/login.js?v=1"></script>
+</head>
+<body>
+<main class="login-shell">
+  <div class="login-topbar">
+    <div class="login-brand">
+      <span class="login-logo" aria-hidden="true">▦</span>
+      <span class="login-brand-text">Toolcase Gateway</span>
+    </div>
+    <button type="button" class="theme-toggle" id="login-theme-btn" title="Toggle theme" aria-label="Toggle theme">◐</button>
+  </div>
+
+  <section class="login-card" aria-labelledby="login-heading">
+    <div class="login-header">
+      <span class="login-badge" id="login-mode-badge">UI Authentication</span>
+      <h1 id="login-heading">Sign in to Gateway UI</h1>
+      <p class="login-sub" id="login-subtitle">Enter your administrator credentials to access the dashboard, studios, and module UIs.</p>
+    </div>
+
+    <div class="login-alert login-alert-info is-hidden" id="login-setup-banner" role="status">
+      No administrator password is configured yet. Create your initial admin credentials below to lock all gateway UI routes.
+    </div>
+
+    <div class="login-alert login-alert-err is-hidden" id="login-error" role="alert" aria-live="assertive"></div>
+    <div class="login-alert login-alert-ok is-hidden" id="login-success" role="status" aria-live="polite"></div>
+
+    <form id="login-form" method="post" action="/login" novalidate>
+      <input type="hidden" id="login-next" name="next" value="/dashboard">
+
+      <div class="field-group">
+        <label for="login-username">Username</label>
+        <input
+          type="text"
+          id="login-username"
+          name="username"
+          autocomplete="username"
+          required
+          maxlength="64"
+          placeholder="admin"
+        >
+      </div>
+
+      <div class="field-group">
+        <label for="login-password">Password</label>
+        <div class="password-wrap">
+          <input
+            type="password"
+            id="login-password"
+            name="password"
+            autocomplete="current-password"
+            required
+            minlength="8"
+            maxlength="256"
+            placeholder="Enter password"
+          >
+          <button type="button" class="toggle-pw" id="toggle-pw-btn" aria-label="Show password">Show</button>
+        </div>
+      </div>
+
+      <div class="field-group is-hidden" id="confirm-password-group">
+        <label for="login-password-confirm">Confirm Password</label>
+        <input
+          type="password"
+          id="login-password-confirm"
+          autocomplete="new-password"
+          minlength="8"
+          maxlength="256"
+          placeholder="Re-enter password (min 8 characters)"
+        >
+      </div>
+
+      <button type="submit" class="btn-submit" id="login-submit-btn">Sign In</button>
+    </form>
+
+    <div class="login-footer">
+      <span>Protected scope: Gateway UI, Studios, Config &amp; Module UIs.</span>
+      <span class="login-footer-note">API, LLM proxy, and MCP endpoints remain unaffected.</span>
+    </div>
+  </section>
+</main>
+</body>
+</html>

@@ -4,6 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Module UI Configuration — Gateway</title>
+<script defer src="/gateway-ui/auth.js?v=1"></script>
 <style>
   *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
   body {
@@ -60,6 +61,9 @@
   .msg { margin-top: 14px; padding: 10px 14px; border-radius: 8px; font-size: 0.86rem; display: none; }
   .msg-ok { display: block; background: #064e3b; border: 1px solid #059669; color: #ecfdf5; }
   .msg-err { display: block; background: #7f1d1d; border: 1px solid #dc2626; color: #fef2f2; }
+  .u-hidden { display: none !important; }
+  .auth-user-pill { display: inline-flex; align-items: center; padding: 6px 10px; border-radius: 999px; background: #1e2433; border: 1px solid #2e364f; color: #cbd5e1; font-size: 0.8rem; font-weight: 600; }
+  .auth-logout-btn { cursor: pointer; }
   code { background: #0d1017; padding: 2px 6px; border-radius: 4px; color: #38bdf8; font-size: 0.84rem; }
 </style>
 </head>
@@ -75,6 +79,8 @@
       <a class="nav-link" id="view-doc-link" href="#" target="_blank" rel="noopener noreferrer">Docs ↗</a>
       <a class="nav-link" href="/dashboard#provider-settings">← Provider Settings</a>
       <a class="nav-link" href="/dashboard#modules-section">Installed Modules</a>
+      <span id="ui-auth-user" class="auth-user-pill u-hidden"></span>
+      <button type="button" class="nav-link auth-logout-btn u-hidden" id="ui-logout-btn">Sign out</button>
     </div>
   </div>
 

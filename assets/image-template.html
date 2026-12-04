@@ -6,6 +6,7 @@
 <meta name="color-scheme" content="light dark">
 <title>Muse Image Studio — Toolcase Gateway</title>
 <link rel="stylesheet" href="/gateway-ui/studio.css">
+<script defer src="/gateway-ui/auth.js?v=1"></script>
 <style>
 .card-desc {
   font-size: 13px;
@@ -185,6 +186,8 @@ textarea:focus {
     <a href="/dashboard">Gateway Console</a>
     <a href="/video-template">Video Studio</a>
     <a href="/muse-config">HAR Import</a>
+    <span id="ui-auth-user" class="auth-user-pill u-hidden"></span>
+    <button type="button" class="auth-logout-btn u-hidden" id="ui-logout-btn">Sign out</button>
     <button type="button" class="theme-btn" id="theme-toggle" aria-label="Toggle Theme">🌓</button>
   </div>
 </header>
