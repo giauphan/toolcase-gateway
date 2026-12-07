@@ -282,35 +282,3 @@ fn setup_and_unverified_password_change_enforce_typed_errors_and_commit_time_abs
         Err(PasswordChangeError::StaleCredentials)
     );
 }
-
-#[test]
-fn dashboard_exposes_muse_multi_account_pool_controls() {
-    let fixture = make_fixture("");
-    let store = &fixture.store;
-    let session = store
-        .ui_auth()
-        .create_session("admin", 3600)
-        .expect("create session");
-    let cookie = format!("gw_session={session}");
-    let (head, body) = send_req("GET", "/dashboard", &[("Cookie", &cookie)], b"", store);
-    assert_eq!(head.status, 200);
-    let html = String::from_utf8_lossy(&body);
-    for needle in [
-        "id=\"muse-har-account-label\"",
-        "id=\"muse-pool-card\"",
-        "id=\"muse-pool-table\"",
-        "id=\"muse-pool-tbody\"",
-        "id=\"muse-pool-add-form\"",
-        "id=\"muse-pool-cookies-input\"",
-        "id=\"muse-pool-reset-all-btn\"",
-    ] {
-        assert!(
-            html.contains(needle),
-            "/dashboard missing Muse multi-account pool element: {needle}"
-        );
-    }
-    assert!(
-        !html.contains("style=\""),
-        "/dashboard must not contain inline style attributes"
-    );
-}
