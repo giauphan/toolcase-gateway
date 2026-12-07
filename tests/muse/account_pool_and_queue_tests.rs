@@ -151,6 +151,56 @@ fn test_muse_account_pool_round_robin_and_concurrency_cap() {
 }
 
 #[test]
+fn test_muse_account_pool_prefers_idle_account_over_busy_cursor() {
+    let accounts = vec![
+        make_account("acc-a", "A", "hatch_sess=ca"),
+        make_account("acc-b", "B", "hatch_sess=cb"),
+    ];
+    let pool = MuseAccountPool::new(accounts, 3, 120, 300);
+
+    // 1. Acquire acc-a (long-running job, kept active) and acc-b (short job, dropped immediately).
+    let long_a = pool.acquire_next_account(&[]).expect("lease acc-a");
+    assert_eq!(long_a.account_id(), "acc-a");
+    let short_b = pool.acquire_next_account(&[]).expect("lease acc-b");
+    assert_eq!(short_b.account_id(), "acc-b");
+    drop(short_b);
+
+    // Now RR cursor is back at acc-a (in_flight=1), while acc-b is idle (in_flight=0).
+    // Intelligent least-loaded round-robin MUST pick idle acc-b instead of piling onto busy acc-a.
+    let next = pool
+        .acquire_next_account(&[])
+        .expect("should prefer idle acc-b");
+    assert_eq!(next.account_id(), "acc-b");
+
+    drop((long_a, next));
+    assert_eq!(pool.total_in_flight(), 0);
+}
+
+#[test]
+fn test_muse_account_apply_to_config_isolates_ws_url_and_vm_id_per_account() {
+    let mut base = test_config();
+    base.museai_ws_url = "wss://account-1-vm.metaaivm.com/".to_string();
+    base.museai_vm_id = "account-1-vm".to_string();
+
+    // Cookie-only second account must NOT inherit account-1's ws_url or vm_id
+    let mut cookie_only_acc2 = make_account("acc-2", "Account 2", "hatch_sess=c2");
+    cookie_only_acc2.ws_url.clear();
+    cookie_only_acc2.vm_id.clear();
+    let effective2 = cookie_only_acc2.apply_to_config(&base);
+    assert_eq!(effective2.museai_cookie, "hatch_sess=c2");
+    assert_eq!(effective2.museai_ws_url, "");
+    assert_eq!(effective2.museai_vm_id, "");
+
+    // Account with its own explicit ws_url & vm_id keeps its own distinct values
+    let mut explicit_acc3 = make_account("acc-3", "Account 3", "hatch_sess=c3");
+    explicit_acc3.ws_url = "wss://account-3-vm.metaaivm.com/".to_string();
+    explicit_acc3.vm_id = "account-3-vm".to_string();
+    let effective3 = explicit_acc3.apply_to_config(&base);
+    assert_eq!(effective3.museai_ws_url, "wss://account-3-vm.metaaivm.com/");
+    assert_eq!(effective3.museai_vm_id, "account-3-vm");
+}
+
+#[test]
 fn test_muse_account_pool_cooldown_and_failover() {
     let accounts = vec![
         make_account("acc-a", "A", "hatch_sess=ca"),

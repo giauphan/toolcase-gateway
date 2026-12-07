@@ -77,9 +77,9 @@ impl MuseAccount {
             out.museai_base_url = self.base_url.clone();
         }
         out.museai_cookie = self.cookie.clone();
-        if !self.ws_url.is_empty() {
-            out.museai_ws_url = self.ws_url.clone();
-        }
+        // Never inherit another account's WebSocket URL when this account leaves ws_url blank;
+        // session bootstrap will auto-detect this account's own endpoint_url from /api/session.
+        out.museai_ws_url = self.ws_url.clone();
         out.museai_vm_id = self.vm_id.clone();
         out.museai_access_token = self.access_token.clone();
         out.museai_notary_token = self.notary_token.clone();
