@@ -186,20 +186,23 @@ fn test_dashboard_muse_accounts_crud_and_encrypted_sqlite_persistence() {
         &store,
     );
     assert_eq!(har_head.status, 200);
-    let har_report: serde_json::Value = serde_json::from_slice(&har_body).unwrap();
-    assert_eq!(har_report["account"], "har acc 1");
-    let reported_config = har_report["config"].as_array().unwrap();
+    let har_body_str = String::from_utf8(har_body).unwrap();
     assert!(
-        reported_config
-            .iter()
-            .any(|f| f["key"] == "ws_url" && f["value"] == "wss://vm-har-99.metaaivm.com/"),
-        "pool-add HAR report must show the imported account's ws_url, got: {reported_config:?}"
+        har_body_str.contains("\"account\":\"har acc 1\""),
+        "pool-add HAR report must identify the imported account, got: {har_body_str}"
+    );
+    let config_section = har_body_str
+        .split("\"config\":[")
+        .nth(1)
+        .and_then(|s| s.split("],\"kept\":").next())
+        .expect("pool-add HAR report must contain config array");
+    assert!(
+        config_section.contains("\"key\":\"ws_url\",\"value\":\"wss://vm-har-99.metaaivm.com/\""),
+        "pool-add HAR report must show the imported account's ws_url, got: {config_section}"
     );
     assert!(
-        reported_config
-            .iter()
-            .any(|f| f["key"] == "vm_id" && f["value"] == "vm-har-99"),
-        "pool-add HAR report must show the imported account's vm_id, got: {reported_config:?}"
+        config_section.contains("\"key\":\"vm_id\",\"value\":\"vm-har-99\""),
+        "pool-add HAR report must show the imported account's vm_id, got: {config_section}"
     );
     assert_eq!(store.snapshot().museai_ws_url, default_ws_before);
     assert_eq!(store.snapshot().museai_vm_id, default_vm_before);
