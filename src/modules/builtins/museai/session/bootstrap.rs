@@ -179,6 +179,28 @@ fn fetch_hatch_token(
     }
 }
 
+fn can_fallback_on_retryable_session_unavailable(
+    session: &serde_json::Value,
+    bootstrapped: &Config,
+) -> bool {
+    let is_retryable_unavailable = session.get("status").and_then(|v| v.as_str())
+        == Some("unavailable")
+        && session
+            .get("vm_resolution_issue")
+            .and_then(|v| v.get("kind"))
+            .and_then(|v| v.as_str())
+            == Some("retryable");
+    if !is_retryable_unavailable {
+        return false;
+    }
+    let has_valid_vm = !bootstrapped.museai_vm_id.is_empty()
+        && bootstrapped.museai_vm_id != "."
+        && bootstrapped.museai_vm_id != "vm-438";
+    has_valid_vm
+        && !bootstrapped.museai_ws_url.trim().is_empty()
+        && !bootstrapped.museai_access_token.trim().is_empty()
+}
+
 fn fetch_session_metadata(
     base_url: &str,
     cookie: &str,
@@ -194,7 +216,11 @@ fn fetch_session_metadata(
         .get(&session_url)
         .header("Accept", "application/json")
         .header("Origin", base_url)
-        .header("Referer", &format!("{base_url}/"));
+        .header("Referer", &format!("{base_url}/"))
+        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36")
+        .header("sec-fetch-dest", "empty")
+        .header("sec-fetch-mode", "cors")
+        .header("sec-fetch-site", "same-origin");
     if !cookie.is_empty() {
         request = request.header("Cookie", cookie);
     }
@@ -300,7 +326,15 @@ pub fn bootstrap_museai_config(config: &Config) -> io::Result<Config> {
     }
 
     let session = fetch_session_metadata(base_url, &config.museai_cookie, proxy_url)?;
-    validate_muse_session_readiness(&session)?;
+    if let Err(err) = validate_muse_session_readiness(&session) {
+        if can_fallback_on_retryable_session_unavailable(&session, &bootstrapped) {
+            debug_log(
+                "Note: /api/session returned retryable status=unavailable; proceeding with configured VM endpoint and validated tokens",
+            );
+        } else {
+            return Err(err);
+        }
+    }
     apply_muse_session_metadata(&mut bootstrapped, &session);
     if session.get("vm_state").and_then(|v| v.as_str()) != Some("RUNNING")
         && !bootstrapped.museai_vm_id.is_empty()

@@ -253,6 +253,101 @@ fn test_museai_bootstrap_uses_auth_check_and_current_session_shape() {
 }
 
 #[test]
+fn test_museai_bootstrap_falls_back_on_retryable_unavailable_when_vm_configured() {
+    let mock_muse = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = mock_muse.local_addr().unwrap().port();
+
+    let server_thread = std::thread::spawn(move || {
+        // 1. POST /api/hatch/vm/wake
+        let (mut client, _) = mock_muse.accept().unwrap();
+        let req = toolcase_gateway::http::read_request(&mut client).unwrap();
+        assert_eq!(req.path, "/api/hatch/vm/wake");
+        let wake_body = r#"{"status":"wake_requested"}"#;
+        write!(
+            client,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            wake_body.len(),
+            wake_body
+        )
+        .unwrap();
+        drop(client);
+
+        // 2. POST /api/auth/check
+        let (mut client, _) = mock_muse.accept().unwrap();
+        let req = toolcase_gateway::http::read_request(&mut client).unwrap();
+        assert_eq!(req.path, "/api/auth/check");
+        let auth_body = r#"{"ok":true,"access_token":"validated-access-tok"}"#;
+        write!(
+            client,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            auth_body.len(),
+            auth_body
+        )
+        .unwrap();
+        drop(client);
+
+        // 3. POST /api/hatch/token
+        let (mut client, _) = mock_muse.accept().unwrap();
+        let req = toolcase_gateway::http::read_request(&mut client).unwrap();
+        assert_eq!(req.path, "/api/hatch/token");
+        let hatch_body = r#"{"token":"hatch-tok","notary_token":"validated-notary-tok"}"#;
+        write!(
+            client,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            hatch_body.len(),
+            hatch_body
+        )
+        .unwrap();
+        drop(client);
+
+        // 4. GET /api/session -> retryable status=unavailable
+        let (mut client, _) = mock_muse.accept().unwrap();
+        let req = toolcase_gateway::http::read_request(&mut client).unwrap();
+        assert_eq!(req.path, "/api/session");
+        let sess_body = r#"{"status":"unavailable","vm_resolution_issue":{"kind":"retryable"}}"#;
+        write!(
+            client,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            sess_body.len(),
+            sess_body
+        )
+        .unwrap();
+        drop(client);
+
+        // 5. Post-session wake_vm_if_needed (vm_state != RUNNING)
+        let (mut client, _) = mock_muse.accept().unwrap();
+        let req = toolcase_gateway::http::read_request(&mut client).unwrap();
+        assert_eq!(req.path, "/api/hatch/vm/wake");
+        write!(
+            client,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            wake_body.len(),
+            wake_body
+        )
+        .unwrap();
+    });
+
+    let mut config = test_config();
+    config.museai_base_url = format!("http://127.0.0.1:{port}");
+    config.museai_cookie = "hatch_sess=valid".into();
+    config.museai_vm_id = "5519984b-6b65-4014-8929-86b54a86f23c".into();
+    config.museai_ws_url = "wss://5519984b-6b65-4014-8929-86b54a86f23c.metaaivm.com/".into();
+
+    let bootstrapped = toolcase_gateway::museai::bootstrap_museai_config(&config).unwrap();
+    assert_eq!(bootstrapped.museai_access_token, "validated-access-tok");
+    assert_eq!(bootstrapped.museai_notary_token, "validated-notary-tok");
+    assert_eq!(
+        bootstrapped.museai_vm_id,
+        "5519984b-6b65-4014-8929-86b54a86f23c"
+    );
+    assert_eq!(
+        bootstrapped.museai_ws_url,
+        "wss://5519984b-6b65-4014-8929-86b54a86f23c.metaaivm.com/"
+    );
+    server_thread.join().unwrap();
+}
+
+#[test]
 fn test_confidential_vm_message_three_payload() {
     let notary_token = "test_notary_token_12345";
     let payload =
