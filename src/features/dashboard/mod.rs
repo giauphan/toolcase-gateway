@@ -28,7 +28,7 @@ pub use modules::{
 pub use muse::{handle_muse_manual_cleanup, handle_update_muse_config};
 pub use muse_accounts::{
     handle_list_muse_accounts, handle_remove_muse_account, handle_reset_muse_cooldown,
-    handle_toggle_muse_account, handle_upsert_muse_accounts,
+    handle_toggle_muse_account, handle_update_muse_account, handle_upsert_muse_accounts,
 };
 pub use service::{
     handle_add_provider_accounts, handle_dashboard_asset, handle_dashboard_overview,

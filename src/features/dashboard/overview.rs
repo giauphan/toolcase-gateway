@@ -69,6 +69,10 @@ pub fn handle_dashboard_asset(
             "application/javascript; charset=utf-8",
             include_str!("../../../assets/ui/auth.js"),
         ),
+        "/gateway-ui/muse-accounts.js" => (
+            "application/javascript; charset=utf-8",
+            include_str!("../../../assets/ui/muse-accounts.js"),
+        ),
         _ => return Ok(false),
     };
     write!(

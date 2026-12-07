@@ -303,6 +303,135 @@ fn parse_reset_cooldown_target(body: &[u8]) -> Result<Option<String>, String> {
     Ok(Some(s.to_string()))
 }
 
+#[derive(serde::Deserialize)]
+struct UpdateMuseAccountPayload {
+    id: Option<String>,
+    account_id: Option<String>,
+    label: Option<String>,
+    base_url: Option<String>,
+    ws_url: Option<String>,
+    vm_id: Option<String>,
+    cookie: Option<String>,
+    access_token: Option<String>,
+    notary_token: Option<String>,
+    proxy_url: Option<String>,
+    clear_proxy: Option<bool>,
+    enabled: Option<bool>,
+}
+
+pub fn handle_update_muse_account(
+    client: &mut TcpStream,
+    body: &[u8],
+    store: &ConfigStore,
+) -> io::Result<()> {
+    let payload: UpdateMuseAccountPayload = match serde_json::from_slice(body) {
+        Ok(p) => p,
+        Err(err) => {
+            return write_error(client, 400, "Bad Request", &format!("Invalid JSON: {err}"));
+        }
+    };
+    let Some(id) = payload
+        .id
+        .as_deref()
+        .or(payload.account_id.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+    else {
+        return write_error(client, 400, "Bad Request", "missing 'id' field");
+    };
+
+    let Some(mut existing) = store
+        .muse_pool()
+        .accounts()
+        .into_iter()
+        .find(|acc| acc.id == id)
+    else {
+        return write_error(client, 404, "Not Found", "Muse account not found");
+    };
+
+    if let Some(label) = payload
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        existing.label = label.to_string();
+    }
+    if let Some(base_url) = payload
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        existing.base_url = base_url.trim_end_matches('/').to_string();
+    }
+    if let Some(ws_url) = payload.ws_url.as_deref() {
+        existing.ws_url = ws_url.trim().to_string();
+    }
+    if let Some(vm_id) = payload.vm_id.as_deref() {
+        existing.vm_id = vm_id.trim().to_string();
+    }
+    if let Some(cookie) = payload
+        .cookie
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let duplicate_cookie = store
+            .muse_pool()
+            .accounts()
+            .iter()
+            .any(|acc| acc.id != id && acc.cookie == cookie);
+        if duplicate_cookie {
+            return write_error(
+                client,
+                409,
+                "Conflict",
+                "Another Muse account already uses this session cookie",
+            );
+        }
+        existing.cookie = cookie.to_string();
+    }
+    if let Some(token) = payload
+        .access_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        existing.access_token = token.to_string();
+    }
+    if let Some(notary) = payload
+        .notary_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        existing.notary_token = notary.to_string();
+    }
+    if payload.clear_proxy == Some(true) {
+        existing.proxy_url = None;
+    } else if let Some(raw_proxy) = payload
+        .proxy_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Err(err) = crate::providers::museai::transport::validate_proxy_url(raw_proxy) {
+            return write_error(client, 400, "Bad Request", &err.to_string());
+        }
+        existing.proxy_url = Some(raw_proxy.to_string());
+    }
+    if let Some(enabled) = payload.enabled {
+        existing.enabled = enabled;
+    }
+
+    if let Err(err) = store.add_muse_accounts_persisted(vec![existing]) {
+        return write_error(client, 500, "Internal Server Error", &err);
+    }
+    write_json(client, &muse_pool_snapshot_json(store))
+}
+
 pub fn handle_reset_muse_cooldown(
     client: &mut TcpStream,
     body: &[u8],

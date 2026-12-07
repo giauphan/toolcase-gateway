@@ -79,7 +79,12 @@ fn is_protected_ui_api_path(request: &Request, clean_path: &str) -> bool {
 fn is_core_ui_page_path(clean_path: &str) -> bool {
     matches!(
         clean_path,
-        "" | "/" | "/gateway-config/dashboard" | "/dashboard" | "/muse-config" | "/tiktok-config"
+        "" | "/"
+            | "/gateway-config/dashboard"
+            | "/dashboard"
+            | "/muse-config"
+            | "/muse-accounts"
+            | "/tiktok-config"
     ) || clean_path.starts_with("/dashboard/")
         || clean_path == "/video-template"
         || clean_path.starts_with("/video-template/")

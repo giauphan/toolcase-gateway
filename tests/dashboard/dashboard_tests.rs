@@ -98,7 +98,16 @@ fn dashboard_html_structure_and_assets() {
     assert!(combined.contains("/api/v1/dashboard/muse/accounts"));
     assert!(combined.contains("/muse-ai/v1/config/har"));
     assert!(combined.contains("/muse-config"));
+    assert!(combined.contains("/muse-accounts"));
     assert!(!html.contains("style=\""));
+
+    let accounts_html = include_str!("../../assets/muse-accounts.html");
+    let accounts_js = include_str!("../../assets/ui/muse-accounts.js");
+    assert!(accounts_html.contains("Muse Multi-Account Manager"));
+    assert!(accounts_html.contains("/gateway-ui/muse-accounts.js"));
+    assert!(!accounts_html.contains("style=\""));
+    assert!(accounts_js.contains("/api/v1/dashboard/muse/accounts/update"));
+    assert!(accounts_js.contains("/api/v1/dashboard/muse/accounts/remove"));
 }
 
 #[test]

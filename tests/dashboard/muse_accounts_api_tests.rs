@@ -518,3 +518,132 @@ fn test_live_muse_activation_flow_config_har_and_route_dispatch() {
     drop(storage);
     fs::remove_dir_all(tmp_dir).unwrap();
 }
+
+#[test]
+fn muse_accounts_update_endpoint_and_dedicated_page_work() {
+    let tmp_dir = std::env::temp_dir().join(format!("gw_muse_update_{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&tmp_dir).unwrap();
+    let db_path = tmp_dir.join("gateway.db");
+    let env_path = tmp_dir.join(".env");
+    let cfg_path = tmp_dir.join("gateway_config.json");
+    let storage = Arc::new(
+        SqliteStorage::open(DatabaseEngine::Sqlite(db_path), &tmp_dir).expect("open sqlite"),
+    );
+
+    let mut cfg = test_config();
+    cfg.ui_auth_enabled = false;
+    let store = ConfigStore::new_with_limits_config_file_and_storage(
+        cfg,
+        env_path,
+        cfg_path,
+        64,
+        1024 * 1024,
+        storage.clone(),
+    );
+
+    // 1. Dedicated /muse-accounts page and its JS asset are served cleanly
+    let (page_head, page_body) = request_gateway("GET", "/muse-accounts", &[], &store);
+    assert_eq!(page_head.status, 200);
+    let page_html = String::from_utf8(page_body).unwrap();
+    assert!(page_html.contains("Muse Multi-Account Manager"));
+    assert!(page_html.contains("/gateway-ui/muse-accounts.js"));
+
+    let (js_head, js_body) = request_gateway("GET", "/gateway-ui/muse-accounts.js", &[], &store);
+    assert_eq!(js_head.status, 200);
+    assert!(String::from_utf8(js_body)
+        .unwrap()
+        .contains("/api/v1/dashboard/muse/accounts/update"));
+
+    // 2. Add two Muse accounts
+    let add_payload = serde_json::json!({
+        "accounts": [
+            { "label": "acc-alpha", "cookie": "hatch_sess=alpha-secret", "vm_id": "vm-alpha-1", "ws_url": "wss://vm-alpha-1.metaaivm.com/" },
+            { "label": "acc-beta", "cookie": "hatch_sess=beta-secret", "vm_id": "vm-beta-1", "ws_url": "wss://vm-beta-1.metaaivm.com/" }
+        ]
+    });
+    let (add_head, _) = request_gateway(
+        "POST",
+        "/api/v1/dashboard/muse/accounts",
+        &serde_json::to_vec(&add_payload).unwrap(),
+        &store,
+    );
+    assert_eq!(add_head.status, 200);
+
+    let alpha_id = store
+        .muse_pool()
+        .accounts()
+        .into_iter()
+        .find(|a| a.label == "acc-alpha")
+        .expect("alpha account")
+        .id;
+
+    // 3. Edit alpha account metadata while leaving secrets blank -> preserves existing cookie
+    let update_payload = serde_json::json!({
+        "id": alpha_id,
+        "label": "acc-alpha-renamed",
+        "ws_url": "wss://vm-alpha-2.metaaivm.com/",
+        "vm_id": "vm-alpha-2",
+        "cookie": "",
+        "enabled": false
+    });
+    let (upd_head, upd_body) = request_gateway(
+        "POST",
+        "/api/v1/dashboard/muse/accounts/update",
+        &serde_json::to_vec(&update_payload).unwrap(),
+        &store,
+    );
+    assert_eq!(upd_head.status, 200);
+    let upd_text = String::from_utf8(upd_body).unwrap();
+    assert!(upd_text.contains("\"label\":\"acc-alpha-renamed\""));
+    assert!(upd_text.contains("\"ws_url\":\"wss://vm-alpha-2.metaaivm.com/\""));
+    assert!(upd_text.contains("\"vm_id\":\"vm-alpha-2\""));
+
+    let updated = store
+        .muse_pool()
+        .accounts()
+        .into_iter()
+        .find(|a| a.id == alpha_id)
+        .expect("updated alpha account");
+    assert_eq!(updated.label, "acc-alpha-renamed");
+    assert_eq!(updated.cookie, "hatch_sess=alpha-secret");
+    assert!(!updated.enabled);
+
+    // 4. Reject duplicate cookie collision with 409 Conflict
+    let dup_payload = serde_json::json!({
+        "id": alpha_id,
+        "cookie": "hatch_sess=beta-secret"
+    });
+    let (dup_head, _) = request_gateway(
+        "POST",
+        "/api/v1/dashboard/muse/accounts/update",
+        &serde_json::to_vec(&dup_payload).unwrap(),
+        &store,
+    );
+    assert_eq!(dup_head.status, 409);
+
+    // 5. Reject unknown id with 404 Not Found
+    let missing_payload = serde_json::json!({ "id": "does-not-exist", "label": "nope" });
+    let (missing_head, _) = request_gateway(
+        "POST",
+        "/api/v1/dashboard/muse/accounts/update",
+        &serde_json::to_vec(&missing_payload).unwrap(),
+        &store,
+    );
+    assert_eq!(missing_head.status, 404);
+
+    // 6. Auth policy classifies /muse-accounts as a protected page
+    let req = toolcase_gateway::http::Request {
+        method: "GET".to_string(),
+        path: "/muse-accounts".to_string(),
+        headers: Vec::new(),
+        body: Vec::new(),
+    };
+    assert_eq!(
+        toolcase_gateway::features::auth::classify_ui_route(&req, &store, "/muse-accounts"),
+        toolcase_gateway::features::auth::UiRouteKind::ProtectedPage
+    );
+
+    drop(store);
+    drop(storage);
+    fs::remove_dir_all(tmp_dir).unwrap();
+}
