@@ -1,13 +1,14 @@
 use crate::config::Config;
 use crate::providers::museai::noise::MuseNoiseSession;
 use crate::providers::museai::protocol::Header;
+use crate::providers::museai::ws_proxy::{connect_tunnel, ProxiedStream};
 use std::io;
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
 use tungstenite::client::IntoClientRequest;
 use tungstenite::http::HeaderValue;
 use tungstenite::stream::MaybeTlsStream;
-use tungstenite::{connect, Message, WebSocket};
+use tungstenite::{client_tls_with_config, connect, HandshakeError, Message, WebSocket};
 
 const MAX_MUSE_WS_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
@@ -99,9 +100,122 @@ pub fn ureq_agent_for_proxy(url: &str, proxy_url: Option<&str>) -> io::Result<ur
     Ok(ureq::Agent::new_with_config(builder.build()))
 }
 
+enum MuseSocketStream {
+    Direct(Box<WebSocket<MaybeTlsStream<TcpStream>>>),
+    Proxied {
+        socket: Box<WebSocket<MaybeTlsStream<ProxiedStream>>>,
+        tcp: TcpStream,
+    },
+}
+
+impl MuseSocketStream {
+    fn set_read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+        match self {
+            Self::Direct(socket) => match socket.get_mut() {
+                MaybeTlsStream::Plain(tcp) => tcp.set_read_timeout(timeout),
+                MaybeTlsStream::Rustls(tls) => tls.get_mut().set_read_timeout(timeout),
+                _ => Err(io::Error::other("Unsupported Muse TLS transport")),
+            },
+            Self::Proxied { tcp, .. } => tcp.set_read_timeout(timeout),
+        }
+    }
+
+    fn set_deadlines(&mut self, remaining: Duration) -> io::Result<()> {
+        match self {
+            Self::Direct(socket) => {
+                let tcp = match socket.get_mut() {
+                    MaybeTlsStream::Plain(tcp) => tcp,
+                    MaybeTlsStream::Rustls(tls) => tls.get_mut(),
+                    _ => return Err(io::Error::other("Unsupported Muse TLS transport")),
+                };
+                tcp.set_read_timeout(Some(remaining))?;
+                tcp.set_write_timeout(Some(remaining))
+            }
+            Self::Proxied { tcp, .. } => {
+                tcp.set_read_timeout(Some(remaining))?;
+                tcp.set_write_timeout(Some(remaining))
+            }
+        }
+    }
+
+    fn send(&mut self, message: Message) -> io::Result<()> {
+        let res = match self {
+            Self::Direct(socket) => socket.send(message),
+            Self::Proxied { socket, .. } => socket.send(message),
+        };
+        res.map_err(io::Error::other)
+    }
+
+    fn read(&mut self) -> io::Result<Message> {
+        let res = match self {
+            Self::Direct(socket) => socket.read(),
+            Self::Proxied { socket, .. } => socket.read(),
+        };
+        res.map_err(|error| {
+            let kind = match error {
+                tungstenite::Error::Io(error) => error.kind(),
+                _ => io::ErrorKind::Other,
+            };
+            io::Error::new(kind, "Muse WebSocket read failed")
+        })
+    }
+}
+
+fn build_ws_request(
+    url: &str,
+    origin: &str,
+    cookie: &str,
+) -> io::Result<tungstenite::handshake::client::Request> {
+    let mut request = url
+        .into_client_request()
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    let base_headers: &[(&str, &str)] = &[
+        ("Origin", origin),
+        (
+            "User-Agent",
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36",
+        ),
+        ("Accept-Language", "en-US,en;q=0.9"),
+        ("Cache-Control", "no-cache"),
+        ("Pragma", "no-cache"),
+    ];
+    for &(name, val) in base_headers {
+        let hv = HeaderValue::from_str(val)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        request.headers_mut().insert(name, hv);
+    }
+    if !cookie.is_empty() {
+        let hv = HeaderValue::from_str(cookie)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        request.headers_mut().insert("Cookie", hv);
+    }
+    Ok(request)
+}
+
+fn map_ws_connect_error(err: tungstenite::Error) -> io::Error {
+    match err {
+        tungstenite::Error::Http(ref resp)
+            if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 =>
+        {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "Muse WebSocket authentication failed (HTTP {}): cookie or session token expired",
+                    resp.status().as_u16()
+                ),
+            )
+        }
+        tungstenite::Error::Http(ref resp) if resp.status().as_u16() == 502 => io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            "Muse WebSocket connection failed: HTTP error: 502 Bad Gateway (target VM endpoint offline or expired; please verify VM ID and session cookie in settings)",
+        ),
+        other => io::Error::other(format!("Muse WebSocket connection failed: {other}")),
+    }
+}
+
 #[allow(dead_code)]
 pub struct MuseWebSocket {
-    socket: WebSocket<MaybeTlsStream<TcpStream>>,
+    socket: MuseSocketStream,
     deadline: Instant,
 }
 
@@ -113,59 +227,42 @@ pub fn muse_ws_operation_deadline_secs() -> u64 {
 #[allow(dead_code)]
 impl MuseWebSocket {
     pub fn connect(url: &str, origin: &str, cookie: &str) -> io::Result<Self> {
-        let mut request = url
-            .into_client_request()
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-        let base_headers: &[(&str, &str)] = &[
-            ("Origin", origin),
-            (
-                "User-Agent",
-                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36",
-            ),
-            ("Accept-Language", "en-US,en;q=0.9"),
-            ("Cache-Control", "no-cache"),
-            ("Pragma", "no-cache"),
-        ];
-        for &(name, val) in base_headers {
-            let hv = HeaderValue::from_str(val)
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-            request.headers_mut().insert(name, hv);
-        }
-        if !cookie.is_empty() {
-            let hv = HeaderValue::from_str(cookie)
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-            request.headers_mut().insert("Cookie", hv);
-        }
-        let (mut socket, _) = connect(request).map_err(|err| match err {
-            tungstenite::Error::Http(ref resp)
-                if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 =>
-            {
-                io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!(
-                        "Muse WebSocket authentication failed (HTTP {}): cookie or session token expired",
-                        resp.status().as_u16()
+        Self::connect_with_proxy(url, origin, cookie, None)
+    }
+
+    pub fn connect_with_proxy(
+        url: &str,
+        origin: &str,
+        cookie: &str,
+        proxy_url: Option<&str>,
+    ) -> io::Result<Self> {
+        let request = build_ws_request(url, origin, cookie)?;
+        let active_proxy = if is_loopback_url(url) {
+            None
+        } else {
+            proxy_url.map(str::trim).filter(|p| !p.is_empty())
+        };
+
+        let mut socket = if let Some(proxy) = active_proxy {
+            let (tunneled, tcp) = connect_tunnel(url, proxy)?;
+            let (ws, _) =
+                client_tls_with_config(request, tunneled, None, None).map_err(|err| match err {
+                    HandshakeError::Failure(ws_err) => map_ws_connect_error(ws_err),
+                    HandshakeError::Interrupted(_) => io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "Muse WebSocket handshake interrupted",
                     ),
-                )
+                })?;
+            MuseSocketStream::Proxied {
+                socket: Box::new(ws),
+                tcp,
             }
-            tungstenite::Error::Http(ref resp) if resp.status().as_u16() == 502 => {
-                io::Error::new(
-                    io::ErrorKind::ConnectionRefused,
-                    "Muse WebSocket connection failed: HTTP error: 502 Bad Gateway (target VM endpoint offline or expired; please verify VM ID and session cookie in settings)",
-                )
-            }
-            other => io::Error::other(format!("Muse WebSocket connection failed: {other}")),
-        })?;
-        match socket.get_mut() {
-            tungstenite::stream::MaybeTlsStream::Plain(tcp) => {
-                tcp.set_read_timeout(Some(Duration::from_secs(300)))?;
-            }
-            tungstenite::stream::MaybeTlsStream::Rustls(tls) => {
-                tls.get_mut()
-                    .set_read_timeout(Some(Duration::from_secs(300)))?;
-            }
-            _ => {}
-        }
+        } else {
+            let (ws, _) = connect(request).map_err(map_ws_connect_error)?;
+            MuseSocketStream::Direct(Box::new(ws))
+        };
+
+        socket.set_read_timeout(Some(Duration::from_secs(300)))?;
         Ok(Self {
             socket,
             deadline: Instant::now() + Duration::from_secs(MUSE_WS_OPERATION_DEADLINE_SECS),
@@ -180,13 +277,7 @@ impl MuseWebSocket {
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::TimedOut, "Muse operation deadline exceeded")
             })?;
-        let tcp = match self.socket.get_mut() {
-            MaybeTlsStream::Plain(tcp) => tcp,
-            MaybeTlsStream::Rustls(tls) => tls.get_mut(),
-            _ => return Err(io::Error::other("Unsupported Muse TLS transport")),
-        };
-        tcp.set_read_timeout(Some(remaining))?;
-        tcp.set_write_timeout(Some(remaining))
+        self.socket.set_deadlines(remaining)
     }
 
     pub fn send_binary(&mut self, message: &[u8]) -> io::Result<()> {
@@ -202,21 +293,13 @@ impl MuseWebSocket {
                 "Muse.ai WebSocket frame too large",
             ));
         }
-        self.socket
-            .send(Message::Binary(message.to_vec()))
-            .map_err(io::Error::other)
+        self.socket.send(Message::Binary(message.to_vec()))
     }
 
     pub fn read_binary(&mut self) -> io::Result<Vec<u8>> {
         loop {
             self.apply_deadline()?;
-            match self.socket.read().map_err(|error| {
-                let kind = match error {
-                    tungstenite::Error::Io(error) => error.kind(),
-                    _ => io::ErrorKind::Other,
-                };
-                io::Error::new(kind, "Muse WebSocket read failed")
-            })? {
+            match self.socket.read()? {
                 Message::Binary(message) if message.len() <= MAX_MUSE_WS_FRAME_BYTES => {
                     return Ok(message)
                 }
@@ -232,10 +315,7 @@ impl MuseWebSocket {
                         "Muse.ai WebSocket closed",
                     ));
                 }
-                Message::Ping(payload) => self
-                    .socket
-                    .send(Message::Pong(payload))
-                    .map_err(io::Error::other)?,
+                Message::Ping(payload) => self.socket.send(Message::Pong(payload))?,
                 Message::Text(_) | Message::Pong(_) | Message::Frame(_) => {}
             }
         }
@@ -343,9 +423,12 @@ pub fn send_museai_request(
     }
 
     let is_auth_check = url.ends_with("/api/auth/check") && method.eq_ignore_ascii_case("post");
+    let proxy_opt =
+        (!config.museai_proxy_url.trim().is_empty()).then_some(config.museai_proxy_url.as_str());
+    let agent = ureq_agent_for_proxy(url, proxy_opt)?;
 
     let response_res = if method.eq_ignore_ascii_case("get") {
-        let mut b = ureq_agent_for(url)
+        let mut b = agent
             .get(url)
             .header("Accept", "application/json")
             .header("Origin", base)
@@ -365,7 +448,7 @@ pub fn send_museai_request(
         }
         b.call()
     } else {
-        let mut b = ureq_agent_for(url)
+        let mut b = agent
             .post(url)
             .header("Accept", "application/json")
             .header("Origin", base)

@@ -38,15 +38,20 @@ fn init_remote_cvm_session(
             }
         };
 
-    let mut socket =
-        match crate::providers::museai::transport::MuseWebSocket::connect(&ws_url, base_origin, "")
-        {
-            Ok(s) => s,
-            Err(e) => {
-                debug_log(&format!("Failed to connect to CVM WebSocket: {e}"));
-                return Ok(None);
-            }
-        };
+    let proxy_opt = (!bootstrapped.museai_proxy_url.trim().is_empty())
+        .then_some(bootstrapped.museai_proxy_url.as_str());
+    let mut socket = match crate::providers::museai::transport::MuseWebSocket::connect_with_proxy(
+        &ws_url,
+        base_origin,
+        "",
+        proxy_opt,
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            debug_log(&format!("Failed to connect to CVM WebSocket: {e}"));
+            return Ok(None);
+        }
+    };
 
     let mut session = match crate::providers::museai::noise::MuseNoiseSession::new_initiator(
         crate::providers::museai::noise::NOISE_PATTERN_XX,

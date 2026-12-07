@@ -98,8 +98,14 @@ pub fn delete_cvm_session_over_noise(thread_id: &str, config: &Config) -> io::Re
     let req_id = uuid::Uuid::new_v4().to_string();
     let ws_url = crate::providers::museai::session::build_museai_ws_url(&bootstrapped, &req_id)?;
 
-    let mut socket =
-        crate::providers::museai::transport::MuseWebSocket::connect(&ws_url, base_origin, "")?;
+    let proxy_opt = (!bootstrapped.museai_proxy_url.trim().is_empty())
+        .then_some(bootstrapped.museai_proxy_url.as_str());
+    let mut socket = crate::providers::museai::transport::MuseWebSocket::connect_with_proxy(
+        &ws_url,
+        base_origin,
+        "",
+        proxy_opt,
+    )?;
     let mut session = crate::providers::museai::noise::MuseNoiseSession::new_initiator(
         crate::providers::museai::noise::NOISE_PATTERN_XX,
         None,
