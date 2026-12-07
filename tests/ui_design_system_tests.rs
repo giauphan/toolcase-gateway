@@ -285,7 +285,7 @@ fn setup_and_unverified_password_change_enforce_typed_errors_and_commit_time_abs
 
 #[test]
 fn dashboard_exposes_muse_multi_account_pool_controls() {
-    let fixture = make_fixture("DesignSystemPass123!");
+    let fixture = make_fixture("");
     let store = &fixture.store;
     let session = store
         .ui_auth()
