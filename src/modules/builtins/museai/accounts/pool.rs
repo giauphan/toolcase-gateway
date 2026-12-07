@@ -231,7 +231,7 @@ impl MuseAccountPool {
         self.healthy_account_count().saturating_mul(max_per)
     }
 
-    /// Acquires the next available healthy account using round-robin rotation.
+    /// Acquires the least-loaded healthy account, breaking ties by round-robin rotation.
     pub fn acquire_next_account(&self, exclude_ids: &[&str]) -> Option<MuseAccountLease> {
         let max_per = self.max_concurrent_per_account();
         let now = Instant::now();
@@ -240,35 +240,39 @@ impl MuseAccountPool {
         if len == 0 {
             return None;
         }
-        let start = self.state.counter.fetch_add(1, Ordering::Relaxed) % len;
-        for step in 0..len {
-            let idx = (start + step) % len;
-            let entry = &mut guard[idx];
-            if !entry.account.enabled || !entry.account.has_credentials() {
-                continue;
-            }
-            if exclude_ids.contains(&entry.account.id.as_str()) {
-                continue;
-            }
+        for entry in guard.iter_mut() {
             if let Some(until) = entry.cooldown_until {
-                if until > now {
-                    continue;
+                if until <= now {
+                    entry.cooldown_until = None;
                 }
-                entry.cooldown_until = None;
             }
-            if entry.in_flight >= max_per {
-                continue;
-            }
-            entry.in_flight += 1;
-            return Some(MuseAccountLease {
-                account: entry.account.clone(),
-                generation: entry.generation,
-                session_generation: entry.session_generation,
-                cached_session: entry.cached_session.clone(),
-                state: Arc::clone(&self.state),
-            });
         }
-        None
+        let start = self.state.counter.fetch_add(1, Ordering::Relaxed) % len;
+        let selected_idx = super::selector::select_least_loaded_round_robin(
+            len,
+            start,
+            max_per,
+            exclude_ids,
+            |idx| {
+                let entry = &guard[idx];
+                super::selector::AccountCandidate {
+                    id: entry.account.id.as_str(),
+                    enabled: entry.account.enabled,
+                    has_credentials: entry.account.has_credentials(),
+                    on_cooldown: entry.cooldown_until.is_some_and(|until| until > now),
+                    in_flight: entry.in_flight,
+                }
+            },
+        )?;
+        let entry = &mut guard[selected_idx];
+        entry.in_flight += 1;
+        Some(MuseAccountLease {
+            account: entry.account.clone(),
+            generation: entry.generation,
+            session_generation: entry.session_generation,
+            cached_session: entry.cached_session.clone(),
+            state: Arc::clone(&self.state),
+        })
     }
 
     /// Acquires a specific account (used for `reply_thread_id` CVM affinity).
