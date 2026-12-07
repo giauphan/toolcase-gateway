@@ -88,8 +88,17 @@ fn dashboard_html_structure_and_assets() {
     assert!(combined.contains("/api/v1/dashboard/muse-config"));
     assert!(combined.contains("DevTools HAR / Cookie Import"));
     assert!(combined.contains("muse-har-file"));
+    assert!(combined.contains("muse-har-account-label"));
+    assert!(combined.contains("muse-pool-card"));
+    assert!(combined.contains("muse-pool-table"));
+    assert!(combined.contains("muse-pool-tbody"));
+    assert!(combined.contains("muse-pool-add-form"));
+    assert!(combined.contains("muse-pool-cookies-input"));
+    assert!(combined.contains("muse-pool-reset-all-btn"));
+    assert!(combined.contains("/api/v1/dashboard/muse/accounts"));
     assert!(combined.contains("/muse-ai/v1/config/har"));
     assert!(combined.contains("/muse-config"));
+    assert!(!html.contains("style=\""));
 }
 
 #[test]

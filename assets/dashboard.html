@@ -579,7 +579,11 @@
                 <h3>DevTools HAR / Cookie Import</h3>
                 <span class="tag">Auto-Config</span>
               </div>
-              <p class="card-sub">Import a DevTools HAR capture (muse-ai.har) or exported session cookies (cookie.txt) to automatically configure WebSocket URL, Access Token, and Session Cookie.</p>
+              <p class="card-sub">Import a DevTools HAR capture (muse-ai.har) or exported session cookies (cookie.txt). Leave Pool Account Label blank to update the default account, or enter a label to add a pooled round-robin account.</p>
+              <div class="field-group formgroup">
+                <label for="muse-har-account-label">Optional Pool Account Label (for multi-account HAR import)</label>
+                <input type="text" id="muse-har-account-label" placeholder="Leave blank for default account, or enter e.g. muse-acc-2">
+              </div>
               <div class="form-actions">
                 <label class="btn primary" for="muse-har-file">
                   Choose HAR / Cookie File
@@ -589,6 +593,45 @@
               </div>
               <div class="ok-box is-hidden" id="muse-har-ok-msg"></div>
               <div class="err-box is-hidden" id="muse-har-err-msg"></div>
+            </div>
+
+            <div class="card padding" id="muse-pool-card">
+              <div class="card-header">
+                <h3>Muse Multi-Account Pool (Round-Robin)</h3>
+                <span class="tag ok" id="muse-pool-count-badge">0 accounts</span>
+              </div>
+              <p class="card-sub">Add multiple Muse AI session cookies (one per line) to distribute chat, image, and video generation across accounts with automatic cooldown failover.</p>
+              <div class="tablewrap table-wrap ui-section-table">
+                <table id="muse-pool-table">
+                  <thead>
+                    <tr>
+                      <th>Label</th>
+                      <th>VM ID</th>
+                      <th>Status</th>
+                      <th>Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody id="muse-pool-tbody">
+                    <tr><td colspan="4" class="empty-hint">No Muse accounts in pool yet. Add cookies below or import a labelled HAR above.</td></tr>
+                  </tbody>
+                </table>
+              </div>
+              <form id="muse-pool-add-form">
+                <div class="field-group formgroup">
+                  <label for="muse-pool-label-input">Account Label Prefix (optional)</label>
+                  <input type="text" id="muse-pool-label-input" placeholder="e.g. muse-team (auto-numbered if multiple lines)">
+                </div>
+                <div class="field-group formgroup">
+                  <label for="muse-pool-cookies-input">Muse Session Cookies (one account per line — optional label:cookie)</label>
+                  <textarea id="muse-pool-cookies-input" rows="3" placeholder="acc-1:datr=...; hatch_sess=...&#10;acc-2:datr=...; hatch_sess=..."></textarea>
+                </div>
+                <div class="btns">
+                  <button id="muse-pool-add-btn" type="submit" class="btn primary btn-primary">Add Muse Accounts</button>
+                  <button id="muse-pool-reset-all-btn" type="button" class="btn secondary">Reset All Cooldowns</button>
+                </div>
+                <div class="ok-box is-hidden" id="muse-pool-ok-msg"></div>
+                <div class="err-box is-hidden" id="muse-pool-err-msg"></div>
+              </form>
             </div>
             <form id="muse-form">
               <div class="grid-2 formgrid">
@@ -728,7 +771,7 @@
             <h2><span>Jev AI Provider Multi-Account Pool</span></h2>
             <span class="tag ok" id="accounts-count-badge">0 accounts</span>
           </div>
-          <p class="card-sub">Multi-account failover pool for Jev AI Decision engine and OpenRouter browser session integration.</p>
+          <p class="card-sub">Multi-account failover and round-robin pool for Muse AI, Jev AI, and OpenRouter browser session integration.</p>
 
           <div class="tablewrap table-wrap ui-section-table">
             <table id="accounts-table">
