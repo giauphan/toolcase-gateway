@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="Manage multiple Muse AI round-robin accounts: add, edit, import HAR, enable/disable, reset cooldowns, and delete.">
+<title>Muse Accounts — Multi-Account Pool Manager — Toolcase Gateway</title>
+<link rel="icon" type="image/svg+xml" href="/gateway-ui/favicon.svg">
+<link rel="stylesheet" href="/gateway-ui/tokens.css">
+<link rel="stylesheet" href="/gateway-ui/dashboard.css">
+<link rel="stylesheet" href="/gateway-ui/studio.css">
+</head>
+<body>
+<a class="ui-skip-link" href="#main-content">Skip to main content</a>
+
+<header class="studio-header">
+  <div class="studio-header-left">
+    <a href="/dashboard" class="studio-brand" aria-label="Toolcase Gateway Console">
+      <span class="studio-brand-mark" aria-hidden="true">TG</span>
+      <span class="studio-brand-name">Toolcase Gateway</span>
+    </a>
+    <nav class="studio-breadcrumb" aria-label="Breadcrumb">
+      <span class="sep" aria-hidden="true">/</span>
+      <a href="/dashboard">Console</a>
+      <span class="sep" aria-hidden="true">/</span>
+      <span class="breadcrumb-current">Muse Accounts</span>
+    </nav>
+  </div>
+  <nav class="studio-nav" aria-label="Studio navigation">
+    <a href="/dashboard">Dashboard</a>
+    <a href="/muse-accounts" class="active" aria-current="page">Muse Accounts</a>
+    <a href="/muse-config">HAR Import</a>
+    <a href="/image-template">Image Studio</a>
+    <a href="/video-template">Video Studio</a>
+    <button type="button" class="ui-theme-toggle" id="theme-toggle" aria-label="Toggle color theme" title="Toggle light / dark theme">
+      <svg class="icon-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path></svg>
+      <svg class="icon-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path></svg>
+    </button>
+    <a href="/logout" class="studio-nav-signout">Sign Out</a>
+  </nav>
+</header>
+
+<main class="wrap studio-main" id="main-content">
+  <div class="studio-hero">
+    <h1 class="ui-hero-title">Muse Multi-Account Manager <span class="badge-studio">Pool</span></h1>
+    <p>Add, edit, import HARs, toggle, reset cooldowns, and remove Muse AI accounts sharing round-robin traffic across chat, image, and video endpoints.</p>
+  </div>
+
+  <section class="kpis" aria-label="Muse pool metrics">
+    <div class="kpi">
+      <div class="kpi-label">Total Accounts</div>
+      <div class="kpi-value" id="kpi-total">0</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Healthy</div>
+      <div class="kpi-value" id="kpi-healthy">0</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">On Cooldown</div>
+      <div class="kpi-value" id="kpi-cooldown">0</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">In-Flight / Capacity</div>
+      <div class="kpi-value" id="kpi-capacity">0 / 0</div>
+    </div>
+  </section>
+
+  <section class="card padding" aria-labelledby="hdr-pool-list">
+    <div class="card-header">
+      <h2 id="hdr-pool-list">1. Registered Muse Accounts</h2>
+      <div class="btns">
+        <button type="button" class="btn secondary" id="btn-refresh">Refresh</button>
+        <button type="button" class="btn secondary" id="btn-reset-all">Reset All Cooldowns</button>
+      </div>
+    </div>
+    <div class="ok-box is-hidden" id="list-ok-msg" role="status"></div>
+    <div class="err-box is-hidden" id="list-err-msg" role="alert"></div>
+    <div class="tablewrap table-wrap ui-section-table">
+      <table id="accounts-table">
+        <thead>
+          <tr>
+            <th>Label &amp; ID</th>
+            <th>VM ID &amp; WebSocket</th>
+            <th>Credentials</th>
+            <th>Status</th>
+            <th>Actions</th>
+          </tr>
+        </thead>
+        <tbody id="accounts-tbody">
+          <tr><td colspan="5" class="empty-hint">Loading Muse accounts…</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="card padding" aria-labelledby="hdr-account-editor">
+    <div class="card-header">
+      <h2 id="hdr-account-editor">2. Add or Edit Muse Account</h2>
+      <span class="tag" id="editor-mode-badge">Add New</span>
+    </div>
+    <p class="card-sub" id="editor-sub">Create a new pooled Muse account, or click Edit on any row above to update its fields. Leave secret fields blank when editing to preserve existing credentials.</p>
+    <form id="account-editor-form">
+      <input type="hidden" id="edit-account-id" value="">
+      <div class="grid-2 formgrid">
+        <div class="field-group formgroup">
+          <label for="acc-label">Account Label</label>
+          <input type="text" id="acc-label" placeholder="e.g. muse-prod-1" required>
+        </div>
+        <div class="field-group formgroup">
+          <label for="acc-base-url">Muse Base URL</label>
+          <input type="text" id="acc-base-url" placeholder="https://muse.ai" value="https://muse.ai">
+        </div>
+      </div>
+      <div class="grid-2 formgrid">
+        <div class="field-group formgroup">
+          <label for="acc-ws-url">WebSocket URL (optional)</label>
+          <input type="text" id="acc-ws-url" placeholder="wss://<vm-uuid>.metaaivm.com/">
+        </div>
+        <div class="field-group formgroup">
+          <label for="acc-vm-id">Target VM Identifier (optional)</label>
+          <input type="text" id="acc-vm-id" placeholder="Auto-detected if blank">
+        </div>
+      </div>
+      <div class="grid-2 formgrid">
+        <div class="field-group formgroup">
+          <label for="acc-cookie">Session Cookie</label>
+          <input type="password" id="acc-cookie" autocomplete="off" placeholder="Required for new cookie account (leave blank to keep when editing)">
+        </div>
+        <div class="field-group formgroup">
+          <label for="acc-access-token">Access Token (optional)</label>
+          <input type="password" id="acc-access-token" autocomplete="off" placeholder="Optional bearer / auth token">
+        </div>
+      </div>
+      <div class="grid-2 formgrid">
+        <div class="field-group formgroup">
+          <label for="acc-notary-token">Notary Token (optional)</label>
+          <input type="password" id="acc-notary-token" autocomplete="off" placeholder="Optional notary token">
+        </div>
+        <div class="field-group formgroup">
+          <label for="acc-proxy-url">Per-Account Proxy URL (optional)</label>
+          <input type="text" id="acc-proxy-url" placeholder="http://user:pass@proxy:8080">
+        </div>
+      </div>
+      <div class="grid-2 formgrid">
+        <div class="field-group formgroup">
+          <label for="acc-enabled">
+            <input type="checkbox" id="acc-enabled" checked>
+            Account Enabled (active in round-robin pool)
+          </label>
+        </div>
+        <div class="field-group formgroup is-hidden" id="clear-proxy-wrap">
+          <label for="acc-clear-proxy">
+            <input type="checkbox" id="acc-clear-proxy">
+            Remove existing per-account proxy URL
+          </label>
+        </div>
+      </div>
+      <div class="btns">
+        <button type="submit" class="btn primary btn-primary" id="btn-save-account">Add Account</button>
+        <button type="button" class="btn secondary is-hidden" id="btn-cancel-edit">Cancel Edit</button>
+      </div>
+      <div class="ok-box is-hidden" id="editor-ok-msg" role="status"></div>
+      <div class="err-box is-hidden" id="editor-err-msg" role="alert"></div>
+    </form>
+  </section>
+
+  <section class="grid-2 formgrid" aria-label="Quick import tools">
+    <div class="card padding">
+      <div class="card-header">
+        <h3>3. Import HAR into Pool</h3>
+        <span class="tag">Auto-Extract</span>
+      </div>
+      <p class="card-sub">Export with <strong>Save all as HAR (with sensitive data)</strong> so cookies, WebSocket URL, VM ID, and access token are imported together.</p>
+      <div class="field-group formgroup">
+        <label for="har-pool-label">Pool Account Label</label>
+        <input type="text" id="har-pool-label" placeholder="e.g. muse-har-2">
+      </div>
+      <div class="form-actions">
+        <label class="btn primary" for="har-pool-file">
+          Choose HAR / Cookie File
+          <input type="file" id="har-pool-file" class="is-hidden" accept=".har,.json,.txt">
+        </label>
+      </div>
+      <div class="ok-box is-hidden" id="har-ok-msg" role="status"></div>
+      <div class="err-box is-hidden" id="har-err-msg" role="alert"></div>
+    </div>
+
+    <div class="card padding">
+      <div class="card-header">
+        <h3>4. Bulk Add Session Cookies</h3>
+        <span class="tag">Multi-Line</span>
+      </div>
+      <p class="card-sub">Paste multiple Muse session cookies, one account per line (optional <code>label:cookie</code> prefix).</p>
+      <form id="bulk-cookie-form">
+        <div class="field-group formgroup">
+          <label for="bulk-label-prefix">Label Prefix (optional)</label>
+          <input type="text" id="bulk-label-prefix" placeholder="e.g. team-muse">
+        </div>
+        <div class="field-group formgroup">
+          <label for="bulk-cookies">Session Cookies (one per line)</label>
+          <textarea id="bulk-cookies" rows="3" placeholder="acc-1:datr=...; hatch_sess=...&#10;acc-2:datr=...; hatch_sess=..."></textarea>
+        </div>
+        <div class="btns">
+          <button type="submit" class="btn primary btn-primary" id="btn-bulk-add">Add Bulk Accounts</button>
+        </div>
+        <div class="ok-box is-hidden" id="bulk-ok-msg" role="status"></div>
+        <div class="err-box is-hidden" id="bulk-err-msg" role="alert"></div>
+      </form>
+    </div>
+  </section>
+
+  <footer class="studio-footer">
+    <span>Toolcase Gateway · Muse Multi-Account Pool</span>
+    <a href="/dashboard">Back to Gateway Console</a>
+  </footer>
+</main>
+
+<script src="/gateway-ui/studio.js?v=2"></script>
+<script src="/gateway-ui/muse-accounts.js?v=1"></script>
+</body>
+</html>

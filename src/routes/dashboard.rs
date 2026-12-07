@@ -128,6 +128,11 @@ pub fn dispatch_dashboard_route(
                 crate::features::dashboard::handle_remove_muse_account(c, b, store)
             })
         }
+        "/api/v1/dashboard/muse/accounts/update" => {
+            handle_post(client, request, "dashboard muse accounts/update", |c, b| {
+                crate::features::dashboard::handle_update_muse_account(c, b, store)
+            })
+        }
         "/api/v1/dashboard/muse/accounts/toggle" => {
             handle_post(client, request, "dashboard muse accounts/toggle", |c, b| {
                 crate::features::dashboard::handle_toggle_muse_account(c, b, store)
@@ -439,6 +444,20 @@ pub fn dispatch_muse_config_route(
                     405,
                     "Method Not Allowed",
                     "muse config only supports GET",
+                )?;
+                Ok(Some(405))
+            }
+        }
+        "/muse-accounts" => {
+            if request.method.eq_ignore_ascii_case("get") {
+                crate::video_template::handle_muse_accounts_page(client)?;
+                Ok(Some(200))
+            } else {
+                write_error(
+                    client,
+                    405,
+                    "Method Not Allowed",
+                    "muse accounts page only supports GET",
                 )?;
                 Ok(Some(405))
             }
