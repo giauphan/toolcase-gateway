@@ -127,8 +127,18 @@
   const museOkMsg = byId("muse-ok-msg");
   const museErrMsg = byId("muse-err-msg");
   const museHarFile = byId("muse-har-file");
+  const museHarAccountLabel = byId("muse-har-account-label");
   const museHarOkMsg = byId("muse-har-ok-msg");
   const museHarErrMsg = byId("muse-har-err-msg");
+  const musePoolCountBadge = byId("muse-pool-count-badge");
+  const musePoolTbody = byId("muse-pool-tbody");
+  const musePoolAddForm = byId("muse-pool-add-form");
+  const musePoolLabelInput = byId("muse-pool-label-input");
+  const musePoolCookiesInput = byId("muse-pool-cookies-input");
+  const musePoolAddBtn = byId("muse-pool-add-btn");
+  const musePoolResetAllBtn = byId("muse-pool-reset-all-btn");
+  const musePoolOkMsg = byId("muse-pool-ok-msg");
+  const musePoolErrMsg = byId("muse-pool-err-msg");
 
   // Accounts Form & Table
   const tableBody = byId("accounts-tbody");
@@ -2147,6 +2157,48 @@
     }
   }
 
+  function formatMuseAccountStatus(acc) {
+    let base = acc.enabled ? "Active" : "Disabled";
+    if (acc.on_cooldown) {
+      base = "Cooldown (" + acc.cooldown_remaining_secs + "s)";
+    }
+    if (acc.in_flight > 0) {
+      return base + " · " + acc.in_flight + " running";
+    }
+    return base;
+  }
+
+  function renderMusePoolTable(muse) {
+    const accounts = (muse && muse.accounts) || [];
+    if (musePoolCountBadge) {
+      const suffix = accounts.length === 1 ? " account" : " accounts";
+      musePoolCountBadge.textContent = accounts.length + suffix;
+    }
+    if (!musePoolTbody) return;
+    if (!accounts.length) {
+      musePoolTbody.innerHTML = "<tr><td colspan=\"4\" class=\"empty-hint\">No Muse accounts in pool yet. Add cookies below or import a labelled HAR above.</td></tr>";
+      return;
+    }
+    musePoolTbody.innerHTML = accounts.map(function(acc) {
+      const id = escapeHtml(acc.id || "");
+      const label = escapeHtml(acc.label || acc.id || "default");
+      const vm = escapeHtml(acc.vm_id || "auto-vm");
+      const statusText = escapeHtml(formatMuseAccountStatus(acc));
+      const toggleLabel = acc.enabled ? "Disable" : "Enable";
+      const nextEnabled = acc.enabled ? "false" : "true";
+      return "<tr>" +
+        "<td><strong>" + label + "</strong></td>" +
+        "<td><code>" + vm + "</code></td>" +
+        "<td><span class=\"pill gray\">" + statusText + "</span></td>" +
+        "<td>" +
+          "<button type=\"button\" class=\"btn secondary\" data-muse-action=\"toggle\" data-account-id=\"" + id + "\" data-next-enabled=\"" + nextEnabled + "\">" + toggleLabel + "</button> " +
+          "<button type=\"button\" class=\"btn secondary\" data-muse-action=\"reset\" data-account-id=\"" + id + "\">Reset</button> " +
+          "<button type=\"button\" class=\"btn secondary\" data-muse-action=\"remove\" data-account-id=\"" + id + "\">Remove</button>" +
+        "</td>" +
+      "</tr>";
+    }).join("");
+  }
+
   // Load Overview Data
   function loadOverview() {
     fetch("/api/v1/dashboard/overview")
@@ -2161,6 +2213,7 @@
         updateOverviewCards(config, providers);
         populateProviderConfigForms(config, providers);
         renderOverviewAccountsTable(providers);
+        renderMusePoolTable(providers.museai || {});
 
         // Modules & Catalog
         allModules = data.modules || [];
@@ -2335,8 +2388,13 @@
         setMessageVisible(museHarErrMsg, false);
         showToast("Parsing capture file: " + file.name + "...", false);
 
+        const poolLabel = museHarAccountLabel ? museHarAccountLabel.value.trim() : "";
+        const harUrl = poolLabel
+          ? ("/muse-ai/v1/config/har?account=" + encodeURIComponent(poolLabel))
+          : "/muse-ai/v1/config/har";
+
         file.text().then(function(text) {
-          return fetch("/muse-ai/v1/config/har", {
+          return fetch(harUrl, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: text,
@@ -2354,21 +2412,32 @@
             showToast("Import failed: " + err, true);
             return;
           }
-          const configFields = res.data.config || res.data.applied || [];
-          configFields.forEach(function(item) {
-            if (!item || item.masked) return;
-            if (item.key === "base_url") setValue(cfgMuseBase, item.value || "");
-            if (item.key === "ws_url") setValue(cfgMuseWs, item.value || "");
-            if (item.key === "vm_id") setValue(cfgMuseVmid, item.value || "");
-          });
+          if (!poolLabel) {
+            const configFields = res.data.config || res.data.applied || [];
+            configFields.forEach(function(item) {
+              if (!item || item.masked) return;
+              if (item.key === "base_url") setValue(cfgMuseBase, item.value || "");
+              if (item.key === "ws_url") setValue(cfgMuseWs, item.value || "");
+              if (item.key === "vm_id") setValue(cfgMuseVmid, item.value || "");
+            });
+          } else if (museHarAccountLabel) {
+            museHarAccountLabel.value = "";
+          }
           const appliedKeys = (res.data.applied || []).map(function(item) { return item.key; }).join(", ");
-          const msg = "Configuration applied successfully (" + (res.data.applied ? res.data.applied.length : 0) + " fields): " + (appliedKeys || "live configuration updated.");
+          const targetDesc = res.data.account
+            ? ("Added pool account \"" + res.data.account + "\"")
+            : "Configuration applied successfully";
+          const msg = targetDesc + " (" + (res.data.applied ? res.data.applied.length : 0) + " fields): " + (appliedKeys || "live configuration updated.");
           if (museHarOkMsg) {
             museHarOkMsg.textContent = msg;
             setMessageVisible(museHarOkMsg, true);
           }
-          showToast("Configuration imported and saved!", false);
-          loadOverview();
+          showToast(res.data.account ? ("Added pool account: " + res.data.account) : "Configuration imported and saved!", false);
+          if (poolLabel) {
+            refreshAccountPoolDisplays(null);
+          } else {
+            loadOverview();
+          }
         }).catch(function(err) {
           museHarFile.value = "";
           if (museHarErrMsg) {
@@ -2377,6 +2446,133 @@
           }
           showToast("Error reading HAR: " + err.message, true);
         });
+      });
+    }
+  }
+
+  function refreshAccountPoolDisplays(museSnapshot) {
+    if (museSnapshot && Array.isArray(museSnapshot.accounts)) {
+      renderMusePoolTable(museSnapshot);
+    }
+    fetch("/api/v1/dashboard/overview")
+      .then(function(res) { return res.json(); })
+      .then(function(data) {
+        const config = data.config || {};
+        const providers = data.providers || {};
+        updateOverviewCards(config, providers);
+        renderOverviewAccountsTable(providers);
+        renderMusePoolTable(providers.museai || {});
+      })
+      .catch(function() { /* keep optimistic pool table rendered above */ });
+  }
+
+  function runMusePoolAction(endpoint, payload, successMsg) {
+    setMessageVisible(musePoolOkMsg, false);
+    setMessageVisible(musePoolErrMsg, false);
+    postJson(endpoint, payload)
+      .then(function(result) {
+        if (!result.ok) {
+          const err = (result.json && (result.json.message || (result.json.error && result.json.error.message))) || ("Request failed (HTTP " + result.status + ")");
+          if (musePoolErrMsg) {
+            musePoolErrMsg.textContent = err;
+            setMessageVisible(musePoolErrMsg, true);
+          }
+          showToast(err, true);
+          return;
+        }
+        if (musePoolOkMsg) {
+          musePoolOkMsg.textContent = successMsg;
+          setMessageVisible(musePoolOkMsg, true);
+        }
+        refreshAccountPoolDisplays(result.json);
+      })
+      .catch(function(err) {
+        if (musePoolErrMsg) {
+          musePoolErrMsg.textContent = "Network error: " + err.message;
+          setMessageVisible(musePoolErrMsg, true);
+        }
+      });
+  }
+
+  function initMusePoolControls() {
+    if (musePoolAddForm) {
+      musePoolAddForm.addEventListener("submit", function(ev) {
+        ev.preventDefault();
+        setMessageVisible(musePoolOkMsg, false);
+        setMessageVisible(musePoolErrMsg, false);
+        const raw = musePoolCookiesInput ? musePoolCookiesInput.value.trim() : "";
+        const lines = raw.split(/[\r\n]+/).map(function(s) { return s.trim(); }).filter(Boolean);
+        if (!lines.length) {
+          if (musePoolErrMsg) {
+            musePoolErrMsg.textContent = "Enter at least one Muse session cookie (one per line).";
+            setMessageVisible(musePoolErrMsg, true);
+          }
+          return;
+        }
+        if (musePoolAddBtn) {
+          musePoolAddBtn.disabled = true;
+          musePoolAddBtn.textContent = "Adding...";
+        }
+        const labelPrefix = musePoolLabelInput ? musePoolLabelInput.value.trim() : "";
+        postJson("/api/v1/dashboard/muse/accounts", {
+          accounts: lines,
+          label: labelPrefix || undefined,
+        })
+          .then(function(result) {
+            if (musePoolAddBtn) {
+              musePoolAddBtn.disabled = false;
+              musePoolAddBtn.textContent = "Add Muse Accounts";
+            }
+            if (!result.ok) {
+              const err = (result.json && result.json.message) || ("Error adding Muse accounts (HTTP " + result.status + ")");
+              if (musePoolErrMsg) {
+                musePoolErrMsg.textContent = err;
+                setMessageVisible(musePoolErrMsg, true);
+              }
+              return;
+            }
+            if (musePoolCookiesInput) musePoolCookiesInput.value = "";
+            if (musePoolLabelInput) musePoolLabelInput.value = "";
+            if (musePoolOkMsg) {
+              musePoolOkMsg.textContent = "Added " + result.json.added_count + " Muse account(s). Total in pool: " + result.json.total_accounts + ".";
+              setMessageVisible(musePoolOkMsg, true);
+            }
+            refreshAccountPoolDisplays(result.json);
+          })
+          .catch(function(err) {
+            if (musePoolAddBtn) {
+              musePoolAddBtn.disabled = false;
+              musePoolAddBtn.textContent = "Add Muse Accounts";
+            }
+            if (musePoolErrMsg) {
+              musePoolErrMsg.textContent = "Network error: " + err.message;
+              setMessageVisible(musePoolErrMsg, true);
+            }
+          });
+      });
+    }
+
+    if (musePoolResetAllBtn) {
+      musePoolResetAllBtn.addEventListener("click", function() {
+        runMusePoolAction("/api/v1/dashboard/muse/accounts/reset-cooldown", {}, "Cleared cooldown on all Muse accounts.");
+      });
+    }
+
+    if (musePoolTbody) {
+      musePoolTbody.addEventListener("click", function(ev) {
+        const btn = ev.target.closest("button[data-muse-action]");
+        if (!btn) return;
+        const action = btn.dataset.museAction;
+        const id = btn.dataset.accountId;
+        if (!id) return;
+        if (action === "toggle") {
+          const enabled = btn.dataset.nextEnabled === "true";
+          runMusePoolAction("/api/v1/dashboard/muse/accounts/toggle", { id: id, enabled: enabled }, enabled ? "Account enabled." : "Account disabled.");
+        } else if (action === "reset") {
+          runMusePoolAction("/api/v1/dashboard/muse/accounts/reset-cooldown", { id: id }, "Account cooldown reset.");
+        } else if (action === "remove") {
+          runMusePoolAction("/api/v1/dashboard/muse/accounts/remove", { id: id }, "Account removed from pool.");
+        }
       });
     }
   }
@@ -2697,6 +2893,7 @@
       initModuleDbSection();
       initOmniRouteForm();
       initMuseForm();
+      initMusePoolControls();
       initJevConfigForm();
       initAddAccountForm();
       initAuthPasswordForm();
