@@ -13,6 +13,7 @@ pub mod session;
 pub mod threads;
 pub mod transport;
 pub mod video;
+pub mod ws_proxy;
 
 pub use accounts::{MuseAccount, MuseAccountPool, MuseAccountSummary};
 pub use approval::{ApprovalCoordinator, CoordinateResult, MuseSentinelClient, SentinelClient};
