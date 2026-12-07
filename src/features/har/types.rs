@@ -103,6 +103,7 @@ pub struct ApplyReport {
     pub config: Vec<AppliedField>,
     pub kept: Vec<&'static str>,
     pub env: EnvReport,
+    pub account: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -122,11 +123,15 @@ pub enum EnvReport {
 impl serde::Serialize for ApplyReport {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let mut s = serializer.serialize_struct("ApplyReport", 4)?;
+        let field_count = if self.account.is_some() { 5 } else { 4 };
+        let mut s = serializer.serialize_struct("ApplyReport", field_count)?;
         s.serialize_field("applied", &self.applied)?;
         s.serialize_field("config", &self.config)?;
         s.serialize_field("kept", &self.kept)?;
         s.serialize_field("env", &self.env)?;
+        if let Some(account) = &self.account {
+            s.serialize_field("account", account)?;
+        }
         s.end()
     }
 }

@@ -369,6 +369,35 @@ fn muse_config_har_route_applies_through_router() {
 }
 
 #[test]
+fn har_extract_decodes_base64_session_response() {
+    use base64::Engine as _;
+    let payload = r#"{"vm_id":"vm-b64-77","endpoint_url":"wss://vm-b64-77.metaaivm.com/"}"#;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(payload);
+    let har = serde_json::json!({
+        "log": {
+            "entries": [{
+                "request": { "url": "https://muse.ai/api/session" },
+                "response": {
+                    "content": {
+                        "encoding": "base64",
+                        "text": encoded
+                    }
+                }
+            }]
+        }
+    });
+    let extracted = toolcase_gateway::har_config::extract_muse_config_from_har(
+        &serde_json::to_vec(&har).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        extracted.ws_url.as_deref(),
+        Some("wss://vm-b64-77.metaaivm.com/")
+    );
+    assert_eq!(extracted.vm_id.as_deref(), Some("vm-b64-77"));
+}
+
+#[test]
 fn test_museai_wait_intent_contracts() {
     let generic_intent_wait = false;
     let video_intent_wait = true;

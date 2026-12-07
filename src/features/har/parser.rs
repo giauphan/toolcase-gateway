@@ -193,12 +193,25 @@ pub(crate) fn parse_rest_muse_entry(url: &str, entry: &serde_json::Value) -> Opt
                 .filter(|s| !s.is_empty())
         })
         .or_else(|| request.and_then(extract_har_cookie_array));
-    let response_body = entry
-        .get("response")
-        .and_then(|r| r.get("content"))
+    let response_content = entry.get("response").and_then(|r| r.get("content"));
+    let response_body = response_content
         .and_then(|c| c.get("text"))
         .and_then(|t| t.as_str())
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
+        .and_then(|raw| {
+            let is_base64 = response_content
+                .and_then(|c| c.get("encoding"))
+                .and_then(|e| e.as_str())
+                .is_some_and(|enc| enc.eq_ignore_ascii_case("base64"));
+            if is_base64 {
+                use base64::Engine as _;
+                let decoded = base64::engine::general_purpose::STANDARD
+                    .decode(raw.trim())
+                    .ok()?;
+                serde_json::from_slice::<serde_json::Value>(&decoded).ok()
+            } else {
+                serde_json::from_str::<serde_json::Value>(raw).ok()
+            }
+        });
     let response_string = |key: &str| {
         response_body
             .as_ref()
