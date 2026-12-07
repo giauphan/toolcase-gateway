@@ -329,3 +329,80 @@ fn test_get_image_rejects_malformed_job_id() {
         .unwrap()
         .contains("Invalid job id"));
 }
+
+#[test]
+fn test_failed_image_job_status_exposes_error() {
+    let unique_id = format!("route-img-err-{}", Uuid::new_v4());
+    let record = ImageJobRecord {
+        job_id: unique_id.clone(),
+        owner_id: "test-user".to_string(),
+        model: "muse-image".to_string(),
+        requested_model: "muse-image".to_string(),
+        prompt: "a red fox in snow".to_string(),
+        aspect_ratio: "1:1".to_string(),
+        thread_id: None,
+        requested_thread_id: None,
+        created_at: 1700000000,
+        last_activity_at: 1700000000,
+        status: "failed".to_string(),
+        media_validated: false,
+        output_verified: false,
+        image_url: String::new(),
+        submission_key: None,
+        error: Some("Muse.ai session bootstrap failed: HTTP 401 Unauthorized".to_string()),
+    };
+    save_image_job(&record).unwrap();
+
+    let path = format!("/muse-ai/v1/images/{unique_id}");
+    let (status, _headers, body) = request_raw_image("GET", &path, "", test_config());
+    let text = String::from_utf8(body).unwrap();
+    assert_eq!(status, 200);
+    assert!(text.contains("\"status\":\"failed\""), "body: {text}");
+    assert!(
+        text.contains("\"error\":\"Muse.ai session bootstrap failed: HTTP 401 Unauthorized\""),
+        "failed image status must expose record.error, got: {text}"
+    );
+}
+
+#[test]
+fn test_failed_video_job_status_exposes_error() {
+    let unique_id = format!("route-vid-err-{}", Uuid::new_v4());
+    let record = toolcase_gateway::museai::lifecycle::VideoJobRecord {
+        job_id: unique_id.clone(),
+        owner_id: "test-user".to_string(),
+        model: "muse-video".to_string(),
+        requested_model: "muse-video".to_string(),
+        prompt: "a red fox in snow".to_string(),
+        aspect_ratio: "16:9".to_string(),
+        duration: 5,
+        thread_id: None,
+        created_at: 1700000000,
+        last_activity_at: 1700000000,
+        pinned: false,
+        status: "failed".to_string(),
+        media_validated: false,
+        output_verified: false,
+        video_url: String::new(),
+        revisions: Vec::new(),
+        approval_status: None,
+        approval_id: None,
+        submission_key: None,
+        last_checked_at: None,
+        attachment_url: None,
+        attachment_urls: Vec::new(),
+        error: Some("Muse.ai session bootstrap failed: HTTP 401 Unauthorized".to_string()),
+    };
+    toolcase_gateway::museai::lifecycle::save_video_job(&record).unwrap();
+
+    let path = format!("/muse-ai/v1/videos/{unique_id}");
+    let (status, _headers, body) = request_raw_image("GET", &path, "", test_config());
+    let text = String::from_utf8(body).unwrap();
+    assert_eq!(status, 200);
+    assert!(text.contains("\"status\":\"failed\""), "body: {text}");
+    assert!(
+        text.contains(
+            "\"error_message\":\"Muse.ai session bootstrap failed: HTTP 401 Unauthorized\""
+        ),
+        "failed video status must expose record.error, got: {text}"
+    );
+}

@@ -392,7 +392,7 @@ pub fn image_job_response(record: &ImageJobRecord) -> serde_json::Value {
         }));
     }
 
-    serde_json::json!({
+    let mut response = serde_json::json!({
         "id": record.job_id,
         "object": "image.generation",
         "created": record.created_at,
@@ -409,5 +409,9 @@ pub fn image_job_response(record: &ImageJobRecord) -> serde_json::Value {
         "media_validated": record.media_validated,
         "image_url": record.image_url,
         "data": data
-    })
+    });
+    if let Some(err) = record.error.as_deref().filter(|s| !s.trim().is_empty()) {
+        response["error"] = serde_json::Value::String(err.to_string());
+    }
+    response
 }
