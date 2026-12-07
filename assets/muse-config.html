@@ -332,6 +332,9 @@
     } else if(env.status==="failed"){
       ok.style.display="block";
       ok.textContent="Applied live, but .env write failed: "+env.message;
+    } else if(d.account){
+      ok.style.display="block";
+      ok.textContent="Added pool account \""+d.account+"\" and persisted it to storage. Default .env values were preserved.";
     }
     document.getElementById("report").classList.add("show");
   }

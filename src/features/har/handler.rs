@@ -99,7 +99,7 @@ pub fn apply_har_config_for_path(
     let is_pool_add = account_label.is_some()
         || extract_query_param(request_path, "mode").is_some_and(|m| m.eq_ignore_ascii_case("add"));
 
-    let (kept, effective) = if is_pool_add {
+    let (kept, effective, pool_account_label) = if is_pool_add {
         let label = account_label
             .unwrap_or_else(|| format!("muse-{}", store.muse_pool().account_count() + 1));
         let snap = store.snapshot();
@@ -119,10 +119,12 @@ pub fn apply_har_config_for_path(
             enabled: true,
         }
         .normalized(store.muse_pool().account_count());
+        let effective = std::sync::Arc::new(acc.apply_to_config(&snap));
+        let saved_label = acc.label.clone();
         if let Err(err) = store.add_muse_accounts_persisted(vec![acc]) {
             return write_json_error(client, 500, "Internal Server Error", &err);
         }
-        (Vec::new(), snap)
+        (Vec::new(), effective, Some(saved_label))
     } else {
         let kept = {
             let mut guard = store.write_guard();
@@ -148,7 +150,7 @@ pub fn apply_har_config_for_path(
             kept
         };
         store.sync_default_muse_account_from_config();
-        (kept, store.snapshot())
+        (kept, store.snapshot(), None)
     };
 
     let applied = vec![
@@ -272,6 +274,7 @@ pub fn apply_har_config_for_path(
         config,
         kept,
         env,
+        account: pool_account_label,
     };
     let body = serde_json::to_string(&report).unwrap_or_else(|_| "{}".to_string());
     write!(

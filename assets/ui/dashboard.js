@@ -2354,6 +2354,13 @@
             showToast("Import failed: " + err, true);
             return;
           }
+          const configFields = res.data.config || res.data.applied || [];
+          configFields.forEach(function(item) {
+            if (!item || item.masked) return;
+            if (item.key === "base_url") setValue(cfgMuseBase, item.value || "");
+            if (item.key === "ws_url") setValue(cfgMuseWs, item.value || "");
+            if (item.key === "vm_id") setValue(cfgMuseVmid, item.value || "");
+          });
           const appliedKeys = (res.data.applied || []).map(function(item) { return item.key; }).join(", ");
           const msg = "Configuration applied successfully (" + (res.data.applied ? res.data.applied.length : 0) + " fields): " + (appliedKeys || "live configuration updated.");
           if (museHarOkMsg) {

@@ -177,13 +177,32 @@ fn test_dashboard_muse_accounts_crud_and_encrypted_sqlite_persistence() {
             }]
         }
     });
-    let (har_head, _har_body) = request_gateway(
+    let default_ws_before = store.snapshot().museai_ws_url.clone();
+    let default_vm_before = store.snapshot().museai_vm_id.clone();
+    let (har_head, har_body) = request_gateway(
         "POST",
         "/muse-ai/v1/config/har?account=har%20acc%201",
         &serde_json::to_vec(&har).unwrap(),
         &store,
     );
     assert_eq!(har_head.status, 200);
+    let har_report: serde_json::Value = serde_json::from_slice(&har_body).unwrap();
+    assert_eq!(har_report["account"], "har acc 1");
+    let reported_config = har_report["config"].as_array().unwrap();
+    assert!(
+        reported_config
+            .iter()
+            .any(|f| f["key"] == "ws_url" && f["value"] == "wss://vm-har-99.metaaivm.com/"),
+        "pool-add HAR report must show the imported account's ws_url, got: {reported_config:?}"
+    );
+    assert!(
+        reported_config
+            .iter()
+            .any(|f| f["key"] == "vm_id" && f["value"] == "vm-har-99"),
+        "pool-add HAR report must show the imported account's vm_id, got: {reported_config:?}"
+    );
+    assert_eq!(store.snapshot().museai_ws_url, default_ws_before);
+    assert_eq!(store.snapshot().museai_vm_id, default_vm_before);
     assert_eq!(store.muse_pool().account_count(), 3);
     assert!(store
         .muse_pool()
