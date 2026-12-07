@@ -185,8 +185,13 @@ fn fetch_session_metadata(
     proxy_url: Option<&str>,
 ) -> io::Result<serde_json::Value> {
     let agent = crate::providers::museai::transport::ureq_agent_for_proxy(base_url, proxy_url)?;
+    let session_url = if crate::providers::museai::transport::is_loopback_url(base_url) {
+        format!("{base_url}/api/session")
+    } else {
+        format!("{base_url}/api/session?vm_state=live")
+    };
     let mut request = agent
-        .get(&format!("{base_url}/api/session"))
+        .get(&session_url)
         .header("Accept", "application/json")
         .header("Origin", base_url)
         .header("Referer", &format!("{base_url}/"));

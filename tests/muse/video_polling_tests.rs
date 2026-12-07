@@ -152,6 +152,33 @@ fn test_session_readiness_requires_running_vm_state() {
     }))
     .unwrap();
     validate_muse_session_readiness(&serde_json::json!({"vm_state": "ASSIGNED"})).unwrap();
+
+    // Missing/null top-level vm_state is accepted when status is assigned with a valid vm_id
+    validate_muse_session_readiness(&serde_json::json!({
+        "status": "assigned",
+        "vm_state": null,
+        "vm_id": "5519984b-6b65-4014-8929-86b54a86f23c"
+    }))
+    .unwrap();
+    validate_muse_session_readiness(&serde_json::json!({
+        "status": "assigned",
+        "vms": [{"vm_id": "5519984b-6b65-4014-8929-86b54a86f23c", "is_preferred": true}]
+    }))
+    .unwrap();
+
+    // Nested vms[].vm_state is honored when top-level vm_state is omitted
+    validate_muse_session_readiness(&serde_json::json!({
+        "vms": [{"vm_id": "5519984b-6b65-4014-8929-86b54a86f23c", "vm_state": "RUNNING", "is_preferred": true}]
+    }))
+    .unwrap();
+
+    // Unassigned session without vm_state fails closed and surfaces the status
+    let unassigned_err = validate_muse_session_readiness(&serde_json::json!({
+        "status": "unassigned"
+    }))
+    .unwrap_err();
+    assert_eq!(unassigned_err.kind(), std::io::ErrorKind::InvalidData);
+    assert!(unassigned_err.to_string().contains("status=unassigned"));
 }
 
 #[test]

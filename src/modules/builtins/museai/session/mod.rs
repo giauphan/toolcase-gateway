@@ -139,25 +139,67 @@ pub fn build_museai_ws_url(config: &Config, request_id: &str) -> io::Result<Stri
     Ok(url)
 }
 
-pub fn validate_muse_session_readiness(session: &serde_json::Value) -> io::Result<()> {
-    let Some(state) = session.get("vm_state").and_then(|value| value.as_str()) else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Muse VM session is missing readiness state",
-        ));
-    };
+fn is_valid_vm_id(id: &str) -> bool {
+    !id.is_empty() && id != "." && id != "vm-438"
+}
 
+fn has_valid_session_vm_id(session: &serde_json::Value) -> bool {
+    if session
+        .get("vm_id")
+        .and_then(|v| v.as_str())
+        .is_some_and(is_valid_vm_id)
+    {
+        return true;
+    }
+    session
+        .get("vms")
+        .and_then(|v| v.as_array())
+        .is_some_and(|vms| {
+            vms.iter().any(|vm| {
+                vm.get("vm_id")
+                    .or_else(|| vm.get("id"))
+                    .and_then(|v| v.as_str())
+                    .is_some_and(is_valid_vm_id)
+            })
+        })
+}
+
+fn preferred_vm_state(session: &serde_json::Value) -> Option<&str> {
+    session
+        .get("vms")
+        .and_then(|value| value.as_array())
+        .and_then(|vms| {
+            vms.iter()
+                .find(|vm| vm.get("is_preferred").and_then(|value| value.as_bool()) == Some(true))
+                .or_else(|| vms.iter().find(|vm| vm.get("endpoint_url").is_some()))
+                .or_else(|| vms.first())
+        })
+        .and_then(|vm| vm.get("vm_state"))
+        .and_then(|value| value.as_str())
+}
+
+pub fn validate_muse_session_readiness(session: &serde_json::Value) -> io::Result<()> {
     let status = session.get("status").and_then(|value| value.as_str());
+    let state = session
+        .get("vm_state")
+        .and_then(|value| value.as_str())
+        .or_else(|| preferred_vm_state(session));
+
+    let Some(state) = state else {
+        if status == Some("assigned") && has_valid_session_vm_id(session) {
+            return Ok(());
+        }
+        let message = match status.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) => format!("Muse VM session is missing readiness state (status={s})"),
+            None => "Muse VM session is missing readiness state".to_string(),
+        };
+        return Err(io::Error::new(io::ErrorKind::InvalidData, message));
+    };
 
     match state.to_ascii_uppercase().as_str() {
         "RUNNING" | "ASSIGNED" | "READY" => Ok(()),
         "UNKNOWN" => {
-            if status == Some("assigned")
-                || session
-                    .get("vm_id")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|id| !id.is_empty() && id != "." && id != "vm-438")
-            {
+            if status == Some("assigned") || has_valid_session_vm_id(session) {
                 Ok(())
             } else {
                 Err(io::Error::new(
