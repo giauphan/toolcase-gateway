@@ -31,8 +31,18 @@ pub fn parse_and_validate_image_request(request_body: &[u8]) -> io::Result<Valid
             "request body cannot be empty",
         ));
     } else {
-        serde_json::from_slice(request_body)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+        let non_ws: Vec<u8> = request_body
+            .iter()
+            .copied()
+            .skip_while(u8::is_ascii_whitespace)
+            .take(2)
+            .collect();
+        if non_ws == b"--" {
+            crate::providers::museai::video::multipart::parse_multipart_form(request_body)?
+        } else {
+            serde_json::from_slice(request_body)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+        }
     };
 
     if !body.is_object() {
@@ -124,7 +134,13 @@ pub fn parse_and_validate_image_request(request_body: &[u8]) -> io::Result<Valid
         format!("image-{}", Uuid::new_v4())
     };
 
-    let full_prompt = build_image_prompt(&upstream_model, &prompt, &aspect_ratio);
+    let attachments = crate::providers::museai::video::parse_and_validate_attachments(&body)?;
+    let mut full_prompt = build_image_prompt(&upstream_model, &prompt, &aspect_ratio);
+    if !attachments.is_empty() {
+        full_prompt.push_str(
+            " Use the attached reference image(s) from workspace/your_files/ to guide the generation.",
+        );
+    }
 
     let mut request_val = serde_json::json!({
         "model": "muse",
@@ -133,6 +149,15 @@ pub fn parse_and_validate_image_request(request_body: &[u8]) -> io::Result<Valid
             {"role": "user", "content": full_prompt}
         ]
     });
+
+    if !attachments.is_empty() {
+        let items: Vec<serde_json::Value> = attachments
+            .iter()
+            .enumerate()
+            .map(|(i, att)| crate::providers::museai::video::build_attachment_item(i, att))
+            .collect();
+        request_val["attachment_items"] = serde_json::Value::Array(items);
+    }
 
     let requested_thread_id = crate::providers::museai::chat::extract_thread_id(request_body)?;
     if let Some(ref tid) = requested_thread_id {

@@ -19,6 +19,8 @@ pub enum VideoAttachment {
     DataUri {
         mime_type: String,
         reference: String,
+        #[serde(default, skip_serializing)]
+        payload_base64: String,
     },
 }
 
@@ -28,6 +30,19 @@ impl VideoAttachment {
             Self::InternalImage { path, .. } => path.as_str(),
             Self::ExternalUrl { url } => url.as_str(),
             Self::DataUri { reference, .. } => reference.as_str(),
+        }
+    }
+
+    pub fn raw_data_uri(&self) -> Option<String> {
+        match self {
+            Self::DataUri {
+                mime_type,
+                payload_base64,
+                ..
+            } if !payload_base64.is_empty() => {
+                Some(format!("data:{mime_type};base64,{payload_base64}"))
+            }
+            _ => None,
         }
     }
 }
@@ -178,6 +193,7 @@ fn parse_data_uri(raw: &str) -> io::Result<VideoAttachment> {
     Ok(VideoAttachment::DataUri {
         mime_type: mime_type.to_string(),
         reference: format!("data:{mime_type};base64,<{} bytes>", decoded.len()),
+        payload_base64: BASE64.encode(&decoded),
     })
 }
 

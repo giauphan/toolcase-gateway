@@ -201,12 +201,15 @@ pub(super) fn execute_museai_chat_attempt(
     let raw_att_items = extract_attachment_items(request_body);
     let mut next_stream_id = 1;
 
+    let proxy_opt =
+        (!config.museai_proxy_url.trim().is_empty()).then_some(config.museai_proxy_url.as_str());
     let prepared_items = if let Some(ref items) = raw_att_items {
         crate::providers::museai::video::upload_attachments_to_vm_workspace(
             &mut socket,
             &mut session,
             items,
             &mut next_stream_id,
+            proxy_opt,
         )
     } else {
         Vec::new()

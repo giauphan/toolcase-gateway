@@ -290,7 +290,29 @@ pub fn write_vm_file_over_noise(
     Ok(())
 }
 
-fn resolve_attachment_bytes(item: &serde_json::Value) -> Option<Vec<u8>> {
+fn fetch_external_attachment_bytes(url: &str, proxy_url: Option<&str>) -> Option<Vec<u8>> {
+    use std::io::Read;
+    if super::attachment::validate_attachment_string(url).is_err() {
+        return None;
+    }
+    let agent = crate::providers::museai::transport::ureq_agent_for_proxy(url, proxy_url).ok()?;
+    let response = agent.get(url).call().ok()?;
+    let mut reader = response
+        .into_body()
+        .into_reader()
+        .take((super::attachment::MAX_ATTACHMENT_BYTES + 1) as u64);
+    let mut buf = Vec::new();
+    reader.read_to_end(&mut buf).ok()?;
+    if buf.is_empty() || buf.len() > super::attachment::MAX_ATTACHMENT_BYTES {
+        return None;
+    }
+    Some(buf)
+}
+
+pub(crate) fn resolve_attachment_bytes(
+    item: &serde_json::Value,
+    proxy_url: Option<&str>,
+) -> Option<Vec<u8>> {
     use base64::engine::general_purpose::STANDARD as BASE64;
     use base64::Engine;
 
@@ -320,6 +342,10 @@ fn resolve_attachment_bytes(item: &serde_json::Value) -> Option<Vec<u8>> {
         }
     }
 
+    if let Some(external_url) = item.get("external_url").and_then(|v| v.as_str()) {
+        return fetch_external_attachment_bytes(external_url, proxy_url);
+    }
+
     None
 }
 
@@ -328,6 +354,7 @@ pub fn upload_attachments_to_vm_workspace(
     noise: &mut MuseNoiseSession,
     attachment_items: &[serde_json::Value],
     next_stream_id: &mut u64,
+    proxy_url: Option<&str>,
 ) -> Vec<serde_json::Value> {
     use base64::engine::general_purpose::STANDARD as BASE64;
     use base64::Engine;
@@ -348,7 +375,7 @@ pub fn upload_attachments_to_vm_workspace(
             .map(|s| s.to_string())
             .unwrap_or_else(|| format!("workspace/your_files/{filename}"));
 
-        let bytes_opt = resolve_attachment_bytes(item);
+        let bytes_opt = resolve_attachment_bytes(item, proxy_url);
         if let Some(ref bytes) = bytes_opt {
             match write_vm_file_over_noise(socket, noise, next_stream_id, &vm_path, bytes) {
                 Ok(_) => {
@@ -384,7 +411,13 @@ pub fn upload_attachments_to_vm_workspace(
                 }
             }
         } else {
-            result.push(item.clone());
+            crate::runtime::logger::log_message(
+                "WARN",
+                "museai_chat",
+                &format!(
+                    "Skipping unresolved attachment '{filename}' (could not load/decode bytes for CVM upload)"
+                ),
+            );
         }
     }
     result
