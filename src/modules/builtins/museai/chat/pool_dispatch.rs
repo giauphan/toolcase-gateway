@@ -30,19 +30,38 @@ fn is_auth_refreshable_error(err: &io::Error) -> bool {
 fn is_retryable_account_error(err: &io::Error) -> bool {
     if matches!(
         err.kind(),
+        io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData
+    ) {
+        return false;
+    }
+    if matches!(
+        err.kind(),
         io::ErrorKind::PermissionDenied
             | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::UnexpectedEof
             | io::ErrorKind::WouldBlock
     ) {
         return true;
     }
     if matches!(
-        err.kind(),
-        io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData
+        extract_muse_http_status(err),
+        Some(401 | 403 | 407 | 429 | 500 | 502 | 503 | 504)
     ) {
-        return false;
+        return true;
     }
-    matches!(extract_muse_http_status(err), Some(401 | 403 | 429 | 502))
+    let lower = err.to_string().to_ascii_lowercase();
+    lower.contains("connect proxy failed")
+        || lower.contains("proxy server responded")
+        || lower.contains("407")
+        || lower.contains("proxy authentication")
+        || lower.contains("timed out")
+        || lower.contains("connection reset")
+        || lower.contains("broken pipe")
+        || lower.contains("unexpected eof")
 }
 
 fn acquire_account_with_wait(
@@ -177,5 +196,24 @@ fn run_leased_attempt(
             )
         }
         Err(err) => Err(err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proxy_407_and_connect_failures_trigger_round_robin_retry() {
+        let err_407 = io::Error::other(
+            "Muse.ai session bootstrap failed: CONNECT proxy failed: proxy server responded 407/407",
+        );
+        assert!(is_retryable_account_error(&err_407));
+
+        let err_timeout = io::Error::other("Muse.ai session bootstrap failed: operation timed out");
+        assert!(is_retryable_account_error(&err_timeout));
+
+        let err_invalid = io::Error::new(io::ErrorKind::InvalidInput, "bad prompt");
+        assert!(!is_retryable_account_error(&err_invalid));
     }
 }
