@@ -289,6 +289,83 @@ class TestMuseVmCron(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_disk_fallback_updates_config_and_invokes_on_switch_cmd_when_api_unauthorized(self) -> None:
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import threading
+        from unittest import mock
+
+        class _UnauthHandler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                body = b'{"error":{"message":"Authentication required"}}'
+                self.send_response(401)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_args) -> None:
+                pass
+
+        srv = HTTPServer(("127.0.0.1", 0), _UnauthHandler)
+        port = srv.server_port
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                gw_dir = Path(tmp)
+                state_dir = gw_dir / ".gw_state"
+                state_dir.mkdir()
+                (gw_dir / ".env").write_text(
+                    f"GW_LISTEN_HOST=127.0.0.1\nGW_LISTEN_PORT={port}\nGW_MUSEAI_VM_ID=vm-1\n",
+                    encoding="utf-8",
+                )
+                (gw_dir / "gateway_config.json").write_text(
+                    json.dumps(
+                        {
+                            "museai_vm_id": "vm-1",
+                            "museai_accounts": [
+                                {"id": "acc-1", "label": "a1@genrostore.com", "cookie": "c1", "vm_id": "vm-1", "enabled": True},
+                                {"id": "acc-2", "label": "a2@genrostore.com", "cookie": "c2", "vm_id": "vm-2", "enabled": True},
+                            ],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                (state_dir / "muse_vm_cron_state.json").write_text(
+                    json.dumps({"primary_account_id": "acc-1"}), encoding="utf-8"
+                )
+                marker = gw_dir / "restarted.txt"
+
+                def fake_verify(acc, **_kw):
+                    if acc["id"] == "acc-1":
+                        return cron.AccountCheckResult(account_id="acc-1", label="a1", active=False, reason="ban")
+                    return cron.AccountCheckResult(
+                        account_id="acc-2",
+                        label="a2",
+                        active=True,
+                        vm_id="vm-2-fresh",
+                        ws_url="wss://vm-2-fresh.metaaivm.com/",
+                        reason="active",
+                    )
+
+                with mock.patch.object(cron, "verify_account_status", side_effect=fake_verify):
+                    summary = cron.run_cycle(
+                        gateway_dir=gw_dir,
+                        on_switch_cmd=f"touch {marker}",
+                    )
+
+                self.assertFalse(summary["api_synced"])
+                self.assertTrue(summary["switched"])
+                self.assertEqual(summary["GW_MUSEAI_VM_ID"], "vm-2-fresh")
+                self.assertTrue(marker.exists())
+                cfg_after = json.loads((gw_dir / "gateway_config.json").read_text(encoding="utf-8"))
+                self.assertEqual(cfg_after["museai_vm_id"], "vm-2-fresh")
+                self.assertFalse(cfg_after["museai_accounts"][0]["enabled"])
+                self.assertEqual(cfg_after["museai_accounts"][1]["vm_id"], "vm-2-fresh")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
