@@ -280,3 +280,115 @@ fn unowned_route_fails_closed_without_upstream_contact() {
     // Upstream should have received zero connections
     assert!(upstream_listener.accept().is_err());
 }
+
+#[test]
+fn traffic_rate_limiter_returns_429_with_headers_and_isolates_generation_tier() {
+    use std::sync::Arc;
+    use toolcase_gateway::runtime::rate_limit::{RateLimitConfig, TrafficRateLimiter};
+
+    let client_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let client_port = client_listener.local_addr().unwrap().port();
+    let limiter = Arc::new(TrafficRateLimiter::new(RateLimitConfig {
+        enabled: true,
+        general_rpm: 60,
+        general_burst: 2,
+        generation_rpm: 6,
+        generation_burst: 1,
+    }));
+    let store = toolcase_gateway::config::ConfigStore::new(test_config(), ".env".into())
+        .with_rate_limiter(limiter);
+
+    let gateway = thread::spawn(move || {
+        for _ in 0..4 {
+            let (client, _) = client_listener.accept().unwrap();
+            let _ = toolcase_gateway::routes::route_request(client, &store);
+        }
+    });
+
+    let send_raw = |raw: &[u8]| -> (toolcase_gateway::http::ResponseHead, String) {
+        let mut s = TcpStream::connect(("127.0.0.1", client_port)).unwrap();
+        s.write_all(raw).unwrap();
+        s.flush().unwrap();
+        let head = read_response_head(&mut s).unwrap();
+        let mut rest = head.buffered_body.clone();
+        let _ = s.read_to_end(&mut rest);
+        (head, String::from_utf8_lossy(&rest).into_owned())
+    };
+
+    // 1st generation POST consumes the single generation burst token (passes rate limiter)
+    let (h1, _) = send_raw(
+        b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+    );
+    assert_ne!(h1.status, 429);
+
+    // 2nd generation POST is immediately throttled with 429 + Retry-After + X-RateLimit-* headers
+    let (h2, b2) = send_raw(
+        b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+    );
+    assert_eq!(h2.status, 429);
+    assert!(header_value(&h2.headers, "retry-after").is_some());
+    assert_eq!(header_value(&h2.headers, "x-ratelimit-limit"), Some("6"));
+    assert_eq!(
+        header_value(&h2.headers, "x-ratelimit-remaining"),
+        Some("0")
+    );
+    assert!(b2.contains("RATE_LIMIT_EXCEEDED"));
+    assert!(b2.contains("generation"));
+
+    // CORS preflight OPTIONS bypasses rate limiting
+    let (h3, _) = send_raw(
+        b"OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(h3.status, 200);
+
+    // General tier GET polling is isolated from the exhausted generation bucket
+    let (h4, _) = send_raw(
+        b"GET /muse-ai/v1/models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    );
+    assert_ne!(h4.status, 429);
+
+    gateway.join().unwrap();
+}
+
+#[test]
+fn traffic_rate_limiter_respects_forwarded_ip_when_trusted() {
+    use std::sync::Arc;
+    use toolcase_gateway::runtime::rate_limit::{RateLimitConfig, TrafficRateLimiter};
+
+    let client_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let client_port = client_listener.local_addr().unwrap().port();
+    let mut cfg = test_config();
+    cfg.ui_trust_proxy_headers = true;
+    let limiter = Arc::new(TrafficRateLimiter::new(RateLimitConfig {
+        enabled: true,
+        general_rpm: 60,
+        general_burst: 1,
+        generation_rpm: 6,
+        generation_burst: 1,
+    }));
+    let store =
+        toolcase_gateway::config::ConfigStore::new(cfg, ".env".into()).with_rate_limiter(limiter);
+
+    let gateway = thread::spawn(move || {
+        for _ in 0..3 {
+            let (client, _) = client_listener.accept().unwrap();
+            let _ = toolcase_gateway::routes::route_request(client, &store);
+        }
+    });
+
+    let send_for_ip = |ip: &str| -> u16 {
+        let mut s = TcpStream::connect(("127.0.0.1", client_port)).unwrap();
+        let raw = format!(
+            "GET /muse-ai/v1/models HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: {ip}\r\nConnection: close\r\n\r\n"
+        );
+        s.write_all(raw.as_bytes()).unwrap();
+        s.flush().unwrap();
+        read_response_head(&mut s).unwrap().status
+    };
+
+    assert_ne!(send_for_ip("198.51.100.1"), 429);
+    assert_eq!(send_for_ip("198.51.100.1"), 429);
+    assert_ne!(send_for_ip("198.51.100.2"), 429);
+
+    gateway.join().unwrap();
+}

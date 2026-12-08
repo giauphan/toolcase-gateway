@@ -246,13 +246,24 @@ pub fn run() -> io::Result<()> {
     if let Some(persistent) = crate::config::load_persistent_config(&config_file) {
         persistent.apply_to(&mut config);
     }
+    let max_in_flight_bytes: usize = env_or(
+        "GW_MAX_IN_FLIGHT_BYTES",
+        &crate::runtime::admission::DEFAULT_MAX_IN_FLIGHT_BYTES.to_string(),
+    )
+    .parse()
+    .unwrap_or(crate::runtime::admission::DEFAULT_MAX_IN_FLIGHT_BYTES)
+    .max(1024 * 1024);
+    let rate_limiter = std::sync::Arc::new(crate::runtime::rate_limit::TrafficRateLimiter::new(
+        crate::runtime::rate_limit::RateLimitConfig::from_env(),
+    ));
     let store = ConfigStore::new_with_limits_and_config_file(
         config,
         resolve_env_file(),
         config_file,
         max_connections,
-        crate::runtime::admission::DEFAULT_MAX_IN_FLIGHT_BYTES,
-    );
+        max_in_flight_bytes,
+    )
+    .with_rate_limiter(rate_limiter);
     if args
         .iter()
         .any(|a| a == "--mcp" || a == "--mcp-stdio" || a == "-mcp")
