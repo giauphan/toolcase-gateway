@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import re
 import sqlite3
+import subprocess
 from typing import Any, Callable
 import urllib.error
 import urllib.request
@@ -121,6 +122,55 @@ def _build_opener(proxy_url: str | None) -> urllib.request.OpenerDirector:
     return urllib.request.build_opener(proxy_handler)
 
 
+def _escape_curl_cfg(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"').replace("\r", "").replace("\n", "")
+
+
+def _https_proxy_http_call(
+    url: str,
+    *,
+    method: str,
+    headers: dict[str, str],
+    json_body: dict[str, Any] | None,
+    proxy_url: str,
+    timeout: float,
+) -> tuple[int, str, str]:
+    try:
+        import httpx  # type: ignore
+
+        with httpx.Client(proxy=proxy_url, timeout=timeout, follow_redirects=True) as client:
+            resp = client.request(method, url, headers=headers, json=json_body)
+            return resp.status_code, str(resp.url), resp.text
+    except ImportError:
+        pass
+
+    marker = f"__CURL_META_{uuid.uuid4().hex}__"
+    cfg_lines = [
+        f'proxy = "{_escape_curl_cfg(proxy_url)}"',
+        f'url = "{_escape_curl_cfg(url)}"',
+        f'request = "{_escape_curl_cfg(method)}"',
+        f'max-time = {max(1, int(timeout))}',
+    ]
+    for k, v in headers.items():
+        cfg_lines.append(f'header = "{_escape_curl_cfg(f"{k}: {v}")}"')
+    if json_body is not None:
+        body_str = json.dumps(json_body)
+        cfg_lines.append(f'data = "{_escape_curl_cfg(body_str)}"')
+    proc = subprocess.run(
+        ["curl", "-sS", "-L", "-K", "-", "-w", f"\n{marker}:%{{http_code}}:%{{url_effective}}"],
+        input="\n".join(cfg_lines) + "\n",
+        text=True,
+        capture_output=True,
+        timeout=timeout + 5.0,
+        check=False,
+    )
+    if proc.returncode != 0 or f"\n{marker}:" not in proc.stdout:
+        raise urllib.error.URLError(proc.stderr.strip() or f"curl exited with {proc.returncode}")
+    body, _, meta = proc.stdout.rpartition(f"\n{marker}:")
+    code_str, _, eff_url = meta.strip().partition(":")
+    return int(code_str), eff_url.strip(), body
+
+
 def http_call(
     url: str,
     *,
@@ -130,12 +180,15 @@ def http_call(
     proxy_url: str | None = None,
     timeout: float = 15.0,
 ) -> tuple[int, str, str]:
-    opener = _build_opener(proxy_url)
     hdrs = {"User-Agent": _DEFAULT_UA, **(headers or {})}
-    data: bytes | None = None
     if json_body is not None:
-        data = json.dumps(json_body).encode("utf-8")
         hdrs.setdefault("Content-Type", "application/json")
+    if proxy_url and proxy_url.lower().startswith("https://"):
+        return _https_proxy_http_call(
+            url, method=method, headers=hdrs, json_body=json_body, proxy_url=proxy_url, timeout=timeout
+        )
+    opener = _build_opener(proxy_url)
+    data = json.dumps(json_body).encode("utf-8") if json_body is not None else None
     req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
     try:
         with opener.open(req, timeout=timeout) as resp:

@@ -10,6 +10,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import muse_vm_checker  # noqa: E402
 import muse_vm_cron as cron  # noqa: E402
 
 
@@ -365,6 +366,50 @@ class TestMuseVmCron(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_https_proxy_http_call_uses_curl_cfg_stdin_without_leaking_proxy_argv(self) -> None:
+        import builtins
+        import subprocess
+        from unittest import mock
+
+        seen_cmds: list[list[str]] = []
+        seen_inputs: list[str] = []
+
+        def fake_run(cmd, *, input="", **_kw):
+            seen_cmds.append(cmd)
+            seen_inputs.append(input)
+            marker_arg = cmd[-1]
+            # Extract generated marker token from `-w "\n<marker>:%{http_code}:%{url_effective}"`
+            marker = marker_arg.strip().split(":")[0]
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=f'<html>ok</html>\n{marker}:200:https://muse.ai/',
+                stderr="",
+            )
+
+        real_import = builtins.__import__
+
+        def block_httpx(name, *args, **kwargs):
+            if name == "httpx":
+                raise ImportError("no httpx")
+            return real_import(name, *args, **kwargs)
+
+        with (
+            mock.patch.object(builtins, "__import__", side_effect=block_httpx),
+            mock.patch("muse_vm_checker.subprocess.run", side_effect=fake_run),
+        ):
+            status, eff_url, body = muse_vm_checker.http_call(
+                "https://muse.ai/",
+                headers={"Cookie": "hatch_sess=secret"},
+                proxy_url="https://user:pass@us-buf.example.com:443",
+            )
+
+        self.assertEqual(status, 200)
+        self.assertEqual(eff_url, "https://muse.ai/")
+        self.assertEqual(body, "<html>ok</html>")
+        self.assertFalse(any("user:pass" in part for part in seen_cmds[0]))
+        self.assertIn('proxy = "https://user:pass@us-buf.example.com:443"', seen_inputs[0])
 
 
 if __name__ == "__main__":
