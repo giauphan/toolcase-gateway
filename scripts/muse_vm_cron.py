@@ -11,7 +11,9 @@ import http.cookiejar
 import json
 import os
 from pathlib import Path
+import shlex
 import sqlite3
+import subprocess
 import sys
 import tempfile
 from typing import Any
@@ -57,6 +59,22 @@ def parse_env_file(path: Path) -> dict[str, str]:
     return env
 
 
+def _write_text_atomic_0600(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, path)
+    finally:
+        if os.path.exists(tmp_name):
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+
+
 def update_env_file_atomic(path: Path, updates: dict[str, str]) -> None:
     """Update key=value pairs in an .env file atomically while preserving unrelated lines."""
     existing_lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
@@ -77,20 +95,7 @@ def update_env_file_atomic(path: Path, updates: dict[str, str]) -> None:
     for key, val in remaining.items():
         out_lines.append(f"{key}={val}")
 
-    content = "\n".join(out_lines) + "\n"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(content)
-        os.chmod(tmp_name, 0o600)
-        os.replace(tmp_name, path)
-    finally:
-        if os.path.exists(tmp_name):
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
+    _write_text_atomic_0600(path, "\n".join(out_lines) + "\n")
 
 
 def load_us_proxies_from_db(db_path: Path) -> list[str]:
@@ -190,8 +195,59 @@ def _sync_gateway_pool(
                     next_auto_disabled.add(res.account_id)
         return True, next_auto_disabled
     except Exception as exc:
-        print(f"[warn] gateway API sync failed (falling back to .env only): {exc}", file=sys.stderr)
+        print(f"[warn] gateway API sync failed (falling back to disk config/.env sync): {exc}", file=sys.stderr)
         return False, next_auto_disabled
+
+
+def _sync_gateway_config_disk(
+    cfg_path: Path,
+    cfg_data: dict[str, Any],
+    accounts: list[dict[str, Any]],
+    results: list[AccountCheckResult],
+    auto_disabled_ids: set[str],
+    primary: AccountCheckResult | None,
+) -> tuple[bool, set[str]]:
+    """Fallback disk sync when gateway HTTP auth credentials are unavailable in .env."""
+    next_auto_disabled = set(auto_disabled_ids)
+    changed = False
+    for acc, res in zip(accounts, results):
+        is_enabled_in_cfg = acc.get("enabled", True) is not False
+        if res.active:
+            if not is_enabled_in_cfg and res.account_id not in auto_disabled_ids:
+                continue
+            if res.account_id in auto_disabled_ids:
+                acc["enabled"] = True
+                next_auto_disabled.discard(res.account_id)
+                changed = True
+            for field, new_val in (
+                ("vm_id", res.vm_id),
+                ("ws_url", res.ws_url),
+                ("cookie", res.cookie),
+                ("notary_token", res.notary_token),
+            ):
+                if new_val and acc.get(field) != new_val:
+                    acc[field] = new_val
+                    changed = True
+        else:
+            if is_enabled_in_cfg:
+                acc["enabled"] = False
+                changed = True
+            if is_enabled_in_cfg or res.account_id in auto_disabled_ids:
+                next_auto_disabled.add(res.account_id)
+    if primary is not None:
+        src_acc = next((a for a in accounts if str(a.get("id")) == primary.account_id), {})
+        for top_key, val in (
+            ("museai_vm_id", primary.vm_id),
+            ("museai_ws_url", primary.ws_url or str(src_acc.get("ws_url") or "")),
+            ("museai_cookie", primary.cookie or str(src_acc.get("cookie") or "")),
+            ("museai_notary_token", primary.notary_token or str(src_acc.get("notary_token") or "")),
+        ):
+            if val and cfg_data.get(top_key) != val:
+                cfg_data[top_key] = val
+                changed = True
+    if changed:
+        _write_text_atomic_0600(cfg_path, json.dumps(cfg_data, indent=2) + "\n")
+    return changed, next_auto_disabled
 
 
 def run_cycle(
@@ -201,6 +257,7 @@ def run_cycle(
     rpc_url: str = "http://127.0.0.1:8787",
     rpc_env_file: Path | None = None,
     muse_reg_dir: Path | None = None,
+    on_switch_cmd: str = "",
     dry_run: bool = False,
 ) -> dict[str, Any]:
     env_path = gateway_dir / ".env"
@@ -255,11 +312,16 @@ def run_cycle(
     primary, switched = select_primary_active_account(selectable_results, prev_primary_id)
 
     api_synced = False
+    disk_changed = False
     next_auto_disabled = set(auto_disabled_ids)
     if not dry_run:
         api_synced, next_auto_disabled = _sync_gateway_pool(
             resolved_gw_url, env, accounts, results, auto_disabled_ids
         )
+        if not api_synced:
+            disk_changed, next_auto_disabled = _sync_gateway_config_disk(
+                cfg_path, cfg_data, accounts, results, auto_disabled_ids, primary
+            )
         if primary is not None:
             src_acc = next((a for a in accounts if str(a.get("id")) == primary.account_id), {})
             env_updates = {
@@ -272,6 +334,11 @@ def run_cycle(
             if primary.notary_token:
                 env_updates["GW_MUSEAI_NOTARY_TOKEN"] = primary.notary_token
             update_env_file_atomic(env_path, env_updates)
+        if not api_synced and on_switch_cmd.strip() and (switched or disk_changed):
+            try:
+                subprocess.run(shlex.split(on_switch_cmd), check=False, timeout=30)
+            except Exception as exc:
+                print(f"[warn] on-switch-cmd failed: {exc}", file=sys.stderr)
 
         state_dir.mkdir(parents=True, exist_ok=True)
         cron_state_path.write_text(
@@ -345,6 +412,11 @@ def main() -> int:
         type=Path,
         default=Path("/home/ubuntu/projects/automatic-register-muse"),
     )
+    parser.add_argument(
+        "--on-switch-cmd",
+        default="",
+        help="Optional command to reload gateway when API auth is unavailable and account status/primary switched.",
+    )
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
@@ -355,6 +427,7 @@ def main() -> int:
         rpc_url=args.rpc_url,
         rpc_env_file=args.rpc_env_file if args.rpc_env_file.exists() else None,
         muse_reg_dir=args.muse_reg_dir if args.muse_reg_dir.exists() else None,
+        on_switch_cmd=args.on_switch_cmd,
         dry_run=args.dry_run,
     )
     if args.json:
