@@ -182,3 +182,18 @@ curl -X GET "http://127.0.0.1:28130/muse-ai/v1/images/image-9457fc85-5b87-43cf-b
 | `2:3` | `800x1200` | Portrait 35mm photo |
 | `5:4` | `1280x1024` | Traditional print |
 | `4:5` | `1024x1280` | Social portrait |
+
+
+---
+
+## Strict Input/Output Contract & Proxy Support (`v0.11.0`)
+
+- **Input validation**:
+  - Request body must be a JSON object.
+  - `prompt` must be a non-empty string with no NUL bytes and at most `8,000` characters.
+  - Optional string parameters (`aspect_ratio`, `size`, `model`, `id`, `submission_key`) must be valid strings when supplied.
+- **Fail-closed output contract**:
+  - `status: "completed"` is only returned when `image_url` is a valid image link (e.g. `/muse-ai/v1/images/<id>/content` or an HTTPS image URL; empty URLs, video extensions, and `/muse-ai/v1/videos/` paths are rejected and downgraded to `status: "failed"`).
+  - `status: "failed"` always returns `image_url: ""`, `data: []`, `media_validated: false`, `output_verified: false`, and a sanitized `error` message (redacting proxy credentials, `Bearer` tokens, and `Cookie:` headers).
+- **Proxy tunneling**:
+  - Both REST bootstrap calls and Noise WebSocket connections honor `GW_MUSEAI_PROXY_URL` / per-account `proxy_url` via HTTP/HTTPS `CONNECT` tunneling (`http://` and `https://` proxies with optional Basic auth).

@@ -70,17 +70,33 @@ characters.
 ### Memory exhaustion
 
 **Mitigation**: Heads are capped at `MAX_HEAD_BYTES` (64 KB), request bodies at `MAX_REQUEST_BYTES` (64 MB).
-Global admission control (`GW_MAX_IN_FLIGHT_REQUEST_BYTES`, default 256 MB) rejects incoming requests
+Global admission control (`GW_MAX_IN_FLIGHT_BYTES`, default 64 MB) rejects incoming requests
 with HTTP 503 before buffering begins when total in-flight bytes exceed limits.
 The response rewrite buffer flushes at the last newline, or at 1 MB if the body contains no
 newline at all, so a single unbroken stream cannot grow without bound.
 
 ### Thread and descriptor exhaustion (slowloris)
 
-**Mitigation**: `GW_MAX_CONNECTIONS` (default 256) caps concurrent connections, and
-the check happens before `thread::spawn`, so excess load costs one `503` write
-rather than a thread. Every socket carries a read and write timeout
-(`GW_IO_TIMEOUT_SECS`, default 120s), so a stalled peer is reclaimed.
+**Mitigation**: `GW_MAX_CONNECTIONS` (default 1024) caps concurrent connections, and
+the check happens before worker dispatch, so excess load costs one `503` write
+rather than a thread. Inbound HTTP request reading enforces a strict header-read cap of
+`min(GW_IO_TIMEOUT_SECS, 15s)` before restoring the full `GW_IO_TIMEOUT_SECS` (default 120s)
+for long-lived streaming responses, preventing slow-header clients from holding slots open.
+
+### High-traffic floods & abusive clients (`v0.10.0`)
+
+**Mitigation**: `TrafficRateLimiter` (`src/runtime/rate_limit.rs`) enforces a two-tier per-client
+token bucket on inbound HTTP API requests:
+- **General tier** (`GW_RATE_LIMIT_RPM=300`, `GW_RATE_LIMIT_BURST=60`) for read/poll/standard API endpoints.
+- **Generation tier** (`GW_RATE_LIMIT_GENERATION_RPM=30`, `GW_RATE_LIMIT_GENERATION_BURST=10`) for expensive `POST` image/video/chat generation endpoints, isolated from polling so status checks stay responsive.
+- Exceeded budgets return `429 Too Many Requests` with `Retry-After`, `X-RateLimit-Limit`, `X-RateLimit-Remaining: 0`, and `X-RateLimit-Reset`.
+- Client tracking is bounded at `4,096` IPs with 64 FNV-1a overflow stripes and full-bucket-only idle eviction so IP-spoofing floods cannot trigger OOM or evict active throttled peers. Forwarded IP headers (`X-Forwarded-For`, `X-Real-IP`) are only honored when `GW_UI_TRUST_PROXY_HEADERS=true` and the direct peer is loopback.
+
+### API authentication & strict input/output contracts (`v0.11.0`)
+
+- **Optional API Key Guard**: Setting `GW_API_KEY` or `GW_API_KEYS` enables constant-time `Authorization: Bearer <key>` / `X-API-Key: <key>` verification on `/muse-ai/*`, `/v1/*`, `/api/v1/videos*`, `/mcp*`, and `/custom/*` (`401 Unauthorized` + `WWW-Authenticate: Bearer` on failure; authenticated Admin UI sessions remain permitted for built-in template pages).
+- **MCP Tool Input Schema Validation**: `tools/call` validates `arguments` against each tool's declared JSON Schema (`type`, `required`, `properties`, `enum`, string/number/array bounds, `additionalProperties: false`, max nesting depth `16`, NUL-byte rejection) before execution, returning JSON-RPC `-32602 Invalid params` on violations.
+- **Fail-Closed Media Output Contracts & Error Redaction**: Muse image endpoints only report `completed` with a verified image link (rejecting empty URLs, video extensions, or `/muse-ai/v1/videos/` paths), and video endpoints only report `completed` with a verified video link (rejecting image-only extensions or `/muse-ai/v1/images/` paths). Failed responses clear media URLs and redact embedded URL credentials (`://user:pass@`), `Bearer` tokens, and full `Cookie:` header lines.
 
 ### Credential and header leakage
 

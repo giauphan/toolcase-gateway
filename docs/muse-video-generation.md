@@ -371,3 +371,19 @@ To immediately disable auto-approval without restarting the process:
 | `409 Conflict` | `MuseApprovalRequired` | Pending approval required; auto-approval is off or destination is not allowlisted. |
 | `501 Not Implemented` | `ARTIFACT_MISSING` | Generation finished without yielding a valid HTTPS video URL. |
 | `502 Bad Gateway` | `UPSTREAM_TRANSPORT_ERROR` | Upstream WebSocket connection or Noise handshake failed. |
+
+
+---
+
+## Strict Input/Output Contract & US-Region Proxy Requirement (`v0.11.0`)
+
+- **Input validation**:
+  - Request body must be a JSON object (or valid `multipart/form-data`).
+  - `prompt` must be a non-empty string with no NUL bytes and at most `8,000` characters.
+  - `duration` must be a positive integer between `1` and `60` seconds.
+- **Fail-closed output contract**:
+  - `status: "completed"` is only returned when `video_url` is a valid video link (e.g. `/muse-ai/v1/videos/<id>/content` or an HTTPS video URL; empty URLs, image-only extensions, and `/muse-ai/v1/images/` paths are rejected and downgraded to `status: "failed"` with `VIDEO_OUTPUT_CONTRACT_VIOLATION`).
+  - `status: "failed"` always returns `video_url: ""`, `media_validated: false`, `output_verified: false`, and a sanitized `error` object (redacting proxy credentials, `Bearer` tokens, and `Cookie:` headers).
+- **Proxy tunneling & region note**:
+  - Both Muse REST calls and Noise WebSocket connections honor `GW_MUSEAI_PROXY_URL` / per-account `proxy_url` via HTTP/HTTPS `CONNECT` tunneling (`http://` and `https://` proxies with optional Basic auth).
+  - **Region requirement**: Muse.ai restricts video generation in some regions (e.g. Japan). Configure a **US-region** proxy (for example `?country=US` from `/custom/proxy-guard/proxies/next`) to enable both video and image generation on datacenter hosts.

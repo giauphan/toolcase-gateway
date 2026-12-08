@@ -53,8 +53,16 @@ When the gateway initializes and handles requests, configuration resolves in the
 | `GW_TARGET_PORT` | `20128` | u16 | OmniRoute | Upstream OpenAI-compatible target port. |
 | `GW_DEFAULT_MODEL` | *(empty)* | string | OmniRoute | Default model substituted when client request specifies an unknown model. |
 | `GW_FALLBACK_MODELS` | `fail-try` | csv | OmniRoute | Comma-separated candidate models attempted in round-robin on retryable errors. |
-| `GW_MAX_CONNECTIONS` | `256` | usize | Runtime | Concurrent TCP connection cap. Excess connections receive `503`. |
-| `GW_IO_TIMEOUT_SECS` | `120` | u64 | Runtime | Socket read and write timeout in seconds (`0` disables timeout). |
+| `GW_MAX_CONNECTIONS` | `1024` | usize | Runtime | Concurrent TCP connection cap. Excess connections receive `503`. |
+| `GW_MAX_IN_FLIGHT_BYTES` | `67108864` (64 MB) | usize | Runtime | Global concurrent in-flight request body byte budget (`503` when exceeded; minimum 1 MB). |
+| `GW_IO_TIMEOUT_SECS` | `120` | u64 | Runtime | Socket read and write timeout in seconds (`0` disables timeout). Inbound HTTP header reading is additionally capped at `min(io_timeout, 15s)` to mitigate Slowloris attacks. |
+| `GW_RATE_LIMIT_ENABLED` | `true` | bool | Security | Enables per-client two-tier token-bucket HTTP API rate limiting (`429 Too Many Requests`). |
+| `GW_RATE_LIMIT_RPM` | `300` | u32 | Security | Sustained requests per minute per client IP on general API routes (status polling, models, MCP, etc.). |
+| `GW_RATE_LIMIT_BURST` | `60` | u32 | Security | Maximum burst capacity per client IP on general API routes. |
+| `GW_RATE_LIMIT_GENERATION_RPM` | `30` | u32 | Security | Stricter sustained requests per minute per client IP on expensive `POST` generation endpoints (`/muse-ai/v1/create-image`, `/muse-ai/v1/create-video`, `/muse-ai/v1/chat/completions`, `/v1/chat/completions`, `/v1/images/generations`, `/v1/videos`, `/v1/responses`). |
+| `GW_RATE_LIMIT_GENERATION_BURST` | `10` | u32 | Security | Maximum burst capacity per client IP on expensive `POST` generation endpoints. |
+| `GW_API_KEY` | *(empty)* | string | Security | Optional API key enabling constant-time `Authorization: Bearer <key>` / `X-API-Key: <key>` authentication on `/muse-ai/*`, `/v1/*`, `/api/v1/videos*`, `/mcp*`, and `/custom/*` (`401 Unauthorized` when missing/invalid). Authenticated Admin UI sessions remain permitted. |
+| `GW_API_KEYS` | *(empty)* | csv | Security | Optional comma-separated list of API keys for zero-downtime key rotation (merged with `GW_API_KEY`). |
 | `GW_RETRY_BASE_DELAY_MS` | `100` | u64 | OmniRoute | Base backoff delay in milliseconds before candidate failover. |
 | `GW_MAX_RETRY_DELAY_MS` | `5000` | u64 | OmniRoute | Maximum backoff delay cap in milliseconds. |
 | `GW_JEV_API_KEYS` | *(empty)* | csv | Jev AI | Comma-separated list of Jev API keys (`sk-glm...`) for account pool rotation. Entries can include optional label prefixes (`label:key` or `label=key`). |
@@ -83,7 +91,7 @@ When the gateway initializes and handles requests, configuration resolves in the
 | `GW_MUSEAI_SESSION_CACHE_TTL_SECS` | `300` | u64 | Muse AI | Duration in seconds to reuse cached Muse REST session metadata (`vm_id`, `ws_url`, `access_token`) per account before re-bootstrapping. |
 | `GW_MUSEAI_QUEUE_WORKERS` | `32` | usize | Muse AI | Fixed number of bounded worker threads draining async `create-video` and `create-image` jobs. |
 | `GW_MUSEAI_MAX_QUEUE_DEPTH` | `2000` | usize | Muse AI | Maximum queued async Muse image/video jobs before rejecting new submissions with backpressure. |
-| `GW_MUSEAI_PROXY_URL` | *(empty)* | URL | Muse AI | Optional default HTTP/HTTPS proxy URL for Muse REST bootstrap requests. |
+| `GW_MUSEAI_PROXY_URL` | *(empty)* | URL | Muse AI | Optional default HTTP/HTTPS proxy URL (`http://` or `https://`, optional Basic auth) used for both Muse REST requests and Noise WebSocket `CONNECT` tunneling (bypassed for loopback hosts). Use a **US-region** proxy for Muse video generation. |
 | `GW_MUSEAI_AUTO_CLEANUP_THREADS` | `true` | bool | Muse AI | Automatically clean up background worker threads after retention expiry. |
 | `GW_MUSEAI_THREAD_RETENTION_SECS` | `172800` | u64 | Muse AI | Duration in seconds before inactive worker sessions, video jobs, and media are reclaimed (e.g. `7200` = 2 hours, `172800` = 2 days; `0` = immediate ephemeral deletion). |
 | `MUSE_LIVE_VIDEO_PROMPT` | *(built-in prompt)* | string | Muse Video | Default prompt template used when generating videos without explicit prompt. |
