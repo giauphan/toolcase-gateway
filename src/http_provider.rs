@@ -1,33 +1,20 @@
 use crate::http::write_error;
 use crate::omniroute::calculate_retry_delay;
-use std::collections::{HashMap, VecDeque};
+use crate::runtime::http_pool::{pooled_http_agent, HttpAgentOptions};
 use std::io::{self, Write};
 use std::net::TcpStream;
-use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
-type AgentCacheKey = (bool, Option<u64>);
-
-struct AgentPoolState {
-    map: HashMap<AgentCacheKey, ureq::Agent>,
-    order: VecDeque<AgentCacheKey>,
-}
-
 fn shared_failover_agent(timeout: Option<Duration>, bypass_proxy: bool) -> ureq::Agent {
-    static AGENT_POOL: OnceLock<Mutex<AgentPoolState>> = OnceLock::new();
-    let pool = AGENT_POOL.get_or_init(|| {
-        Mutex::new(AgentPoolState {
-            map: HashMap::with_capacity(32),
-            order: VecDeque::with_capacity(32),
-        })
-    });
-    let key = (bypass_proxy, timeout.map(|d| d.as_millis() as u64));
-
-    if let Ok(mut guard) = pool.lock() {
-        if let Some(agent) = guard.map.get(&key) {
-            return agent.clone();
-        }
+    let opts = HttpAgentOptions {
+        bypass_proxy,
+        proxy_url: None,
+        timeout_global: timeout,
+        max_redirects: 0,
+        http_status_as_error: false,
+    };
+    pooled_http_agent(opts).unwrap_or_else(|_| {
         let mut builder = ureq::Agent::config_builder()
             .timeout_global(timeout)
             .max_redirects(0)
@@ -35,27 +22,8 @@ fn shared_failover_agent(timeout: Option<Duration>, bypass_proxy: bool) -> ureq:
         if bypass_proxy {
             builder = builder.proxy(None);
         }
-        let agent = ureq::Agent::new_with_config(builder.build());
-        while guard.map.len() >= 32 {
-            if let Some(oldest_key) = guard.order.pop_front() {
-                guard.map.remove(&oldest_key);
-            } else {
-                guard.map.clear();
-            }
-        }
-        guard.order.push_back(key);
-        guard.map.insert(key, agent.clone());
-        return agent;
-    }
-
-    let mut builder = ureq::Agent::config_builder()
-        .timeout_global(timeout)
-        .max_redirects(0)
-        .http_status_as_error(false);
-    if bypass_proxy {
-        builder = builder.proxy(None);
-    }
-    ureq::Agent::new_with_config(builder.build())
+        ureq::Agent::new_with_config(builder.build())
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

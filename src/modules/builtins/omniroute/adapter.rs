@@ -2,7 +2,10 @@ use crate::config::Config;
 use crate::http::{read_response_head, stream_response, Request, ResponseHead};
 use crate::rewrite::replace_model;
 use std::io::{self, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
+use std::time::Duration;
+
+const MAX_CONNECT_TIMEOUT_SECS: u64 = 10;
 
 const HOP_BY_HOP: [&str; 8] = [
     "connection",
@@ -36,7 +39,30 @@ impl OmniRouteAdapter {
     ) -> io::Result<TcpStream> {
         let host = config.target_host.as_str();
         let port = config.target_port;
-        let mut upstream = TcpStream::connect((host, port))?;
+        let connect_timeout = match config.io_timeout {
+            Some(t) => t.min(Duration::from_secs(MAX_CONNECT_TIMEOUT_SECS)),
+            None => Duration::from_secs(MAX_CONNECT_TIMEOUT_SECS),
+        };
+        let addrs: Vec<_> = (host, port).to_socket_addrs()?.collect();
+        let mut last_err: Option<io::Error> = None;
+        let mut connected: Option<TcpStream> = None;
+        for addr in addrs {
+            match TcpStream::connect_timeout(&addr, connect_timeout) {
+                Ok(stream) => {
+                    connected = Some(stream);
+                    break;
+                }
+                Err(err) => last_err = Some(err),
+            }
+        }
+        let mut upstream = connected.ok_or_else(|| {
+            last_err.unwrap_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    format!("No addresses resolved for {host}:{port}"),
+                )
+            })
+        })?;
         if let Some(timeout) = config.io_timeout {
             upstream.set_read_timeout(Some(timeout))?;
             upstream.set_write_timeout(Some(timeout))?;

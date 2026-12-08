@@ -66,11 +66,14 @@ impl SqliteStorage {
             Connection::open(&db_path)?
         };
 
-        // Enable WAL mode and foreign keys for durability and concurrent performance
+        // Enable WAL mode, busy_timeout, and foreign keys for durability and concurrent performance
         let _ = conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA foreign_keys = ON;
-             PRAGMA synchronous = NORMAL;",
+             PRAGMA synchronous = NORMAL;
+             PRAGMA busy_timeout = 5000;
+             PRAGMA cache_size = -16000;
+             PRAGMA temp_store = MEMORY;",
         );
 
         let storage = Self {

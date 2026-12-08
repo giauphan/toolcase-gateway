@@ -180,17 +180,28 @@ fn connect_tcp_with_timeout(host: &str, port: u16, timeout: Duration) -> io::Res
     }))
 }
 
+fn shared_proxy_tls_config() -> io::Result<Arc<rustls::ClientConfig>> {
+    static TLS_CONFIG: std::sync::OnceLock<Result<Arc<rustls::ClientConfig>, String>> =
+        std::sync::OnceLock::new();
+    let cached = TLS_CONFIG.get_or_init(|| {
+        let mut root_store = rustls::RootCertStore::empty();
+        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let tls_config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|err| format!("Failed to initialize proxy TLS config: {err}"))?
+            .with_root_certificates(root_store)
+            .with_no_client_auth();
+        Ok(Arc::new(tls_config))
+    });
+    cached
+        .as_ref()
+        .map(Arc::clone)
+        .map_err(|msg| io::Error::other(msg.clone()))
+}
+
 fn wrap_proxy_tls(tcp: TcpStream, proxy_host: &str) -> io::Result<ProxiedStream> {
-    let mut root_store = rustls::RootCertStore::empty();
-    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let tls_config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|err| io::Error::other(format!("Failed to initialize proxy TLS config: {err}")))?
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
-
+    let tls_config = shared_proxy_tls_config()?;
     let server_name = ServerName::try_from(proxy_host.to_string()).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -198,7 +209,7 @@ fn wrap_proxy_tls(tcp: TcpStream, proxy_host: &str) -> io::Result<ProxiedStream>
         )
     })?;
 
-    let conn = rustls::ClientConnection::new(Arc::new(tls_config), server_name)
+    let conn = rustls::ClientConnection::new(tls_config, server_name)
         .map_err(|err| io::Error::other(format!("Failed to start proxy TLS handshake: {err}")))?;
 
     Ok(ProxiedStream::Https(Box::new(rustls::StreamOwned::new(
