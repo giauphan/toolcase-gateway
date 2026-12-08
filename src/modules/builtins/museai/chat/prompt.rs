@@ -196,7 +196,58 @@ pub fn build_muse_chat_request_with_items(
 
 pub fn extract_attachment_items(request_body: &[u8]) -> Option<Vec<serde_json::Value>> {
     let json: serde_json::Value = serde_json::from_slice(request_body).ok()?;
-    json.get("attachment_items")
+    if let Some(items) = json
+        .get("attachment_items")
         .and_then(|v| v.as_array())
-        .cloned()
+        .filter(|arr| !arr.is_empty())
+    {
+        return Some(items.clone());
+    }
+
+    // Fallback 1: top-level image/attachment fields (images, image_url, image, attachment, etc.)
+    if let Ok(atts) = crate::providers::museai::video::parse_and_validate_attachments(&json) {
+        if !atts.is_empty() {
+            let items: Vec<serde_json::Value> = atts
+                .iter()
+                .enumerate()
+                .map(|(i, att)| crate::providers::museai::video::build_attachment_item(i, att))
+                .collect();
+            return Some(items);
+        }
+    }
+
+    // Fallback 2: OpenAI multimodal messages[].content[].image_url
+    let messages = json.get("messages").and_then(|m| m.as_array())?;
+    let mut raw_urls = Vec::new();
+    for msg in messages {
+        let Some(parts) = msg.get("content").and_then(|c| c.as_array()) else {
+            continue;
+        };
+        for part in parts {
+            if part.get("type").and_then(|t| t.as_str()) != Some("image_url") {
+                continue;
+            }
+            let url_opt = part.get("image_url").and_then(|iu| {
+                iu.as_str()
+                    .or_else(|| iu.get("url").and_then(|u| u.as_str()))
+            });
+            if let Some(u) = url_opt.map(str::trim).filter(|s| !s.is_empty()) {
+                raw_urls.push(serde_json::Value::String(u.to_string()));
+            }
+        }
+    }
+    if raw_urls.is_empty() {
+        return None;
+    }
+    let synthetic = serde_json::json!({ "images": raw_urls });
+    let atts = crate::providers::museai::video::parse_and_validate_attachments(&synthetic).ok()?;
+    if atts.is_empty() {
+        return None;
+    }
+    Some(
+        atts.iter()
+            .enumerate()
+            .map(|(i, att)| crate::providers::museai::video::build_attachment_item(i, att))
+            .collect(),
+    )
 }

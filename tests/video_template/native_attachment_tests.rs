@@ -126,3 +126,112 @@ fn test_multipart_video_request_populates_attachment_items() {
     assert!(vpath.starts_with("workspace/your_files/img-upload-"));
     assert!(vpath.ends_with(".png"));
 }
+
+#[test]
+fn test_video_data_uri_upload_preserves_decodable_base64_for_cvm_upload() {
+    use base64::engine::general_purpose::STANDARD as BASE64;
+    use base64::Engine;
+
+    let raw_png: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01";
+    let data_uri = format!("data:image/png;base64,{}", BASE64.encode(raw_png));
+    let payload = serde_json::json!({
+        "prompt": "Animate uploaded image",
+        "images": [data_uri]
+    });
+
+    let req = parse_and_validate_video_request(&serde_json::to_vec(&payload).unwrap())
+        .expect("video request with data URI must succeed");
+
+    // Compact summary preserved for persistence/logs
+    assert!(req
+        .attachment_url
+        .as_deref()
+        .unwrap_or("")
+        .contains("bytes>"));
+
+    // Attachment item carries real decodable base64 for CVM /fs/write upload
+    let items =
+        extract_attachment_items(&req.request_json).expect("attachment_items must be present");
+    assert_eq!(items.len(), 1);
+    let wire_uri = items[0]["data_uri"]
+        .as_str()
+        .expect("data_uri must be string");
+    let (_, b64) = wire_uri.split_once(";base64,").expect("base64 prefix");
+    let decoded = BASE64
+        .decode(b64)
+        .expect("attachment data_uri must decode to original bytes");
+    assert_eq!(decoded, raw_png);
+}
+
+#[test]
+fn test_image_request_supports_data_uri_and_multipart_attachments() {
+    use base64::engine::general_purpose::STANDARD as BASE64;
+    use base64::Engine;
+    use toolcase_gateway::museai::parse_and_validate_image_request;
+
+    let raw_png: &[u8] =
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15c4";
+    let data_uri = format!("data:image/png;base64,{}", BASE64.encode(raw_png));
+    let json_payload = serde_json::json!({
+        "prompt": "Restyle this uploaded portrait as watercolor",
+        "images": [data_uri]
+    });
+    let req = parse_and_validate_image_request(&serde_json::to_vec(&json_payload).unwrap())
+        .expect("image request with data URI must succeed");
+    let items = extract_attachment_items(&req.request_json)
+        .expect("image request must populate attachment_items");
+    assert_eq!(items.len(), 1);
+    let wire_uri = items[0]["data_uri"].as_str().unwrap();
+    let (_, b64) = wire_uri.split_once(";base64,").unwrap();
+    assert_eq!(BASE64.decode(b64).unwrap(), raw_png);
+
+    // Also verify multipart/form-data upload on create-image
+    let boundary = "---------------------------imageupload123";
+    let mut body = Vec::new();
+    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    body.extend_from_slice(b"Content-Disposition: form-data; name=\"prompt\"\r\n\r\n");
+    body.extend_from_slice(b"Enhance this uploaded photo\r\n");
+    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    body.extend_from_slice(
+        b"Content-Disposition: form-data; name=\"image\"; filename=\"photo.png\"\r\n",
+    );
+    body.extend_from_slice(b"Content-Type: image/png\r\n\r\n");
+    body.extend_from_slice(raw_png);
+    body.extend_from_slice(b"\r\n");
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+
+    let mp_req =
+        parse_and_validate_image_request(&body).expect("multipart image request must succeed");
+    let mp_items = extract_attachment_items(&mp_req.request_json)
+        .expect("multipart image request must populate attachment_items");
+    assert_eq!(mp_items.len(), 1);
+    assert_eq!(mp_items[0]["type"], "file_ref");
+}
+
+#[test]
+fn test_chat_completions_extracts_multimodal_image_url_attachments() {
+    use base64::engine::general_purpose::STANDARD as BASE64;
+    use base64::Engine;
+
+    let raw_png: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+    let data_uri = format!("data:image/png;base64,{}", BASE64.encode(raw_png));
+    let chat_req = serde_json::json!({
+        "model": "muse",
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Describe this image"},
+                    {"type": "image_url", "image_url": {"url": data_uri}}
+                ]
+            }
+        ]
+    });
+
+    let items = extract_attachment_items(&serde_json::to_vec(&chat_req).unwrap())
+        .expect("multimodal chat request must extract attachment_items");
+    assert_eq!(items.len(), 1);
+    let wire_uri = items[0]["data_uri"].as_str().unwrap();
+    let (_, b64) = wire_uri.split_once(";base64,").unwrap();
+    assert_eq!(BASE64.decode(b64).unwrap(), raw_png);
+}

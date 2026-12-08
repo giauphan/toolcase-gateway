@@ -228,7 +228,7 @@ fn build_full_prompt(
     }
 }
 
-fn build_attachment_item(i: usize, att: &VideoAttachment) -> serde_json::Value {
+pub(crate) fn build_attachment_item(i: usize, att: &VideoAttachment) -> serde_json::Value {
     match att {
         VideoAttachment::InternalImage { job_id, path } => {
             let filename = format!("{job_id}.png");
@@ -252,12 +252,15 @@ fn build_attachment_item(i: usize, att: &VideoAttachment) -> serde_json::Value {
             };
             let filename = format!("upload_{}.{ext}", i + 1);
             let vm_path = format!("workspace/your_files/{filename}");
+            let data_uri = att
+                .raw_data_uri()
+                .unwrap_or_else(|| att.as_reference().to_string());
             serde_json::json!({
                 "type": "file_ref",
                 "mime_type": mime_type,
                 "filename": filename,
                 "path": vm_path,
-                "data_uri": att.as_reference()
+                "data_uri": data_uri
             })
         }
         VideoAttachment::ExternalUrl { url } => {
