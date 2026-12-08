@@ -61,6 +61,7 @@ fn test_framework_multi_stream_logging() {
 
     // 1. Info log
     logger.log("INFO", "server", "Server successfully bound on port 20129");
+    logger.flush();
     let gw_file = test_dir.join("gateway.log");
     let daily_gw_file = test_dir.join(format!("gateway-{today}.log"));
     assert!(gw_file.is_file(), "gateway.log must exist");
@@ -72,6 +73,7 @@ fn test_framework_multi_stream_logging() {
     // 2. Error and Warning logs
     logger.log("WARN", "proxy", "Upstream target returned 429 slow down");
     logger.log("ERROR", "handler", "Database connection reset");
+    logger.flush();
     let err_file = test_dir.join("error.log");
     let daily_err_file = test_dir.join(format!("error-{today}.log"));
     assert!(err_file.is_file(), "error.log must exist");
@@ -86,6 +88,7 @@ fn test_framework_multi_stream_logging() {
 
     // 3. Access log
     logger.log_access("POST", "/muse-ai/v1/create-video", "192.168.1.100");
+    logger.flush();
     let acc_file = test_dir.join("access.log");
     let daily_acc_file = test_dir.join(format!("access-{today}.log"));
     assert!(acc_file.is_file(), "access.log must exist");
@@ -206,6 +209,7 @@ fn test_logger_concurrent_writes() {
     for h in handles {
         h.join().unwrap();
     }
+    logger.flush();
 
     let gw_file = test_dir.join("gateway.log");
     let err_file = test_dir.join("error.log");
