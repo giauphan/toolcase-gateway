@@ -392,3 +392,121 @@ fn traffic_rate_limiter_respects_forwarded_ip_when_trusted() {
 
     gateway.join().unwrap();
 }
+
+#[test]
+fn api_key_guard_enforces_bearer_and_x_api_key_headers_when_configured() {
+    use std::sync::Arc;
+    use toolcase_gateway::features::auth::ApiKeyGuard;
+
+    let client_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let client_port = client_listener.local_addr().unwrap().port();
+    let token_val = format!("gw-test-{}", std::process::id());
+    let guard = Arc::new(ApiKeyGuard::from_keys(vec![token_val.clone()]));
+    let store = toolcase_gateway::config::ConfigStore::new(test_config(), ".env".into())
+        .with_api_key_guard(guard);
+
+    let gateway = thread::spawn(move || {
+        for _ in 0..4 {
+            let (client, _) = client_listener.accept().unwrap();
+            let _ = toolcase_gateway::routes::route_request(client, &store);
+        }
+    });
+
+    let send_req = |extra_header: &str| -> (u16, String) {
+        let mut s = TcpStream::connect(("127.0.0.1", client_port)).unwrap();
+        let raw = format!(
+            "GET /muse-ai/v1/models HTTP/1.1\r\nHost: localhost\r\n{extra_header}Connection: close\r\n\r\n"
+        );
+        s.write_all(raw.as_bytes()).unwrap();
+        s.flush().unwrap();
+        let head = read_response_head(&mut s).unwrap();
+        let mut body = head.buffered_body.clone();
+        let _ = s.read_to_end(&mut body);
+        (head.status, String::from_utf8_lossy(&body).into_owned())
+    };
+
+    // Missing key -> 401
+    let (s1, b1) = send_req("");
+    assert_eq!(s1, 401);
+    assert!(b1.contains("UNAUTHORIZED"));
+
+    // Wrong key -> 401
+    let (s2, _) = send_req("Authorization: Bearer wrong-token\r\n");
+    assert_eq!(s2, 401);
+
+    // Valid Bearer token -> allowed (not 401)
+    let (s3, _) = send_req(&format!("Authorization: Bearer {token_val}\r\n"));
+    assert_ne!(s3, 401);
+
+    // Valid X-API-Key -> allowed (not 401)
+    let (s4, _) = send_req(&format!("X-API-Key: {token_val}\r\n"));
+    assert_ne!(s4, 401);
+
+    gateway.join().unwrap();
+}
+
+#[test]
+fn mcp_tools_call_rejects_invalid_schema_arguments_with_invalid_params() {
+    let store = toolcase_gateway::config::ConfigStore::new(test_config(), ".env".into());
+    // gateway_get_module_info requires "id" (string)
+    let missing_req = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"gateway_get_module_info","arguments":{}}}"#;
+    let resp_str =
+        toolcase_gateway::api::mcp::process_json_rpc(missing_req, &store).expect("rpc response");
+    assert!(resp_str.contains("-32602"));
+    assert!(resp_str.contains("Missing parameter 'id'"));
+
+    let wrong_type = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"gateway_get_module_info","arguments":{"id":123}}}"#;
+    let resp_type =
+        toolcase_gateway::api::mcp::process_json_rpc(wrong_type, &store).expect("rpc response");
+    assert!(resp_type.contains("-32602"));
+    assert!(resp_type.contains("expected type 'string'"));
+}
+
+#[test]
+fn muse_output_contract_fails_closed_on_mismatched_media_urls() {
+    use toolcase_gateway::museai::{image_job_response, ImageJobRecord};
+
+    // Completed image job accidentally carrying a video link must fail closed
+    let bad_image = ImageJobRecord {
+        job_id: "image-contract-test".into(),
+        owner_id: "owner".into(),
+        model: "muse-image".into(),
+        requested_model: "muse-image".into(),
+        prompt: "sunset".into(),
+        aspect_ratio: "1:1".into(),
+        thread_id: None,
+        requested_thread_id: None,
+        created_at: 1,
+        last_activity_at: 1,
+        status: "completed".into(),
+        media_validated: true,
+        output_verified: true,
+        image_url: "/muse-ai/v1/videos/video-999/content".into(),
+        submission_key: None,
+        error: None,
+    };
+    let resp = image_job_response(&bad_image);
+    assert_eq!(resp["status"], "failed");
+    assert_eq!(resp["image_url"], "");
+    assert_eq!(resp["data"].as_array().map(Vec::len), Some(0));
+    assert_eq!(resp["media_validated"], false);
+    assert!(resp["error"]
+        .as_str()
+        .unwrap_or("")
+        .contains("contract violation"));
+
+    // Failed image job must never leak stale image URLs or embedded credentials
+    let failed_image = ImageJobRecord {
+        status: "failed".into(),
+        image_url: "/muse-ai/v1/images/stale/content".into(),
+        error: Some("proxy error https://u1:p1@proxy.example.com:443".into()),
+        ..bad_image
+    };
+    let resp_failed = image_job_response(&failed_image);
+    assert_eq!(resp_failed["status"], "failed");
+    assert_eq!(resp_failed["image_url"], "");
+    assert_eq!(resp_failed["data"].as_array().map(Vec::len), Some(0));
+    let err_str = resp_failed["error"].as_str().unwrap_or("");
+    assert!(!err_str.contains("u1:p1"));
+    assert!(err_str.contains("[REDACTED]"));
+}

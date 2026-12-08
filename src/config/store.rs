@@ -40,6 +40,7 @@ pub struct ConfigStore {
     next_removal_gen: Arc<AtomicU64>,
     admission: Arc<crate::runtime::admission::AdmissionController>,
     rate_limiter: Arc<crate::runtime::rate_limit::TrafficRateLimiter>,
+    api_key_guard: Arc<crate::features::auth::ApiKeyGuard>,
     pub module_registry: Arc<RwLock<crate::gateway::modules::ModuleRegistry>>,
     pub storage: Arc<dyn crate::storage::StorageRepository>,
     ui_auth: Arc<crate::features::auth::UiAuthState>,
@@ -157,6 +158,7 @@ impl ConfigStore {
             rate_limiter: Arc::new(crate::runtime::rate_limit::TrafficRateLimiter::new(
                 crate::runtime::rate_limit::RateLimitConfig::default(),
             )),
+            api_key_guard: Arc::new(crate::features::auth::ApiKeyGuard::default()),
             module_registry: Arc::new(RwLock::new(reg)),
             ui_auth: Arc::new(crate::features::auth::UiAuthState::new(storage.clone())),
             storage,
@@ -187,6 +189,18 @@ impl ConfigStore {
         rate_limiter: Arc<crate::runtime::rate_limit::TrafficRateLimiter>,
     ) -> Self {
         self.rate_limiter = rate_limiter;
+        self
+    }
+
+    pub fn api_key_guard(&self) -> Arc<crate::features::auth::ApiKeyGuard> {
+        self.api_key_guard.clone()
+    }
+
+    pub fn with_api_key_guard(
+        mut self,
+        api_key_guard: Arc<crate::features::auth::ApiKeyGuard>,
+    ) -> Self {
+        self.api_key_guard = api_key_guard;
         self
     }
 

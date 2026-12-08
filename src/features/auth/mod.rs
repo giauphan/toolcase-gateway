@@ -1,5 +1,6 @@
 //! UI authentication subsystem: password hashing, session lifecycle, route policy, middleware, and handlers.
 
+pub mod api_key;
 mod credentials;
 pub mod handlers;
 mod http_helpers;
@@ -13,6 +14,7 @@ pub mod session;
 mod session_persistence;
 mod types;
 
+pub use api_key::{enforce_api_key, ApiKeyGuard};
 pub use handlers::{dispatch_auth_route, dispatch_protected_auth_route};
 pub use middleware::{
     enforce_ui_auth, extract_session_token, format_clear_cookie, format_session_cookie,

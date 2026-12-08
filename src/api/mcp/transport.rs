@@ -82,12 +82,21 @@ pub fn process_json_rpc(raw_line: &str, store: &ConfigStore) -> Option<String> {
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            match crate::features::mcp::call_tool(name, &args, store) {
+            match crate::features::mcp::call_tool_checked(name, &args, store) {
                 Ok(val) => {
                     let resp = JsonRpcResponse::success(req.id, val);
                     Some(serde_json::to_string(&resp).unwrap_or_default())
                 }
-                Err(err_msg) => {
+                Err(crate::features::mcp::McpToolError::InvalidParams(err_msg)) => {
+                    let resp = JsonRpcResponse::error(
+                        req.id,
+                        INVALID_PARAMS,
+                        &format!("Invalid tool arguments: {err_msg}"),
+                        None,
+                    );
+                    Some(serde_json::to_string(&resp).unwrap_or_default())
+                }
+                Err(crate::features::mcp::McpToolError::Execution(err_msg)) => {
                     let resp = JsonRpcResponse::error(
                         req.id,
                         INTERNAL_ERROR,

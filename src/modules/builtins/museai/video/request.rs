@@ -43,24 +43,23 @@ fn parse_request_json(request_body: &[u8]) -> io::Result<serde_json::Value> {
         return super::multipart::parse_multipart_form(request_body);
     }
 
-    serde_json::from_slice(request_body)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("Invalid JSON: {e}")))
+    let val: serde_json::Value = serde_json::from_slice(request_body)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("Invalid JSON: {e}")))?;
+    if !val.is_object() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "request body must be a JSON object",
+        ));
+    }
+    Ok(val)
 }
 
 fn extract_prompt(body: &serde_json::Value) -> io::Result<String> {
-    let prompt = body
+    let raw = body
         .get("prompt")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing 'prompt' field"))?
-        .trim()
-        .to_string();
-    if prompt.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "prompt must not be empty",
-        ));
-    }
-    Ok(prompt)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing 'prompt' field"))?;
+    crate::providers::museai::media::validate_prompt_text(raw)
 }
 
 fn load_parent_job(
@@ -147,12 +146,22 @@ fn resolve_duration(
                     .as_str()
                     .and_then(|text| text.strip_suffix('s').unwrap_or(text).parse::<u64>().ok())
             });
-            parsed.filter(|seconds| *seconds > 0).ok_or_else(|| {
+            let seconds = parsed.filter(|seconds| *seconds > 0).ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "duration must be a positive integer",
                 )
-            })
+            })?;
+            if seconds > crate::providers::museai::media::MAX_VIDEO_DURATION_SECS {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "duration exceeds maximum of {} seconds",
+                        crate::providers::museai::media::MAX_VIDEO_DURATION_SECS
+                    ),
+                ));
+            }
+            Ok(seconds)
         }
     }
 }

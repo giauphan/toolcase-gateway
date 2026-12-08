@@ -24,6 +24,39 @@ pub fn video_job_response(
             .last()
             .map(|r| r.revision_id.clone())
             .unwrap_or_else(|| "rev-1".to_string());
+        if existing.status == "completed"
+            && !crate::providers::museai::media::is_valid_video_output_url(&existing.video_url)
+        {
+            let msg = "Video output contract violation: completed job missing valid video URL";
+            return Ok(serde_json::json!({
+                "id": existing.job_id,
+                "object": "video.generation",
+                "created": existing.created_at,
+                "provider": "muse_chat",
+                "resolved_provider": "muse_chat",
+                "requested_model": existing.requested_model,
+                "resolved_model": existing.model,
+                "model": existing.model,
+                "prompt": existing.prompt,
+                "requested_aspect_ratio": existing.aspect_ratio,
+                "requested_duration": existing.duration,
+                "status": "failed",
+                "approval_status": existing.approval_status,
+                "approval_id": existing.approval_id,
+                "output_verified": false,
+                "media_validated": false,
+                "video_url": "",
+                "error": {
+                    "code": "VIDEO_OUTPUT_CONTRACT_VIOLATION",
+                    "message": msg
+                },
+                "error_message": msg,
+                "attachment_url": existing.attachment_url,
+                "attachment_urls": existing.attachment_urls,
+                "revision_id": rev_id,
+                "revisions": existing.revisions
+            }));
+        }
         return Ok(serde_json::json!({
             "id": existing.job_id,
             "object": "video.generation",
