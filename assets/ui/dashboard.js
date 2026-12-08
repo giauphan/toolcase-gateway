@@ -120,6 +120,9 @@
   const cfgMuseSessionTtl = byId("cfg-muse-session-ttl");
   const cfgMuseQueueWorkers = byId("cfg-muse-queue-workers");
   const cfgMuseMaxQueue = byId("cfg-muse-max-queue");
+  const cfgMusePoolWait = byId("cfg-muse-pool-wait");
+  const cfgMuseRotationStrategy = byId("cfg-muse-rotation-strategy");
+  const cfgMuseRoundRobin = byId("cfg-muse-round-robin");
   const cfgMuseProxy = byId("cfg-muse-proxy");
   const runMuseCleanupBtn = byId("run-muse-cleanup-btn");
   const museCleanupMsg = byId("muse-cleanup-msg");
@@ -2098,6 +2101,11 @@
     setValue(cfgMuseSessionTtl, muse.session_cache_ttl_secs != null ? muse.session_cache_ttl_secs : 300);
     setValue(cfgMuseQueueWorkers, muse.queue_workers != null ? muse.queue_workers : 32);
     setValue(cfgMuseMaxQueue, muse.max_queue_depth != null ? muse.max_queue_depth : (muse.queue_max_depth != null ? muse.queue_max_depth : 2000));
+    setValue(cfgMusePoolWait, muse.pool_wait_timeout_secs != null ? muse.pool_wait_timeout_secs : (config.museai_pool_wait_timeout_secs || 180));
+    setValue(cfgMuseRotationStrategy, muse.rotation_strategy || config.museai_rotation_strategy || "least_loaded_round_robin");
+    if (cfgMuseRoundRobin) {
+      cfgMuseRoundRobin.checked = muse.round_robin_enabled !== false && config.museai_round_robin_enabled !== false;
+    }
     setValue(cfgMuseProxy, config.museai_proxy_url || "");
   }
 
@@ -2322,6 +2330,9 @@
         session_cache_ttl_secs: parseOptionalIntegerInput(cfgMuseSessionTtl),
         queue_workers: parseOptionalIntegerInput(cfgMuseQueueWorkers),
         max_queue_depth: parseOptionalIntegerInput(cfgMuseMaxQueue),
+        pool_wait_timeout_secs: parseOptionalIntegerInput(cfgMusePoolWait),
+        rotation_strategy: cfgMuseRotationStrategy ? cfgMuseRotationStrategy.value : undefined,
+        round_robin_enabled: cfgMuseRoundRobin ? cfgMuseRoundRobin.checked : undefined,
         proxy_url: cfgMuseProxy ? cfgMuseProxy.value.trim() : undefined,
       };
 

@@ -91,6 +91,9 @@ When the gateway initializes and handles requests, configuration resolves in the
 | `GW_MUSEAI_SESSION_CACHE_TTL_SECS` | `300` | u64 | Muse AI | Duration in seconds to reuse cached Muse REST session metadata (`vm_id`, `ws_url`, `access_token`) per account before re-bootstrapping. |
 | `GW_MUSEAI_QUEUE_WORKERS` | `32` | usize | Muse AI | Fixed number of bounded worker threads draining async `create-video` and `create-image` jobs. |
 | `GW_MUSEAI_MAX_QUEUE_DEPTH` | `2000` | usize | Muse AI | Maximum queued async Muse image/video jobs before rejecting new submissions with backpressure. |
+| `GW_MUSEAI_ROUND_ROBIN_ENABLED` | `true` | bool | Muse AI | Enables multi-account round-robin rotation across active Muse accounts for video, image, and chat traffic (`false` falls back to primary-first failover). |
+| `GW_MUSEAI_ROTATION_STRATEGY` | `least_loaded_round_robin` | enum | Muse AI | Account selection policy: `least_loaded_round_robin` (default, prefers idle accounts with tie-breaking cursor) or `round_robin` (strict circular). |
+| `GW_MUSEAI_POOL_WAIT_TIMEOUT_SECS` | `180` | u64 | Muse AI | Maximum seconds a queued worker waits for an account slot when all accounts are at `GW_MUSEAI_MAX_CONCURRENT_PER_ACCOUNT`. |
 | `GW_MUSEAI_PROXY_URL` | *(empty)* | URL | Muse AI | Optional default HTTP/HTTPS proxy URL (`http://` or `https://`, optional Basic auth) used for both Muse REST requests and Noise WebSocket `CONNECT` tunneling (bypassed for loopback hosts). Use a **US-region** proxy for Muse video generation. |
 | `GW_MUSEAI_AUTO_CLEANUP_THREADS` | `true` | bool | Muse AI | Automatically clean up background worker threads after retention expiry. |
 | `GW_MUSEAI_THREAD_RETENTION_SECS` | `172800` | u64 | Muse AI | Duration in seconds before inactive worker sessions, video jobs, and media are reclaimed (e.g. `7200` = 2 hours, `172800` = 2 days; `0` = immediate ephemeral deletion). |

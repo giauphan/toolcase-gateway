@@ -335,7 +335,10 @@ fn test_live_muse_activation_flow_config_har_and_route_dispatch() {
         "account_cooldown_secs": 45,
         "session_cache_ttl_secs": 120,
         "queue_workers": 4,
-        "max_queue_depth": 128
+        "max_queue_depth": 128,
+        "round_robin_enabled": true,
+        "rotation_strategy": "round_robin",
+        "pool_wait_timeout_secs": 240
     });
     let (cfg_head, cfg_body) = request_gateway(
         "POST",
@@ -344,14 +347,28 @@ fn test_live_muse_activation_flow_config_har_and_route_dispatch() {
         &store,
     );
     assert_eq!(cfg_head.status, 200);
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&cfg_body).unwrap()["ok"],
-        true
-    );
+    let cfg_json = serde_json::from_slice::<serde_json::Value>(&cfg_body).unwrap();
+    assert_eq!(cfg_json["ok"], true);
+    assert_eq!(cfg_json["museai"]["round_robin_enabled"], true);
+    assert_eq!(cfg_json["museai"]["rotation_strategy"], "round_robin");
+    assert_eq!(cfg_json["museai"]["pool_wait_timeout_secs"], 240);
     assert_eq!(store.muse_pool().max_concurrent_per_account(), 3);
     assert_eq!(store.muse_pool().session_cache_ttl_secs(), 120);
+    assert!(store.muse_pool().round_robin_enabled());
+    assert_eq!(
+        store.muse_pool().rotation_strategy().as_str(),
+        "round_robin"
+    );
+    assert_eq!(store.muse_pool().pool_wait_timeout_secs(), 240);
     assert_eq!(store.muse_queue().worker_count(), 4);
     assert_eq!(store.muse_queue().max_depth(), 128);
+
+    let (pub_cfg_head, pub_cfg_body) = request_gateway("GET", "/muse-ai/v1/config", &[], &store);
+    assert_eq!(pub_cfg_head.status, 200);
+    let pub_cfg_json = serde_json::from_slice::<serde_json::Value>(&pub_cfg_body).unwrap();
+    assert_eq!(pub_cfg_json["pool"]["round_robin_enabled"], true);
+    assert_eq!(pub_cfg_json["pool"]["rotation_strategy"], "round_robin");
+    assert_eq!(pub_cfg_json["pool"]["pool_wait_timeout_secs"], 240);
 
     // 2. Pool-add HAR import via /muse-ai/v1/config/har?account=team%20alpha preserves .env.
     let session_json = serde_json::json!({

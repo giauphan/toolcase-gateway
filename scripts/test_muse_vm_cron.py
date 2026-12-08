@@ -1,0 +1,294 @@
+#!/usr/bin/env python3
+"""Unit tests for scripts/muse_vm_cron.py (status verification, auto-switch, .env atomic update)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import muse_vm_cron as cron  # noqa: E402
+
+
+class TestMuseVmCron(unittest.TestCase):
+    def test_inspect_muse_ssr_html_active_and_inactive_cases(self) -> None:
+        ok_html = '<html><script>self.__next_f.push([1,"{\\"hasHatchAccess\\":true,\\"waitlistStatus\\":\\"admitted\\"}"])</script></html>'
+        ok, reason = cron.inspect_muse_ssr_html(ok_html, "https://muse.ai/")
+        self.assertTrue(ok)
+        self.assertEqual(reason, "ok")
+
+        ok_login, reason_login = cron.inspect_muse_ssr_html(ok_html, "https://muse.ai/login")
+        self.assertFalse(ok_login)
+        self.assertEqual(reason_login, "cookie_expired_login_redirect")
+
+        ok_ban, reason_ban = cron.inspect_muse_ssr_html(
+            "<html><body>Your account has been suspended</body></html>", "https://muse.ai/"
+        )
+        self.assertFalse(ok_ban)
+        self.assertIn("ban_or_verification_gate", reason_ban)
+
+    def test_verify_account_status_retrieves_vm_id_and_falls_back_on_proxy_407(self) -> None:
+        calls: list[tuple[str, str | None]] = []
+
+        def fake_http(url: str, *, proxy_url: str | None = None, **_kwargs):
+            calls.append((url, proxy_url))
+            if url.endswith("/"):
+                return (
+                    200,
+                    "https://muse.ai/",
+                    '{"hasHatchAccess":true,"waitlistStatus":"admitted"}',
+                )
+            if "/api/session" in url:
+                if proxy_url == "http://bad-proxy:443":
+                    return (407, url, "")
+                return (
+                    200,
+                    url,
+                    json.dumps(
+                        {
+                            "status": "assigned",
+                            "vm_id": "vm-live-999",
+                            "endpoint_url": "wss://vm-live-999.metaaivm.com/",
+                            "vm_state": "RUNNING",
+                            "notary_token": "notary-xyz",
+                        }
+                    ),
+                )
+            return (200, url, "{}")
+
+        res = cron.verify_account_status(
+            {
+                "id": "acc-1",
+                "label": "acc-1@genrostore.com",
+                "base_url": "https://muse.ai",
+                "cookie": "hatch_sess=valid",
+                "proxy_url": "http://bad-proxy:443",
+            },
+            fallback_proxies=["http://good-proxy:443"],
+            http_fn=fake_http,
+        )
+        self.assertTrue(res.active)
+        self.assertEqual(res.vm_id, "vm-live-999")
+        self.assertEqual(res.ws_url, "wss://vm-live-999.metaaivm.com/")
+        self.assertEqual(res.notary_token, "notary-xyz")
+        self.assertEqual(res.proxy_used, "http://good-proxy:443")
+
+    def test_select_primary_auto_switches_when_current_becomes_inactive(self) -> None:
+        results = [
+            cron.AccountCheckResult(account_id="acc-1", label="a1", active=False, reason="ban"),
+            cron.AccountCheckResult(account_id="acc-2", label="a2", active=True, vm_id="vm-2"),
+            cron.AccountCheckResult(account_id="acc-3", label="a3", active=True, vm_id="vm-3"),
+        ]
+        selected, switched = cron.select_primary_active_account(results, "acc-1")
+        self.assertTrue(switched)
+        self.assertIsNotNone(selected)
+        assert selected is not None
+        self.assertEqual(selected.account_id, "acc-2")
+        self.assertEqual(selected.vm_id, "vm-2")
+
+        # Circular wrap: if acc-3 was primary and becomes inactive, switches to acc-2 (since acc-1 is inactive)
+        results2 = [
+            cron.AccountCheckResult(account_id="acc-1", label="a1", active=False, reason="ban"),
+            cron.AccountCheckResult(account_id="acc-2", label="a2", active=True, vm_id="vm-2"),
+            cron.AccountCheckResult(account_id="acc-3", label="a3", active=False, reason="401"),
+        ]
+        selected2, switched2 = cron.select_primary_active_account(results2, "acc-3")
+        self.assertTrue(switched2)
+        assert selected2 is not None
+        self.assertEqual(selected2.account_id, "acc-2")
+
+        # No switch when previous primary remains active
+        selected3, switched3 = cron.select_primary_active_account(results, "acc-3")
+        self.assertFalse(switched3)
+        assert selected3 is not None
+        self.assertEqual(selected3.account_id, "acc-3")
+
+    def test_update_env_file_atomic_preserves_unrelated_keys(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env_path = Path(tmp) / ".env"
+            env_path.write_text(
+                "# Header\nGW_LISTEN_PORT=20129\nGW_MUSEAI_VM_ID=old-vm\n",
+                encoding="utf-8",
+            )
+            cron.update_env_file_atomic(
+                env_path,
+                {"GW_MUSEAI_VM_ID": "new-vm-123", "GW_MUSEAI_WS_URL": "wss://new-vm-123.metaaivm.com/"},
+            )
+            text = env_path.read_text(encoding="utf-8")
+            self.assertIn("# Header", text)
+            self.assertIn("GW_LISTEN_PORT=20129", text)
+            self.assertIn("GW_MUSEAI_VM_ID=new-vm-123", text)
+            self.assertIn("GW_MUSEAI_WS_URL=wss://new-vm-123.metaaivm.com/", text)
+
+    def test_run_cycle_disables_inactive_account_and_switches_vm_id(self) -> None:
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import threading
+        from unittest import mock
+
+        recorded: list[tuple[str, dict]] = []
+
+        class _Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                ln = int(self.headers.get("Content-Length", "0"))
+                payload = json.loads(self.rfile.read(ln).decode("utf-8")) if ln else {}
+                recorded.append((self.path, payload))
+                body = json.dumps({"ok": True}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_args) -> None:
+                pass
+
+        srv = HTTPServer(("127.0.0.1", 0), _Handler)
+        port = srv.server_port
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                gw_dir = Path(tmp)
+                state_dir = gw_dir / ".gw_state"
+                state_dir.mkdir()
+                (gw_dir / ".env").write_text(
+                    f"GW_LISTEN_HOST=127.0.0.1\nGW_LISTEN_PORT={port}\n"
+                    "GW_UI_USERNAME=admin\nGW_UI_PASSWORD=secret\n"
+                    "GW_MUSEAI_VM_ID=vm-acc-1\n",
+                    encoding="utf-8",
+                )
+                (gw_dir / "gateway_config.json").write_text(
+                    json.dumps(
+                        {
+                            "museai_accounts": [
+                                {"id": "acc-1", "label": "a1@genrostore.com", "cookie": "c1"},
+                                {"id": "acc-2", "label": "a2@genrostore.com", "cookie": "c2"},
+                                {"id": "acc-3", "label": "a3@genrostore.com", "cookie": "c3"},
+                            ]
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                (state_dir / "muse_vm_cron_state.json").write_text(
+                    json.dumps({"primary_account_id": "acc-1"}), encoding="utf-8"
+                )
+
+                def fake_verify(acc, **_kw):
+                    aid = acc["id"]
+                    if aid == "acc-1":
+                        return cron.AccountCheckResult(
+                            account_id="acc-1", label="a1@genrostore.com", active=False, reason="ban"
+                        )
+                    return cron.AccountCheckResult(
+                        account_id=aid,
+                        label=acc["label"],
+                        active=True,
+                        vm_id=f"vm-{aid}",
+                        ws_url=f"wss://vm-{aid}.metaaivm.com/",
+                        reason="active",
+                    )
+
+                with mock.patch.object(cron, "verify_account_status", side_effect=fake_verify):
+                    summary = cron.run_cycle(gateway_dir=gw_dir)
+
+                self.assertTrue(summary["ok"])
+                self.assertTrue(summary["switched"])
+                self.assertEqual(summary["primary_account_id"], "acc-2")
+                self.assertEqual(summary["GW_MUSEAI_VM_ID"], "vm-acc-2")
+
+                env_after = cron.parse_env_file(gw_dir / ".env")
+                self.assertEqual(env_after["GW_MUSEAI_VM_ID"], "vm-acc-2")
+                self.assertEqual(env_after["GW_MUSEAI_COOKIE"], "c2")
+
+                toggles = [p for path, p in recorded if path == "/api/v1/dashboard/muse/accounts/toggle"]
+                updates = [p for path, p in recorded if path == "/api/v1/dashboard/muse/accounts/update"]
+                self.assertEqual(toggles, [{"id": "acc-1", "enabled": False}])
+                self.assertEqual([u["id"] for u in updates], ["acc-2", "acc-3"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_operator_disabled_account_stays_disabled_while_cron_disabled_recovers(self) -> None:
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import threading
+        from unittest import mock
+
+        recorded: list[tuple[str, dict]] = []
+
+        class _Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                ln = int(self.headers.get("Content-Length", "0"))
+                payload = json.loads(self.rfile.read(ln).decode("utf-8")) if ln else {}
+                recorded.append((self.path, payload))
+                body = json.dumps({"ok": True}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_args) -> None:
+                pass
+
+        srv = HTTPServer(("127.0.0.1", 0), _Handler)
+        port = srv.server_port
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                gw_dir = Path(tmp)
+                state_dir = gw_dir / ".gw_state"
+                state_dir.mkdir()
+                (gw_dir / ".env").write_text(
+                    f"GW_LISTEN_HOST=127.0.0.1\nGW_LISTEN_PORT={port}\n"
+                    "GW_UI_USERNAME=admin\nGW_UI_PASSWORD=secret\n",
+                    encoding="utf-8",
+                )
+                (gw_dir / "gateway_config.json").write_text(
+                    json.dumps(
+                        {
+                            "museai_accounts": [
+                                {"id": "op-off", "label": "op@genrostore.com", "cookie": "c0", "enabled": False},
+                                {"id": "cron-off", "label": "cr@genrostore.com", "cookie": "c1", "enabled": False},
+                                {"id": "acc-3", "label": "a3@genrostore.com", "cookie": "c3", "enabled": True},
+                            ]
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                (state_dir / "muse_vm_cron_state.json").write_text(
+                    json.dumps({"primary_account_id": "acc-3", "auto_disabled_ids": ["cron-off"]}),
+                    encoding="utf-8",
+                )
+
+                def fake_verify(acc, **_kw):
+                    aid = acc["id"]
+                    return cron.AccountCheckResult(
+                        account_id=aid,
+                        label=acc["label"],
+                        active=True,
+                        vm_id=f"vm-{aid}",
+                        ws_url=f"wss://vm-{aid}.metaaivm.com/",
+                        reason="active",
+                    )
+
+                with mock.patch.object(cron, "verify_account_status", side_effect=fake_verify):
+                    summary = cron.run_cycle(gateway_dir=gw_dir)
+
+                self.assertTrue(summary["ok"])
+                updates = [p for path, p in recorded if path == "/api/v1/dashboard/muse/accounts/update"]
+                self.assertEqual([u["id"] for u in updates], ["cron-off", "acc-3"])
+                self.assertTrue(updates[0].get("enabled"))
+                self.assertNotIn("enabled", updates[1])
+                state_after = json.loads((state_dir / "muse_vm_cron_state.json").read_text(encoding="utf-8"))
+                self.assertEqual(state_after["auto_disabled_ids"], [])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

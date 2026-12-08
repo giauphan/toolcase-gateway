@@ -42,6 +42,9 @@ pub struct UpdateMuseConfigPayload {
     pub session_cache_ttl_secs: Option<u64>,
     pub queue_workers: Option<usize>,
     pub max_queue_depth: Option<usize>,
+    pub round_robin_enabled: Option<bool>,
+    pub rotation_strategy: Option<String>,
+    pub pool_wait_timeout_secs: Option<u64>,
     pub proxy_url: Option<String>,
 }
 
@@ -90,6 +93,18 @@ fn validate_muse_config_payload(payload: &UpdateMuseConfigPayload) -> Result<(),
     if let Some(depth) = payload.max_queue_depth {
         if depth == 0 {
             return Err("max_queue_depth must be greater than 0");
+        }
+    }
+    if let Some(ref strategy) = payload.rotation_strategy {
+        if crate::providers::museai::accounts::RotationStrategy::parse(strategy).is_none() {
+            return Err(
+                "rotation_strategy must be one of: 'least_loaded_round_robin', 'round_robin'",
+            );
+        }
+    }
+    if let Some(wait_secs) = payload.pool_wait_timeout_secs {
+        if wait_secs == 0 {
+            return Err("pool_wait_timeout_secs must be greater than 0");
         }
     }
     Ok(())
@@ -189,6 +204,9 @@ fn apply_muse_payload(conf: &mut Config, payload: UpdateMuseConfigPayload) {
         session_cache_ttl_secs,
         queue_workers,
         max_queue_depth,
+        round_robin_enabled,
+        rotation_strategy,
+        pool_wait_timeout_secs,
         proxy_url,
     } = payload;
 
@@ -216,6 +234,18 @@ fn apply_muse_payload(conf: &mut Config, payload: UpdateMuseConfigPayload) {
     }
     if let Some(depth) = max_queue_depth.filter(|&n| n > 0) {
         conf.museai_max_queue_depth = depth;
+    }
+    if let Some(rr) = round_robin_enabled {
+        conf.museai_round_robin_enabled = rr;
+    }
+    if let Some(ref strategy) = rotation_strategy {
+        if let Some(parsed) = crate::providers::museai::accounts::RotationStrategy::parse(strategy)
+        {
+            conf.museai_rotation_strategy = parsed.as_str().to_string();
+        }
+    }
+    if let Some(wait_secs) = pool_wait_timeout_secs.filter(|&n| n > 0) {
+        conf.museai_pool_wait_timeout_secs = wait_secs;
     }
 
     if let Some(cleanup) = auto_cleanup_threads {
@@ -260,12 +290,22 @@ pub fn handle_update_muse_config(
         return write_error(client, 400, "Bad Request", msg);
     }
 
+    let touched_default_creds = payload.cookie.is_some()
+        || payload.access_token.is_some()
+        || payload.notary_token.is_some()
+        || payload.ws_url.is_some()
+        || payload.vm_id.is_some();
+
     {
         let mut conf = store.write_guard();
         apply_muse_payload(&mut conf, payload);
     }
 
-    store.sync_default_muse_account_from_config();
+    if touched_default_creds || store.muse_pool().account_count() == 0 {
+        store.sync_default_muse_account_from_config();
+    } else {
+        store.sync_muse_accounts_to_config_and_storage();
+    }
     if let Err(err) = store.save_to_persistent_file() {
         return write_error(
             client,
@@ -305,6 +345,14 @@ pub fn handle_update_muse_config(
             "auto_cleanup_threads": snapshot.museai_auto_cleanup_threads,
             "thread_retention_secs": snapshot.museai_thread_retention_secs,
             "cleanup_interval_secs": snapshot.museai_cleanup_interval_secs,
+            "round_robin_enabled": snapshot.museai_round_robin_enabled,
+            "rotation_strategy": snapshot.museai_rotation_strategy,
+            "pool_wait_timeout_secs": snapshot.museai_pool_wait_timeout_secs,
+            "max_concurrent_per_account": snapshot.museai_max_concurrent_per_account,
+            "account_cooldown_secs": snapshot.museai_account_cooldown_secs,
+            "session_cache_ttl_secs": snapshot.museai_session_cache_ttl_secs,
+            "queue_workers": snapshot.museai_queue_workers,
+            "max_queue_depth": snapshot.museai_max_queue_depth,
             "cleanup_stats": crate::museai::get_cleanup_stats(),
             "config_storage": store.config_file.file_name().unwrap_or_default().to_string_lossy(),
         }

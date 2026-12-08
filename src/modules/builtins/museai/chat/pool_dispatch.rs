@@ -70,7 +70,8 @@ fn acquire_account_with_wait(
     specific_id: Option<&str>,
 ) -> io::Result<MuseAccountLease> {
     let exclude_refs: Vec<&str> = exclude_ids.iter().map(String::as_str).collect();
-    pool.acquire_with_wait(&exclude_refs, specific_id, Duration::from_secs(15))
+    let wait_secs = pool.pool_wait_timeout_secs().max(1);
+    pool.acquire_with_wait(&exclude_refs, specific_id, Duration::from_secs(wait_secs))
 }
 
 pub fn request_museai_chat_completion_with_pool(
@@ -118,7 +119,7 @@ pub fn request_museai_chat_completion_with_pool(
         }
     }
 
-    let max_attempts = pool.healthy_account_count().clamp(1, 5);
+    let max_attempts = pool.healthy_account_count().clamp(1, 16);
     let mut tried_ids = Vec::with_capacity(max_attempts);
     let mut last_err: Option<io::Error> = None;
 
@@ -131,6 +132,18 @@ pub fn request_museai_chat_completion_with_pool(
             }
         };
         let acc_id = lease.account_id().to_string();
+        let acc_label = lease.account().label.clone();
+        crate::runtime::logger::log_message(
+            "INFO",
+            "museai_chat",
+            &format!(
+                "Acquired pooled Muse account id={} label='{}' strategy={} rr_enabled={}",
+                acc_id,
+                acc_label,
+                pool.rotation_strategy().as_str(),
+                pool.round_robin_enabled()
+            ),
+        );
         match run_leased_attempt(
             pool,
             &lease,

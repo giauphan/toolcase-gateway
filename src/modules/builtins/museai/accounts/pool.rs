@@ -1,8 +1,9 @@
 //! Thread-safe round-robin pool coordinator for Muse AI accounts.
 
+use super::selector::{select_account_by_strategy, AccountCandidate, RotationStrategy};
 use super::types::{CachedMuseSession, MuseAccount, MuseAccountSummary};
 use crate::config::Config;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -25,6 +26,9 @@ struct MuseAccountPoolState {
     max_concurrent_per_account: AtomicUsize,
     cooldown_secs: AtomicU64,
     session_cache_ttl_secs: AtomicU64,
+    round_robin_enabled: AtomicBool,
+    rotation_strategy: AtomicU8,
+    pool_wait_timeout_secs: AtomicU64,
     wait_lock: Mutex<()>,
     wait_cv: Condvar,
 }
@@ -132,6 +136,9 @@ impl MuseAccountPool {
                 max_concurrent_per_account: AtomicUsize::new(max_concurrent_per_account.max(1)),
                 cooldown_secs: AtomicU64::new(cooldown_secs.max(1)),
                 session_cache_ttl_secs: AtomicU64::new(session_cache_ttl_secs),
+                round_robin_enabled: AtomicBool::new(true),
+                rotation_strategy: AtomicU8::new(RotationStrategy::LeastLoadedRoundRobin as u8),
+                pool_wait_timeout_secs: AtomicU64::new(180),
                 wait_lock: Mutex::new(()),
                 wait_cv: Condvar::new(),
             }),
@@ -145,12 +152,18 @@ impl MuseAccountPool {
                 initial.push(default_acc);
             }
         }
-        Self::new(
+        let pool = Self::new(
             initial,
             config.museai_max_concurrent_per_account,
             config.museai_account_cooldown_secs,
             config.museai_session_cache_ttl_secs,
-        )
+        );
+        pool.update_routing_policy(
+            config.museai_round_robin_enabled,
+            RotationStrategy::parse(&config.museai_rotation_strategy).unwrap_or_default(),
+            config.museai_pool_wait_timeout_secs,
+        );
+        pool
     }
 
     pub fn update_limits(
@@ -171,6 +184,39 @@ impl MuseAccountPool {
         if let Ok(_wait_guard) = self.state.wait_lock.lock() {
             self.state.wait_cv.notify_all();
         }
+    }
+
+    /// Updates round-robin rotation policy and pool concurrency wait timeout atomically.
+    pub fn update_routing_policy(
+        &self,
+        round_robin_enabled: bool,
+        rotation_strategy: RotationStrategy,
+        pool_wait_timeout_secs: u64,
+    ) {
+        self.state
+            .round_robin_enabled
+            .store(round_robin_enabled, Ordering::Relaxed);
+        self.state
+            .rotation_strategy
+            .store(rotation_strategy as u8, Ordering::Relaxed);
+        self.state
+            .pool_wait_timeout_secs
+            .store(pool_wait_timeout_secs.max(1), Ordering::Relaxed);
+        if let Ok(_wait_guard) = self.state.wait_lock.lock() {
+            self.state.wait_cv.notify_all();
+        }
+    }
+
+    pub fn round_robin_enabled(&self) -> bool {
+        self.state.round_robin_enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn rotation_strategy(&self) -> RotationStrategy {
+        RotationStrategy::from_u8(self.state.rotation_strategy.load(Ordering::Relaxed))
+    }
+
+    pub fn pool_wait_timeout_secs(&self) -> u64 {
+        self.state.pool_wait_timeout_secs.load(Ordering::Relaxed)
     }
 
     /// Wait up to `timeout` for a lease using a condition variable instead of busy-polling.
@@ -313,15 +359,23 @@ impl MuseAccountPool {
                 }
             }
         }
-        let start = self.state.counter.fetch_add(1, Ordering::Relaxed) % len;
-        let selected_idx = super::selector::select_least_loaded_round_robin(
+        let round_robin_enabled = self.round_robin_enabled();
+        let strategy = self.rotation_strategy();
+        let start = if round_robin_enabled {
+            self.state.counter.load(Ordering::Relaxed) % len
+        } else {
+            0
+        };
+        let selected_idx = select_account_by_strategy(
             len,
             start,
             max_per,
+            round_robin_enabled,
+            strategy,
             exclude_ids,
             |idx| {
                 let entry = &guard[idx];
-                super::selector::AccountCandidate {
+                AccountCandidate {
                     id: entry.account.id.as_str(),
                     enabled: entry.account.enabled,
                     has_credentials: entry.account.has_credentials(),
@@ -330,6 +384,11 @@ impl MuseAccountPool {
                 }
             },
         )?;
+        if round_robin_enabled {
+            self.state
+                .counter
+                .store((selected_idx + 1) % len, Ordering::Relaxed);
+        }
         let entry = &mut guard[selected_idx];
         entry.in_flight += 1;
         Some(MuseAccountLease {
@@ -413,12 +472,6 @@ impl MuseAccountPool {
                     notary_token: config.museai_notary_token.clone(),
                     cached_at: Instant::now(),
                 });
-                if !config.museai_vm_id.is_empty() {
-                    entry.account.vm_id = config.museai_vm_id.clone();
-                }
-                if !config.museai_ws_url.is_empty() {
-                    entry.account.ws_url = config.museai_ws_url.clone();
-                }
                 entry.last_error = None;
             }
         }
@@ -600,18 +653,31 @@ impl MuseAccountPool {
                 } else {
                     0
                 };
+                let fresh_cached = e.cached_session.as_ref().filter(|c| c.is_fresh(ttl));
+                let effective_vm_id = if !e.account.vm_id.is_empty() {
+                    e.account.vm_id.clone()
+                } else {
+                    fresh_cached.map(|c| c.vm_id.clone()).unwrap_or_default()
+                };
+                let effective_ws_url = if !e.account.ws_url.is_empty() {
+                    e.account.ws_url.clone()
+                } else {
+                    fresh_cached.map(|c| c.ws_url.clone()).unwrap_or_default()
+                };
                 MuseAccountSummary {
                     id: e.account.id.clone(),
                     label: e.account.label.clone(),
                     base_url: e.account.base_url.clone(),
-                    ws_url: crate::features::har::safe_ws_url(&e.account.ws_url),
-                    vm_id: e.account.vm_id.clone(),
+                    ws_url: crate::features::har::safe_ws_url(&effective_ws_url),
+                    vm_id: effective_vm_id,
                     enabled: e.account.enabled,
                     has_cookie: !e.account.cookie.is_empty(),
-                    has_access_token: !e.account.access_token.is_empty(),
-                    has_notary_token: !e.account.notary_token.is_empty(),
+                    has_access_token: !e.account.access_token.is_empty()
+                        || fresh_cached.is_some_and(|c| !c.access_token.is_empty()),
+                    has_notary_token: !e.account.notary_token.is_empty()
+                        || fresh_cached.is_some_and(|c| !c.notary_token.is_empty()),
                     has_proxy: e.account.proxy_url.is_some(),
-                    has_cached_session: e.cached_session.as_ref().is_some_and(|c| c.is_fresh(ttl)),
+                    has_cached_session: fresh_cached.is_some(),
                     in_flight: e.in_flight,
                     on_cooldown,
                     cooldown_remaining_secs: remaining,

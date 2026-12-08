@@ -46,7 +46,21 @@ pub fn write_current_config(client: &mut TcpStream, config: &Config) -> io::Resu
     .into_iter()
     .flatten()
     .collect::<Vec<_>>();
-    let body = serde_json::json!({"source": "current", "config": fields});
+    let body = serde_json::json!({
+        "source": "current",
+        "config": fields,
+        "pool": {
+            "round_robin_enabled": config.museai_round_robin_enabled,
+            "rotation_strategy": config.museai_rotation_strategy,
+            "max_concurrent_per_account": config.museai_max_concurrent_per_account,
+            "pool_wait_timeout_secs": config.museai_pool_wait_timeout_secs,
+            "account_cooldown_secs": config.museai_account_cooldown_secs,
+            "session_cache_ttl_secs": config.museai_session_cache_ttl_secs,
+            "queue_workers": config.museai_queue_workers,
+            "max_queue_depth": config.museai_max_queue_depth,
+            "thread_retention_secs": config.museai_thread_retention_secs,
+        }
+    });
     let body = serde_json::to_string(&body).unwrap_or_else(|_| "{}".to_string());
     write!(
         client,
