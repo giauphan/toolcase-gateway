@@ -56,11 +56,12 @@ Embedded web control center at `http://127.0.0.1:28130/dashboard` (`Gateway v0.4
 - Module-scoped SQLite tables (`mod_<id>__<table>`) inside `gateway.db`, auto-provisioned from `module.json` (`database.tables`) and inspectable/creatable live under **Module Database Tables (`gateway.db`)** in `/dashboard#view-modules`.
 - Pooled HTTP client connections (`ureq::Agent`) for upstream failover cascades and loopback module forwarding, plus low-overhead `stdio-stream` module transport.
 
-### 7. Fail-Closed Security & Encrypted Storage
-- Loopback-only binding (`127.0.0.1`) by default; flags unauthorized network exposure.
-- Header injection prevention (rejects `CR`, `LF`, `NUL`) and HTTP request smuggling defense.
-- Passwords, cookies, and bearer tokens masked across all logs, status responses, and UI endpoints.
-- Embedded SQLite with AES-256-GCM envelope encryption and blind indexing for local credential storage.
+### 7. Fail-Closed Security, Traffic Protection & Strict Validation (`v0.11.0`)
+- Loopback-only binding (`127.0.0.1`) by default; optional constant-time API key / Bearer authentication (`GW_API_KEY` / `GW_API_KEYS`) for API and MCP routes alongside Admin UI session login.
+- Two-tier per-client token-bucket API rate limiter (`429 Too Many Requests` + `Retry-After` & `X-RateLimit-*` headers) with bounded client table (`4,096` IPs + 64-stripe overflow), Slowloris `15s` header-read timeout cap, and global connection/byte admission caps.
+- Strict MCP `tools/call` JSON Schema argument validation (`-32602 Invalid params`) and fail-closed Muse image/video input & output contracts (image endpoints only complete with verified image links, video endpoints only complete with verified video links, failed jobs clear URLs and redact credentials/tokens).
+- Header injection prevention (rejects `CR`, `LF`, `NUL`), HTTP request smuggling defense, and embedded SQLite with AES-256-GCM envelope encryption.
+- Muse REST and Noise WebSocket connections support HTTP/HTTPS `CONNECT` proxy tunneling (`GW_MUSEAI_PROXY_URL` or per-account `proxy_url`; use a **US-region** proxy for Muse video generation).
 
 ### 8. Optional Modules (Only If You Need Them)
 Modules are an optional extra, not required to use the gateway. If you need a custom provider or workflow, the gateway provides an optional **modular plugin system**:
