@@ -13,11 +13,14 @@ pub use muse::*;
 pub use templates::*;
 
 use crate::config::{Config, ConfigStore};
-use crate::http::{read_request_with_admission, write_error};
+use crate::http::{read_request_with_admission, write_error, write_rate_limited};
 use crate::omniroute::handle_omniroute_proxy;
+use crate::runtime::rate_limit::{classify_route, extract_client_ip, RateLimitDecision};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::time::Duration;
+
+const HEADER_READ_TIMEOUT_SECS: u64 = 15;
 
 fn write_rejection_and_drain(
     client: &mut TcpStream,
@@ -43,10 +46,20 @@ fn write_rejection_and_drain(
 
 pub fn route_request(mut client: TcpStream, store: &ConfigStore) -> io::Result<()> {
     let start = std::time::Instant::now();
-    let peer_ip = client
-        .peer_addr()
+    let peer_addr = client.peer_addr().ok();
+    let peer_ip = peer_addr
         .map(|a| a.to_string())
-        .unwrap_or_else(|_| "-".into());
+        .unwrap_or_else(|| "-".into());
+
+    // Guard against slow-header (Slowloris) clients by capping the inbound request read timeout,
+    // then restoring the configured I/O timeout before dispatching potentially long-lived handlers.
+    let snapshot_io_timeout = store.snapshot().io_timeout;
+    let header_cap = Duration::from_secs(HEADER_READ_TIMEOUT_SECS);
+    let read_timeout = match snapshot_io_timeout {
+        Some(configured) => Some(configured.min(header_cap)),
+        None => Some(header_cap),
+    };
+    let _ = client.set_read_timeout(read_timeout);
 
     let (request, _byte_guard) = match read_request_with_admission(&mut client, &store.admission())
     {
@@ -97,6 +110,36 @@ pub fn route_request(mut client: TcpStream, store: &ConfigStore) -> io::Result<(
         }
         Err(error) => return Err(error),
     };
+
+    let _ = client.set_read_timeout(snapshot_io_timeout);
+
+    // Enforce per-client two-tier API rate limiting before dispatching to handlers.
+    let clean_path = request
+        .path
+        .split('?')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('/');
+    let tier = classify_route(&request.method, clean_path);
+    let trust_proxy = store.snapshot().ui_trust_proxy_headers;
+    let client_ip = extract_client_ip(peer_addr, &request.headers, trust_proxy);
+    if let RateLimitDecision::Limited {
+        limit,
+        retry_after_secs,
+        scope,
+    } = store.rate_limiter().check(&client_ip, tier)
+    {
+        write_rate_limited(&mut client, limit, retry_after_secs, scope)?;
+        client.flush()?;
+        crate::runtime::logger::log_access_with_status(
+            &request.method,
+            &request.path,
+            &peer_ip,
+            429,
+            start.elapsed().as_millis() as u64,
+        );
+        return Ok(());
+    }
 
     let result = route_request_dispatch(&mut client, &request, store);
     let duration_ms = start.elapsed().as_millis() as u64;

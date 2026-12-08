@@ -2,7 +2,7 @@ mod response;
 
 pub use response::{
     http_status_text, io_error_to_http_status, is_loopback_origin, read_one_chunk, stream_response,
-    write_chunk, write_error, write_json_ok, MAX_STREAM_BYTES,
+    write_chunk, write_error, write_json_ok, write_rate_limited, MAX_STREAM_BYTES,
 };
 
 use std::io::{self, ErrorKind, Read};

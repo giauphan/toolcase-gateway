@@ -193,6 +193,25 @@ pub fn write_error(
     )
 }
 
+/// Writes a 429 Too Many Requests JSON response with standard rate-limit headers.
+pub fn write_rate_limited(
+    client: &mut TcpStream,
+    limit: u32,
+    retry_after_secs: u64,
+    scope: &str,
+) -> io::Result<()> {
+    let escaped_scope = escape_json_string(scope);
+    let msg = format!("Rate limit exceeded ({escaped_scope}). Retry after {retry_after_secs}s.");
+    let body = format!(
+        "{{\"error\":{{\"message\":\"{msg}\",\"code\":\"RATE_LIMIT_EXCEEDED\",\"retry_after\":{retry_after_secs},\"scope\":\"{escaped_scope}\"}},\"message\":\"{msg}\"}}"
+    );
+    write!(
+        client,
+        "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nRetry-After: {retry_after_secs}\r\nX-RateLimit-Limit: {limit}\r\nX-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: {retry_after_secs}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
 /// Maps a numeric HTTP status code to its standard reason phrase.
 pub fn http_status_text(status: u16) -> &'static str {
     match status {

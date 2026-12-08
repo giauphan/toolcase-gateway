@@ -39,6 +39,7 @@ pub struct ConfigStore {
     pending_muse_removals: Arc<Mutex<HashMap<String, u64>>>,
     next_removal_gen: Arc<AtomicU64>,
     admission: Arc<crate::runtime::admission::AdmissionController>,
+    rate_limiter: Arc<crate::runtime::rate_limit::TrafficRateLimiter>,
     pub module_registry: Arc<RwLock<crate::gateway::modules::ModuleRegistry>>,
     pub storage: Arc<dyn crate::storage::StorageRepository>,
     ui_auth: Arc<crate::features::auth::UiAuthState>,
@@ -153,6 +154,9 @@ impl ConfigStore {
                 max_connections,
                 max_in_flight_bytes,
             )),
+            rate_limiter: Arc::new(crate::runtime::rate_limit::TrafficRateLimiter::new(
+                crate::runtime::rate_limit::RateLimitConfig::default(),
+            )),
             module_registry: Arc::new(RwLock::new(reg)),
             ui_auth: Arc::new(crate::features::auth::UiAuthState::new(storage.clone())),
             storage,
@@ -171,6 +175,18 @@ impl ConfigStore {
 
     pub fn with_storage(mut self, storage: Arc<dyn crate::storage::StorageRepository>) -> Self {
         self.storage = storage;
+        self
+    }
+
+    pub fn rate_limiter(&self) -> Arc<crate::runtime::rate_limit::TrafficRateLimiter> {
+        self.rate_limiter.clone()
+    }
+
+    pub fn with_rate_limiter(
+        mut self,
+        rate_limiter: Arc<crate::runtime::rate_limit::TrafficRateLimiter>,
+    ) -> Self {
+        self.rate_limiter = rate_limiter;
         self
     }
 
