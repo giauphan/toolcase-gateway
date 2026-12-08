@@ -296,17 +296,51 @@ fn handle_get_video_with_host(
 ) -> io::Result<()> {
     match crate::providers::museai::lifecycle::load_video_job(job_id) {
         Ok(record) => {
+            let mut status = record.status.as_str();
+            let mut video_url = record.video_url.as_str();
+            let mut output_verified = record.output_verified;
+            let mut media_validated = record.media_validated;
+            let mut error_code = "VIDEO_GENERATION_FAILED";
+            let mut error_msg: Option<String> = record
+                .error
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(crate::providers::museai::media::sanitize_api_error);
+
+            if status == "completed"
+                && !crate::providers::museai::media::is_valid_video_output_url(video_url)
+            {
+                status = "failed";
+                video_url = "";
+                output_verified = false;
+                media_validated = false;
+                error_code = "VIDEO_OUTPUT_CONTRACT_VIOLATION";
+                if error_msg.is_none() {
+                    error_msg = Some(
+                        "Video output contract violation: completed job missing valid video URL"
+                            .to_string(),
+                    );
+                }
+            } else if status == "failed" {
+                video_url = "";
+                output_verified = false;
+                media_validated = false;
+                if error_msg.is_none() {
+                    error_msg = Some("Video generation failed".to_string());
+                }
+            }
+
             let mut response = serde_json::json!({
                 "id": record.job_id,
                 "object": "video.generation",
                 "created": record.created_at,
                 "provider": "muse_chat",
-                "status": record.status,
+                "status": status,
                 "approval_status": record.approval_status,
                 "approval_id": record.approval_id,
-                "output_verified": record.output_verified,
-                "media_validated": record.media_validated,
-                "video_url": record.video_url,
+                "output_verified": output_verified,
+                "media_validated": media_validated,
+                "video_url": video_url,
                 "prompt": record.prompt,
                 "model": record.model,
                 "requested_model": record.requested_model,
@@ -317,18 +351,17 @@ fn handle_get_video_with_host(
                 "last_activity_at": record.last_activity_at,
             });
             if let Some(host_str) = host {
-                if record.video_url.starts_with('/') {
-                    let full = format!("http://{}{}", host_str, record.video_url);
+                if video_url.starts_with('/') {
+                    let full = format!("http://{host_str}{video_url}");
                     response["full_video_url"] = serde_json::Value::String(full);
-                } else if !record.video_url.is_empty() {
-                    response["full_video_url"] =
-                        serde_json::Value::String(record.video_url.clone());
+                } else if !video_url.is_empty() {
+                    response["full_video_url"] = serde_json::Value::String(video_url.to_string());
                 }
             }
-            if let Some(ref err) = record.error {
+            if let Some(ref err) = error_msg {
                 response["error"] = serde_json::json!({
                     "message": err,
-                    "code": "VIDEO_GENERATION_FAILED"
+                    "code": error_code
                 });
                 response["error_message"] = serde_json::Value::String(err.clone());
             }

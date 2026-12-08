@@ -35,21 +35,28 @@ pub fn parse_and_validate_image_request(request_body: &[u8]) -> io::Result<Valid
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
     };
 
-    let prompt = body
-        .get("prompt")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "prompt is required and must not be empty",
-            )
-        })?
-        .to_string();
+    if !body.is_object() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "request body must be a JSON object",
+        ));
+    }
 
-    let raw_ratio = if let Some(ratio_val) = body.get("aspect_ratio").and_then(|v| v.as_str()) {
-        let trimmed = ratio_val.trim();
+    let raw_prompt = body.get("prompt").and_then(|v| v.as_str()).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "prompt is required and must be a string",
+        )
+    })?;
+    let prompt = crate::providers::museai::media::validate_prompt_text(raw_prompt)?;
+
+    let raw_ratio = if let Some(ratio_val) = body.get("aspect_ratio") {
+        let trimmed = ratio_val
+            .as_str()
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "aspect_ratio must be a string")
+            })?
+            .trim();
         if !SUPPORTED_IMAGE_ASPECT_RATIOS.contains(&trimmed) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -60,8 +67,11 @@ pub fn parse_and_validate_image_request(request_body: &[u8]) -> io::Result<Valid
             ));
         }
         trimmed
-    } else if let Some(size_val) = body.get("size").and_then(|v| v.as_str()) {
-        let trimmed = size_val.trim();
+    } else if let Some(size_val) = body.get("size") {
+        let trimmed = size_val
+            .as_str()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "size must be a string"))?
+            .trim();
         map_size_to_aspect_ratio(trimmed).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,

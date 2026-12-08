@@ -256,6 +256,7 @@ pub fn run() -> io::Result<()> {
     let rate_limiter = std::sync::Arc::new(crate::runtime::rate_limit::TrafficRateLimiter::new(
         crate::runtime::rate_limit::RateLimitConfig::from_env(),
     ));
+    let api_key_guard = std::sync::Arc::new(crate::features::auth::ApiKeyGuard::from_env());
     let store = ConfigStore::new_with_limits_and_config_file(
         config,
         resolve_env_file(),
@@ -263,7 +264,8 @@ pub fn run() -> io::Result<()> {
         max_connections,
         max_in_flight_bytes,
     )
-    .with_rate_limiter(rate_limiter);
+    .with_rate_limiter(rate_limiter)
+    .with_api_key_guard(api_key_guard);
     if args
         .iter()
         .any(|a| a == "--mcp" || a == "--mcp-stdio" || a == "-mcp")

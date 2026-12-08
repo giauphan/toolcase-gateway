@@ -385,10 +385,44 @@ where
 }
 
 pub fn image_job_response(record: &ImageJobRecord) -> serde_json::Value {
+    let mut status = record.status.as_str();
+    let mut image_url = record.image_url.as_str();
+    let mut output_verified = record.output_verified;
+    let mut media_validated = record.media_validated;
+    let mut error_msg: Option<String> = record
+        .error
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(crate::providers::museai::media::sanitize_api_error);
+
+    // Strict output contract: completed image jobs must return a valid image link;
+    // failed jobs must clear image links and return a sanitized error.
+    if status == "completed"
+        && !crate::providers::museai::media::is_valid_image_output_url(image_url)
+    {
+        status = "failed";
+        image_url = "";
+        output_verified = false;
+        media_validated = false;
+        if error_msg.is_none() {
+            error_msg = Some(
+                "Image output contract violation: completed job missing valid image URL"
+                    .to_string(),
+            );
+        }
+    } else if status == "failed" {
+        image_url = "";
+        output_verified = false;
+        media_validated = false;
+        if error_msg.is_none() {
+            error_msg = Some("Image generation failed".to_string());
+        }
+    }
+
     let mut data = Vec::new();
-    if !record.image_url.is_empty() {
+    if !image_url.is_empty() {
         data.push(serde_json::json!({
-            "url": record.image_url
+            "url": image_url
         }));
     }
 
@@ -404,14 +438,14 @@ pub fn image_job_response(record: &ImageJobRecord) -> serde_json::Value {
         "prompt": record.prompt,
         "aspect_ratio": record.aspect_ratio,
         "requested_aspect_ratio": record.aspect_ratio,
-        "status": record.status,
-        "output_verified": record.output_verified,
-        "media_validated": record.media_validated,
-        "image_url": record.image_url,
+        "status": status,
+        "output_verified": output_verified,
+        "media_validated": media_validated,
+        "image_url": image_url,
         "data": data
     });
-    if let Some(err) = record.error.as_deref().filter(|s| !s.trim().is_empty()) {
-        response["error"] = serde_json::Value::String(err.to_string());
+    if let Some(err) = error_msg {
+        response["error"] = serde_json::Value::String(err);
     }
     response
 }
