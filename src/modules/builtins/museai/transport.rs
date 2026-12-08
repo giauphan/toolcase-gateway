@@ -73,31 +73,35 @@ pub fn validate_proxy_url(raw_proxy: &str) -> io::Result<()> {
     })
 }
 
-/// Returns a `ureq::Agent` configured to bypass ambient HTTP/HTTPS proxies for loopback hosts.
+/// Returns a pooled `ureq::Agent` configured to bypass ambient HTTP/HTTPS proxies for loopback hosts.
 pub fn ureq_agent_for(url: &str) -> ureq::Agent {
-    let mut builder = ureq::Agent::config_builder();
-    if is_loopback_url(url) {
-        builder = builder.proxy(None);
-    }
-    ureq::Agent::new_with_config(builder.build())
+    let opts = crate::runtime::http_pool::HttpAgentOptions {
+        bypass_proxy: is_loopback_url(url),
+        ..Default::default()
+    };
+    crate::runtime::http_pool::pooled_http_agent(opts).unwrap_or_else(|_| {
+        let mut builder = ureq::Agent::config_builder();
+        if opts.bypass_proxy {
+            builder = builder.proxy(None);
+        }
+        ureq::Agent::new_with_config(builder.build())
+    })
 }
 
-/// Returns a `ureq::Agent` with optional explicit per-account HTTP/HTTPS proxy (bypassing for loopback).
+/// Returns a pooled `ureq::Agent` with optional explicit per-account HTTP/HTTPS proxy (bypassing for loopback).
 /// Fails closed with `InvalidInput` if an explicit non-empty proxy URL cannot be parsed.
 pub fn ureq_agent_for_proxy(url: &str, proxy_url: Option<&str>) -> io::Result<ureq::Agent> {
-    let mut builder = ureq::Agent::config_builder();
-    if is_loopback_url(url) {
-        builder = builder.proxy(None);
-    } else if let Some(raw_proxy) = proxy_url.map(str::trim).filter(|p| !p.is_empty()) {
-        let proxy = ureq::Proxy::new(raw_proxy).map_err(|err| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("Invalid Muse per-account proxy URL: {err}"),
-            )
-        })?;
-        builder = builder.proxy(Some(proxy));
-    }
-    Ok(ureq::Agent::new_with_config(builder.build()))
+    let opts = crate::runtime::http_pool::HttpAgentOptions {
+        bypass_proxy: is_loopback_url(url),
+        proxy_url,
+        ..Default::default()
+    };
+    crate::runtime::http_pool::pooled_http_agent(opts).map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Invalid Muse per-account proxy URL: {err}"),
+        )
+    })
 }
 
 enum MuseSocketStream {

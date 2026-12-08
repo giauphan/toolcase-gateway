@@ -293,7 +293,14 @@ pub fn run() -> io::Result<()> {
     }
     crate::museai::start_cleanup_worker_with_store(store.clone());
     let admission = store.admission();
-    let worker_pool = crate::runtime::WorkerPool::new(16);
+    let warm_workers: usize = env_or(
+        "GW_WARM_WORKERS",
+        &max_connections.clamp(32, 128).to_string(),
+    )
+    .parse()
+    .unwrap_or_else(|_| max_connections.clamp(32, 128))
+    .clamp(1, 512);
+    let worker_pool = crate::runtime::WorkerPool::new(warm_workers);
     for stream in listener.incoming() {
         let Ok(client) = stream else { continue };
         let Some(conn_guard) = admission.acquire_connection() else {
@@ -327,5 +334,6 @@ pub fn run() -> io::Result<()> {
             }
         });
     }
+    crate::runtime::logger::shutdown_logger();
     Ok(())
 }

@@ -71,6 +71,7 @@ fn test_log_rotation_and_zip_compression_when_exceeding_threshold() {
     for i in 0..100 {
         logger.log("INFO", "worker", &format!("line {i}: {line}"));
     }
+    logger.flush();
 
     // Verify at least one .zip archive was created in test_dir
     let mut zip_count = 0;
@@ -163,6 +164,7 @@ fn test_log_access_with_status_and_duration() {
     // 1. Log with status and duration
     logger.log_access_with_status("POST", "/v1/responses", "127.0.0.1", 200, 45);
     logger.log_access_with_status("POST", "/v1/chat/completions", "192.168.1.50", 502, 120);
+    logger.flush();
 
     let acc_file = test_dir.join("access.log");
     assert!(acc_file.is_file());
@@ -179,6 +181,7 @@ fn test_log_access_with_status_and_duration() {
 
     // 2. Legacy log without status preserves backwards-compatible format
     logger.log_access("GET", "/models", "10.0.0.1");
+    logger.flush();
     let content_after = fs::read_to_string(&acc_file).unwrap();
     assert!(content_after.contains(r#"[ACCESS] 10.0.0.1 "GET /models""#));
 
@@ -247,6 +250,7 @@ fn test_route_request_access_status_and_proxy_logs() {
 
     gateway_handle.join().unwrap();
     upstream_handle.join().unwrap();
+    toolcase_gateway::runtime::logger::default_logger().flush();
 
     // Verify access.log records status code and duration
     let acc_file = test_dir.join("access.log");
