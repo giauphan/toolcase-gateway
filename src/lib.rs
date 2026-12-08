@@ -126,6 +126,17 @@ pub fn run() -> io::Result<()> {
         museai_max_queue_depth: env_or("GW_MUSEAI_MAX_QUEUE_DEPTH", "2000")
             .parse()
             .unwrap_or(2000),
+        museai_round_robin_enabled: !env_or("GW_MUSEAI_ROUND_ROBIN_ENABLED", "true")
+            .eq_ignore_ascii_case("false"),
+        museai_rotation_strategy: crate::providers::museai::accounts::RotationStrategy::parse(
+            &env_or("GW_MUSEAI_ROTATION_STRATEGY", "least_loaded_round_robin"),
+        )
+        .unwrap_or_default()
+        .as_str()
+        .to_string(),
+        museai_pool_wait_timeout_secs: env_or("GW_MUSEAI_POOL_WAIT_TIMEOUT_SECS", "180")
+            .parse()
+            .unwrap_or(180),
         museai_proxy_url: env_or("GW_MUSEAI_PROXY_URL", ""),
         jev_api_keys: crate::config::parse_jev_api_keys(&env_or("GW_JEV_API_KEYS", "")),
         jev_base_url: env_or("GW_JEV_BASE_URL", "https://jev-ai.org"),

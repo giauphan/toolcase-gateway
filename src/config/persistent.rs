@@ -68,6 +68,12 @@ pub struct PersistentConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub museai_max_queue_depth: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub museai_round_robin_enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub museai_rotation_strategy: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub museai_pool_wait_timeout_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub museai_proxy_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_video_prompt: Option<String>,
@@ -143,6 +149,10 @@ impl PersistentConfig {
             museai_session_cache_ttl_secs: Some(config.museai_session_cache_ttl_secs),
             museai_queue_workers: Some(config.museai_queue_workers),
             museai_max_queue_depth: Some(config.museai_max_queue_depth),
+            museai_round_robin_enabled: Some(config.museai_round_robin_enabled),
+            museai_rotation_strategy: (!config.museai_rotation_strategy.is_empty())
+                .then(|| config.museai_rotation_strategy.clone()),
+            museai_pool_wait_timeout_secs: Some(config.museai_pool_wait_timeout_secs),
             museai_proxy_url: (!config.museai_proxy_url.is_empty())
                 .then(|| config.museai_proxy_url.clone()),
             default_video_prompt: (!config.default_video_prompt.is_empty())
@@ -293,6 +303,21 @@ impl PersistentConfig {
         if let Some(depth) = self.museai_max_queue_depth {
             if depth > 0 {
                 config.museai_max_queue_depth = depth;
+            }
+        }
+        if let Some(rr) = self.museai_round_robin_enabled {
+            config.museai_round_robin_enabled = rr;
+        }
+        if let Some(ref strategy) = self.museai_rotation_strategy {
+            if let Some(parsed) =
+                crate::providers::museai::accounts::RotationStrategy::parse(strategy)
+            {
+                config.museai_rotation_strategy = parsed.as_str().to_string();
+            }
+        }
+        if let Some(wait_secs) = self.museai_pool_wait_timeout_secs {
+            if wait_secs > 0 {
+                config.museai_pool_wait_timeout_secs = wait_secs;
             }
         }
         if let Some(ref proxy) = self.museai_proxy_url {

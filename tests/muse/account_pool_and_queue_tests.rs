@@ -684,3 +684,145 @@ fn test_muse_chat_completion_pool_rotates_and_marks_cooldown_on_401() {
     srv1.stop();
     srv2.stop();
 }
+
+#[test]
+fn test_muse_pool_wait_timeout_and_routing_policy_for_high_volume_burst() {
+    use toolcase_gateway::museai::accounts::RotationStrategy;
+
+    let accounts = vec![
+        make_account("acc-1", "Account 1", "hatch_sess=c1"),
+        make_account("acc-2", "Account 2", "hatch_sess=c2"),
+        make_account("acc-3", "Account 3", "hatch_sess=c3"),
+    ];
+    let pool = MuseAccountPool::new(accounts, 1, 60, 300);
+    pool.update_routing_policy(true, RotationStrategy::RoundRobin, 180);
+    assert!(pool.round_robin_enabled());
+    assert_eq!(pool.rotation_strategy(), RotationStrategy::RoundRobin);
+    assert_eq!(pool.pool_wait_timeout_secs(), 180);
+
+    // Saturate all 3 accounts (1 slot each = 3 total)
+    let l1 = pool.acquire_next_account(&[]).expect("lease 1");
+    let l2 = pool.acquire_next_account(&[]).expect("lease 2");
+    let l3 = pool.acquire_next_account(&[]).expect("lease 3");
+    assert_eq!(
+        vec![l1.account_id(), l2.account_id(), l3.account_id()],
+        vec!["acc-1", "acc-2", "acc-3"]
+    );
+
+    // 4th concurrent worker waits on Condvar and acquires immediately when l1 drops.
+    let pool_bg = pool.clone();
+    let waiter = thread::spawn(move || {
+        pool_bg
+            .acquire_with_wait(
+                &[],
+                None,
+                Duration::from_secs(pool_bg.pool_wait_timeout_secs()),
+            )
+            .expect("waiter acquires freed slot")
+            .account_id()
+            .to_string()
+    });
+    thread::sleep(Duration::from_millis(30));
+    drop(l1);
+    let acquired_by_waiter = waiter.join().unwrap();
+    assert_eq!(acquired_by_waiter, "acc-1");
+    drop((l2, l3));
+
+    // When round_robin_enabled is false, primary account is reused when idle.
+    pool.update_routing_policy(false, RotationStrategy::LeastLoadedRoundRobin, 120);
+    assert!(!pool.round_robin_enabled());
+    let p1 = pool.acquire_next_account(&[]).expect("primary 1");
+    assert_eq!(p1.account_id(), "acc-1");
+    drop(p1);
+    let p2 = pool.acquire_next_account(&[]).expect("primary 2");
+    assert_eq!(p2.account_id(), "acc-1");
+    drop(p2);
+}
+
+#[test]
+fn test_muse_pool_session_cache_does_not_pin_stale_vm_id_when_account_auto_detects() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let session_calls = Arc::new(AtomicUsize::new(0));
+    let session_calls_srv = Arc::clone(&session_calls);
+
+    let server = spawn_mock_muse_http_server(listener, 16, move |path| {
+        if path.contains("/api/auth/check") {
+            ("200 OK", r#"{"ok":true,"access_token":"tok"}"#.to_string())
+        } else if path.contains("/api/hatch/token") {
+            (
+                "200 OK",
+                r#"{"token":"tok","notary_token":"notary"}"#.to_string(),
+            )
+        } else if path.contains("/api/session") {
+            let n = session_calls_srv.fetch_add(1, Ordering::SeqCst);
+            let vm = if n == 0 { "vm-first" } else { "vm-rotated" };
+            (
+                "200 OK",
+                format!(
+                    r#"{{"status":"assigned","vm_id":"{vm}","endpoint_url":"wss://{vm}.metaaivm.com/","vm_state":"RUNNING"}}"#
+                ),
+            )
+        } else {
+            ("200 OK", r#"{"status":"ok"}"#.to_string())
+        }
+    });
+
+    let mut cfg = test_config();
+    cfg.museai_base_url = format!("http://127.0.0.1:{port}");
+    cfg.museai_cookie = "hatch_sess=rotate-vm".to_string();
+    cfg.museai_vm_id.clear();
+    cfg.museai_ws_url.clear();
+    cfg.museai_access_token.clear();
+
+    let acc = MuseAccount {
+        id: "acc-auto-vm".to_string(),
+        label: "auto-vm".to_string(),
+        base_url: cfg.museai_base_url.clone(),
+        cookie: cfg.museai_cookie.clone(),
+        ws_url: String::new(),
+        vm_id: String::new(),
+        access_token: String::new(),
+        notary_token: String::new(),
+        proxy_url: None,
+        enabled: true,
+    };
+    let pool = MuseAccountPool::new(vec![acc], 2, 60, 300);
+
+    let (res1, _) =
+        bootstrap_museai_config_cached(&cfg, Some(&pool), Some("acc-auto-vm"), false).unwrap();
+    assert_eq!(res1.museai_vm_id, "vm-first");
+    assert_eq!(pool.summaries()[0].vm_id, "vm-first");
+
+    // Invalidate cache (simulating TTL expiry or VM rotation) -> must pick up "vm-rotated", not pin "vm-first".
+    pool.invalidate_session_cache("acc-auto-vm");
+    let (res2, _) =
+        bootstrap_museai_config_cached(&cfg, Some(&pool), Some("acc-auto-vm"), false).unwrap();
+    assert_eq!(res2.museai_vm_id, "vm-rotated");
+    assert_eq!(pool.summaries()[0].vm_id, "vm-rotated");
+
+    server.stop();
+}
+
+#[test]
+fn test_muse_pool_strict_round_robin_skips_disabled_without_repeating() {
+    let mut a1 = make_account("acc-1", "Disabled 1", "hatch_sess=c1");
+    a1.enabled = false;
+    let a2 = make_account("acc-2", "Enabled 2", "hatch_sess=c2");
+    let a3 = make_account("acc-3", "Enabled 3", "hatch_sess=c3");
+
+    let pool = MuseAccountPool::new(vec![a1, a2, a3], 2, 60, 300);
+    pool.update_routing_policy(
+        true,
+        toolcase_gateway::museai::accounts::RotationStrategy::RoundRobin,
+        180,
+    );
+
+    let mut picked = Vec::new();
+    for _ in 0..4 {
+        let lease = pool.acquire_next_account(&[]).expect("lease");
+        picked.push(lease.account_id().to_string());
+        drop(lease);
+    }
+    assert_eq!(picked, vec!["acc-2", "acc-3", "acc-2", "acc-3"]);
+}

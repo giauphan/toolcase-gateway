@@ -739,9 +739,29 @@
                   <input type="number" id="cfg-muse-max-queue" name="max_queue_depth" placeholder="2000" min="1">
                 </div>
                 <div class="field-group formgroup">
+                  <label for="cfg-muse-pool-wait">Pool Wait Timeout (seconds)</label>
+                  <input type="number" id="cfg-muse-pool-wait" name="pool_wait_timeout_secs" placeholder="180" min="1">
+                </div>
+              </div>
+              <div class="grid-2 formgrid">
+                <div class="field-group formgroup">
+                  <label for="cfg-muse-rotation-strategy">Account Rotation Strategy</label>
+                  <select id="cfg-muse-rotation-strategy" name="rotation_strategy">
+                    <option value="least_loaded_round_robin">least_loaded_round_robin (recommended)</option>
+                    <option value="round_robin">round_robin (strict circular)</option>
+                  </select>
+                </div>
+                <div class="field-group formgroup">
                   <label for="cfg-muse-proxy">Default Proxy URL (optional)</label>
                   <input type="text" id="cfg-muse-proxy" name="proxy_url" placeholder="http://user:pass@proxy:8080">
                 </div>
+              </div>
+              <div class="field-group formgroup">
+                <label>
+                  <input type="checkbox" id="cfg-muse-round-robin" name="round_robin_enabled" checked>
+                  Enable Multi-Account Round-Robin Rotation (Video &amp; Image High-Volume)
+                </label>
+                <div class="field-hint">Distributes concurrent video, image, and chat requests across all active Muse accounts in the pool.</div>
               </div>
               <div class="btns">
                 <button id="save-muse-btn" type="submit" class="btn primary btn-primary">Save Muse AI Settings</button>

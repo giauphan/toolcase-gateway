@@ -399,6 +399,14 @@ impl ConfigStore {
                 conf.museai_account_cooldown_secs,
                 conf.museai_session_cache_ttl_secs,
             );
+            self.muse_pool.update_routing_policy(
+                conf.museai_round_robin_enabled,
+                crate::providers::museai::accounts::RotationStrategy::parse(
+                    &conf.museai_rotation_strategy,
+                )
+                .unwrap_or_default(),
+                conf.museai_pool_wait_timeout_secs,
+            );
             self.muse_queue
                 .update_limits(conf.museai_queue_workers, conf.museai_max_queue_depth);
         }

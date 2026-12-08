@@ -96,6 +96,14 @@ pub(super) fn build_muse_account_pool(
         config.museai_account_cooldown_secs,
         config.museai_session_cache_ttl_secs,
     ));
+    pool.update_routing_policy(
+        config.museai_round_robin_enabled,
+        crate::providers::museai::accounts::RotationStrategy::parse(
+            &config.museai_rotation_strategy,
+        )
+        .unwrap_or_default(),
+        config.museai_pool_wait_timeout_secs,
+    );
     if !config.museai_accounts.is_empty() {
         pool.upsert_accounts(config.museai_accounts.clone());
     }
