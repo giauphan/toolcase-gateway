@@ -1,9 +1,10 @@
 //! SQLite adapter implementing the `StorageRepository` port.
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OpenFlags};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
 use super::module_tables::{
     delete_module_rows_conn, ensure_module_table_conn, init_module_tables_schema,
@@ -22,9 +23,14 @@ impl From<rusqlite::Error> for StorageError {
 /// Settings key recording that the plaintext-credential scrub is still owed.
 pub(crate) const PLAINTEXT_CLEANUP_MARKER: &str = "storage_plaintext_cleanup_pending";
 
+/// Number of read-only WAL connections opened for file-backed SQLite databases.
+const WAL_READER_POOL_SIZE: usize = 4;
+
 /// Embedded SQLite storage implementation.
 pub struct SqliteStorage {
     pub(crate) conn: Mutex<Connection>,
+    readers: Vec<Mutex<Connection>>,
+    next_reader: AtomicUsize,
     db_path: PathBuf,
     encryption_key: String,
 }
@@ -76,8 +82,10 @@ impl SqliteStorage {
              PRAGMA temp_store = MEMORY;",
         );
 
-        let storage = Self {
+        let mut storage = Self {
             conn: Mutex::new(conn),
+            readers: Vec::new(),
+            next_reader: AtomicUsize::new(0),
             db_path,
             encryption_key,
         };
@@ -85,8 +93,55 @@ impl SqliteStorage {
         storage.init_schema()?;
         storage.migrate_legacy_json_files(state_dir)?;
         storage.encrypt_plaintext_credentials()?;
+        storage.init_wal_readers();
 
         Ok(storage)
+    }
+
+    /// Opens a pool of read-only WAL connections for file-backed databases so
+    /// concurrent reads never block behind active writers.
+    fn init_wal_readers(&mut self) {
+        let path_str = self.db_path.to_string_lossy();
+        if path_str.is_empty() || path_str == ":memory:" {
+            return;
+        }
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let mut readers = Vec::with_capacity(WAL_READER_POOL_SIZE);
+        for _ in 0..WAL_READER_POOL_SIZE {
+            match Connection::open_with_flags(&self.db_path, flags) {
+                Ok(reader) => {
+                    if let Err(err) = reader.execute_batch(
+                        "PRAGMA busy_timeout = 5000;
+                         PRAGMA query_only = ON;
+                         PRAGMA cache_size = -8000;
+                         PRAGMA temp_store = MEMORY;",
+                    ) {
+                        eprintln!("warning: failed to configure SQLite WAL reader pragma: {err}");
+                    }
+                    readers.push(Mutex::new(reader));
+                }
+                Err(err) => {
+                    eprintln!("warning: failed to open SQLite WAL reader connection: {err}");
+                    break;
+                }
+            }
+        }
+        self.readers = readers;
+    }
+
+    /// Acquires a round-robin read-only WAL connection, falling back to the primary
+    /// connection for `:memory:` databases or if no readers were opened.
+    fn read_conn(&self) -> Result<MutexGuard<'_, Connection>, StorageError> {
+        if self.readers.is_empty() {
+            return self
+                .conn
+                .lock()
+                .map_err(|e| StorageError::Database(e.to_string()));
+        }
+        let idx = self.next_reader.fetch_add(1, Ordering::Relaxed) % self.readers.len();
+        self.readers[idx]
+            .lock()
+            .map_err(|e| StorageError::Database(e.to_string()))
     }
 
     /// Initializes tables and indexes if they do not exist.
@@ -236,10 +291,7 @@ impl SqliteStorage {
 
 impl StorageRepository for SqliteStorage {
     fn get_setting(&self, key: &str) -> Result<Option<String>, StorageError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| StorageError::Database(e.to_string()))?;
+        let conn = self.read_conn()?;
         let mut stmt = conn.prepare("SELECT value FROM settings WHERE key = ?1")?;
         let mut rows = stmt.query(params![key])?;
         if let Some(row) = rows.next()? {
@@ -302,10 +354,7 @@ impl StorageRepository for SqliteStorage {
     }
 
     fn get_accounts(&self) -> Result<Vec<StoredAccount>, StorageError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| StorageError::Database(e.to_string()))?;
+        let conn = self.read_conn()?;
         let mut stmt = conn.prepare(
             "SELECT id, provider, key, label, is_active FROM accounts ORDER BY updated_at ASC",
         )?;
@@ -403,10 +452,7 @@ impl StorageRepository for SqliteStorage {
     }
 
     fn get_stored_modules(&self) -> Result<Vec<StoredModule>, StorageError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| StorageError::Database(e.to_string()))?;
+        let conn = self.read_conn()?;
         let mut stmt =
             conn.prepare("SELECT manifest_json, enabled FROM modules ORDER BY id ASC")?;
         let rows = stmt.query_map([], |row| {
@@ -518,10 +564,7 @@ impl StorageRepository for SqliteStorage {
     }
 
     fn get_uninstalled_modules(&self) -> Result<Vec<String>, StorageError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| StorageError::Database(e.to_string()))?;
+        let conn = self.read_conn()?;
         let mut stmt = conn.prepare("SELECT id FROM uninstalled_modules")?;
         let rows = stmt.query_map([], |row| row.get(0))?;
         Ok(rows.filter_map(Result::ok).collect())
@@ -552,10 +595,7 @@ impl StorageRepository for SqliteStorage {
         &self,
         module_id: Option<&str>,
     ) -> Result<Vec<ModuleTableInfo>, StorageError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| StorageError::Database(e.to_string()))?;
+        let conn = self.read_conn()?;
         list_module_tables_conn(&conn, module_id)
     }
 
@@ -578,10 +618,7 @@ impl StorageRepository for SqliteStorage {
         table_name: &str,
         limit: usize,
     ) -> Result<Vec<serde_json::Value>, StorageError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| StorageError::Database(e.to_string()))?;
+        let conn = self.read_conn()?;
         query_module_rows_conn(&conn, module_id, table_name, limit)
     }
 

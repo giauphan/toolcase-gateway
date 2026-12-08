@@ -149,17 +149,26 @@ fn test_video_data_uri_upload_preserves_decodable_base64_for_cvm_upload() {
         .unwrap_or("")
         .contains("bytes>"));
 
-    // Attachment item carries real decodable base64 for CVM /fs/write upload
+    // Attachment item stages decoded bytes to local media storage (zero-copy request_json)
+    // or falls back to data_uri if staging fails.
     let items =
         extract_attachment_items(&req.request_json).expect("attachment_items must be present");
     assert_eq!(items.len(), 1);
-    let wire_uri = items[0]["data_uri"]
-        .as_str()
-        .expect("data_uri must be string");
-    let (_, b64) = wire_uri.split_once(";base64,").expect("base64 prefix");
-    let decoded = BASE64
-        .decode(b64)
-        .expect("attachment data_uri must decode to original bytes");
+    let decoded = if let Some(staged_id) = items[0]["internal_job_id"].as_str() {
+        assert!(staged_id.starts_with("img-datauri-"));
+        assert!(items[0].get("data_uri").is_none());
+        let (bytes, _) = toolcase_gateway::museai::image::load_image_media(staged_id)
+            .expect("staged DataUri media must be readable via load_image_media");
+        bytes
+    } else {
+        let wire_uri = items[0]["data_uri"]
+            .as_str()
+            .expect("data_uri fallback must be string");
+        let (_, b64) = wire_uri.split_once(";base64,").expect("base64 prefix");
+        BASE64
+            .decode(b64)
+            .expect("attachment data_uri must decode to original bytes")
+    };
     assert_eq!(decoded, raw_png);
 }
 
@@ -181,9 +190,17 @@ fn test_image_request_supports_data_uri_and_multipart_attachments() {
     let items = extract_attachment_items(&req.request_json)
         .expect("image request must populate attachment_items");
     assert_eq!(items.len(), 1);
-    let wire_uri = items[0]["data_uri"].as_str().unwrap();
-    let (_, b64) = wire_uri.split_once(";base64,").unwrap();
-    assert_eq!(BASE64.decode(b64).unwrap(), raw_png);
+    let decoded = if let Some(staged_id) = items[0]["internal_job_id"].as_str() {
+        assert!(staged_id.starts_with("img-datauri-"));
+        let (bytes, _) = toolcase_gateway::museai::image::load_image_media(staged_id)
+            .expect("staged DataUri image must be readable");
+        bytes
+    } else {
+        let wire_uri = items[0]["data_uri"].as_str().unwrap();
+        let (_, b64) = wire_uri.split_once(";base64,").unwrap();
+        BASE64.decode(b64).unwrap()
+    };
+    assert_eq!(decoded, raw_png);
 
     // Also verify multipart/form-data upload on create-image
     let boundary = "---------------------------imageupload123";
@@ -231,7 +248,15 @@ fn test_chat_completions_extracts_multimodal_image_url_attachments() {
     let items = extract_attachment_items(&serde_json::to_vec(&chat_req).unwrap())
         .expect("multimodal chat request must extract attachment_items");
     assert_eq!(items.len(), 1);
-    let wire_uri = items[0]["data_uri"].as_str().unwrap();
-    let (_, b64) = wire_uri.split_once(";base64,").unwrap();
-    assert_eq!(BASE64.decode(b64).unwrap(), raw_png);
+    let decoded = if let Some(staged_id) = items[0]["internal_job_id"].as_str() {
+        assert!(staged_id.starts_with("img-datauri-"));
+        let (bytes, _) = toolcase_gateway::museai::image::load_image_media(staged_id)
+            .expect("staged multimodal chat DataUri must be readable");
+        bytes
+    } else {
+        let wire_uri = items[0]["data_uri"].as_str().unwrap();
+        let (_, b64) = wire_uri.split_once(";base64,").unwrap();
+        BASE64.decode(b64).unwrap()
+    };
+    assert_eq!(decoded, raw_png);
 }

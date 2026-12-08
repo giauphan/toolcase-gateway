@@ -242,7 +242,14 @@ pub(crate) fn build_attachment_item(i: usize, att: &VideoAttachment) -> serde_js
                 "internal_ref": path
             })
         }
-        VideoAttachment::DataUri { mime_type, .. } => {
+        VideoAttachment::DataUri {
+            mime_type,
+            payload_base64,
+            ..
+        } => {
+            use base64::engine::general_purpose::STANDARD as BASE64;
+            use base64::Engine;
+
             let ext = if mime_type.contains("jpeg") || mime_type.contains("jpg") {
                 "jpg"
             } else if mime_type.contains("webp") {
@@ -252,6 +259,22 @@ pub(crate) fn build_attachment_item(i: usize, att: &VideoAttachment) -> serde_js
             };
             let filename = format!("upload_{}.{ext}", i + 1);
             let vm_path = format!("workspace/your_files/{filename}");
+            if !payload_base64.is_empty() {
+                if let Ok(decoded) = BASE64.decode(payload_base64.as_bytes()) {
+                    let staged_id = format!("img-datauri-{}", Uuid::new_v4());
+                    if crate::providers::museai::image::save_image_media(&staged_id, &decoded, ext)
+                        .is_ok()
+                    {
+                        return serde_json::json!({
+                            "type": "file_ref",
+                            "mime_type": mime_type,
+                            "filename": filename,
+                            "path": vm_path,
+                            "internal_job_id": staged_id
+                        });
+                    }
+                }
+            }
             let data_uri = att
                 .raw_data_uri()
                 .unwrap_or_else(|| att.as_reference().to_string());

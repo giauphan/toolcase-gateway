@@ -612,3 +612,28 @@ fn test_module_tables_create_upsert_query_delete_and_manifest_provisioning() {
 
     let _ = fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn test_sqlite_wal_reader_pool_reads_concurrently_while_writer_locked() {
+    let temp_dir = std::env::temp_dir().join(format!("test_sqlite_wal_{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&temp_dir).unwrap();
+    let db_file = temp_dir.join("gateway.db");
+
+    let storage = SqliteStorage::open(DatabaseEngine::Sqlite(db_file), &temp_dir).unwrap();
+    storage
+        .set_setting("wal_probe_key", "wal_probe_value")
+        .unwrap();
+
+    // Hold the primary writer connection mutex to prove reads use the WAL reader pool
+    // instead of serializing behind the writer lock.
+    let _writer_guard = storage.conn.lock().unwrap();
+    for _ in 0..8 {
+        assert_eq!(
+            storage.get_setting("wal_probe_key").unwrap().as_deref(),
+            Some("wal_probe_value")
+        );
+    }
+    drop(_writer_guard);
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}

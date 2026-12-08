@@ -50,31 +50,8 @@ fn acquire_account_with_wait(
     exclude_ids: &[String],
     specific_id: Option<&str>,
 ) -> io::Result<MuseAccountLease> {
-    let deadline = std::time::Instant::now() + Duration::from_secs(15);
-    loop {
-        let lease = if let Some(acc_id) = specific_id {
-            pool.acquire_specific_account(acc_id)
-        } else {
-            let exclude_refs: Vec<&str> = exclude_ids.iter().map(String::as_str).collect();
-            pool.acquire_next_account(&exclude_refs)
-        };
-        if let Some(l) = lease {
-            return Ok(l);
-        }
-        if pool.healthy_account_count() == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "All Muse accounts are disabled or on cooldown",
-            ));
-        }
-        if std::time::Instant::now() >= deadline {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "All Muse accounts are currently at max concurrency; retry shortly",
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
+    let exclude_refs: Vec<&str> = exclude_ids.iter().map(String::as_str).collect();
+    pool.acquire_with_wait(&exclude_refs, specific_id, Duration::from_secs(15))
 }
 
 pub fn request_museai_chat_completion_with_pool(
