@@ -6,9 +6,26 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+const JOB_LOCK_STRIPES: usize = 16;
+
 pub fn job_update_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn job_stripe_index(job_id: &str) -> usize {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in job_id.as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    usize::try_from(hash & ((JOB_LOCK_STRIPES - 1) as u64)).unwrap_or(0)
+}
+
+pub fn job_stripe_lock(job_id: &str) -> &'static Mutex<()> {
+    static STRIPES: OnceLock<[Mutex<()>; JOB_LOCK_STRIPES]> = OnceLock::new();
+    let stripes = STRIPES.get_or_init(|| std::array::from_fn(|_| Mutex::new(())));
+    &stripes[job_stripe_index(job_id)]
 }
 
 fn video_submission_index() -> &'static crate::providers::museai::media::SubmissionKeyIndex {
@@ -113,7 +130,7 @@ pub fn update_video_job_with_error(
     thread_id: Option<&str>,
     error: Option<&str>,
 ) -> io::Result<()> {
-    let _guard = job_update_lock()
+    let _guard = job_stripe_lock(job_id)
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut record = load_video_job(job_id)?;
@@ -273,6 +290,23 @@ pub fn reserve_video_job(record: &VideoJobRecord) -> io::Result<Option<VideoJobR
                     if existing.status != "failed" {
                         return Ok(Some(existing));
                     }
+                    // Synchronize deletion with per-job striped updates and re-check status
+                    // so a concurrent transition out of "failed" is never overwritten or deleted.
+                    let _stripe_guard = job_stripe_lock(&existing.job_id)
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Ok(reloaded_data) = fs::read_to_string(&path) {
+                        if let Ok(reloaded) = serde_json::from_str::<VideoJobRecord>(&reloaded_data)
+                        {
+                            if crate::providers::museai::media::normalize_submission_key(
+                                reloaded.submission_key.as_deref(),
+                            ) == Some(submission_key)
+                                && reloaded.status != "failed"
+                            {
+                                return Ok(Some(reloaded));
+                            }
+                        }
+                    }
                     if let Err(err) = fs::remove_file(&path) {
                         if err.kind() != io::ErrorKind::NotFound {
                             debug_log_lifecycle(&format!(
@@ -350,7 +384,7 @@ where
         }
         let path = job_file_path(&job.job_id)?;
         let removed_job = {
-            let _guard = job_update_lock()
+            let _guard = job_stripe_lock(&job.job_id)
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let Ok(data) = fs::read_to_string(&path) else {
@@ -394,7 +428,7 @@ pub fn append_job_revision(
     video_url: &str,
     status: &str,
 ) -> io::Result<VideoJobRecord> {
-    let _guard = job_update_lock()
+    let _guard = job_stripe_lock(job_id)
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
@@ -418,7 +452,7 @@ pub fn append_job_revision(
 }
 
 pub fn update_job_prompt(job_id: &str, prompt: &str) -> io::Result<VideoJobRecord> {
-    let _guard = job_update_lock()
+    let _guard = job_stripe_lock(job_id)
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 

@@ -3,7 +3,7 @@
 use super::types::{CachedMuseSession, MuseAccount, MuseAccountSummary};
 use crate::config::Config;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
@@ -25,6 +25,8 @@ struct MuseAccountPoolState {
     max_concurrent_per_account: AtomicUsize,
     cooldown_secs: AtomicU64,
     session_cache_ttl_secs: AtomicU64,
+    wait_lock: Mutex<()>,
+    wait_cv: Condvar,
 }
 
 /// RAII lease representing an active slot on a Muse account.
@@ -77,6 +79,9 @@ impl Drop for MuseAccountLease {
                 entry.in_flight = entry.in_flight.saturating_sub(1);
             }
         }
+        if let Ok(_wait_guard) = self.state.wait_lock.lock() {
+            self.state.wait_cv.notify_one();
+        }
     }
 }
 
@@ -127,6 +132,8 @@ impl MuseAccountPool {
                 max_concurrent_per_account: AtomicUsize::new(max_concurrent_per_account.max(1)),
                 cooldown_secs: AtomicU64::new(cooldown_secs.max(1)),
                 session_cache_ttl_secs: AtomicU64::new(session_cache_ttl_secs),
+                wait_lock: Mutex::new(()),
+                wait_cv: Condvar::new(),
             }),
         }
     }
@@ -161,6 +168,65 @@ impl MuseAccountPool {
         self.state
             .session_cache_ttl_secs
             .store(session_cache_ttl_secs, Ordering::Relaxed);
+        if let Ok(_wait_guard) = self.state.wait_lock.lock() {
+            self.state.wait_cv.notify_all();
+        }
+    }
+
+    /// Wait up to `timeout` for a lease using a condition variable instead of busy-polling.
+    pub fn acquire_with_wait(
+        &self,
+        exclude_ids: &[&str],
+        specific_id: Option<&str>,
+        timeout: Duration,
+    ) -> std::io::Result<MuseAccountLease> {
+        let try_acquire = || {
+            if let Some(acc_id) = specific_id {
+                self.acquire_specific_account(acc_id)
+            } else {
+                self.acquire_next_account(exclude_ids)
+            }
+        };
+
+        // Fast path: uncontended acquisition without touching wait_lock.
+        if let Some(lease) = try_acquire() {
+            return Ok(lease);
+        }
+
+        let deadline = Instant::now() + timeout;
+        let mut guard = self
+            .state
+            .wait_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            // Check capacity while holding wait_lock so a concurrent lease Drop
+            // cannot notify between the failed check and wait_timeout.
+            if let Some(lease) = try_acquire() {
+                return Ok(lease);
+            }
+            if self.healthy_account_count() == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "All Muse accounts are disabled or on cooldown",
+                ));
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "All Muse accounts are currently at max concurrency; retry shortly",
+                ));
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let wait_for = remaining.min(Duration::from_millis(250));
+            let (next_guard, _) = self
+                .state
+                .wait_cv
+                .wait_timeout(guard, wait_for)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard = next_guard;
+        }
     }
 
     pub fn max_concurrent_per_account(&self) -> usize {

@@ -7,9 +7,26 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+const IMAGE_LOCK_STRIPES: usize = 16;
+
 pub fn image_job_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn image_stripe_index(job_id: &str) -> usize {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in job_id.as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    usize::try_from(hash & ((IMAGE_LOCK_STRIPES - 1) as u64)).unwrap_or(0)
+}
+
+pub fn image_job_stripe_lock(job_id: &str) -> &'static Mutex<()> {
+    static STRIPES: OnceLock<[Mutex<()>; IMAGE_LOCK_STRIPES]> = OnceLock::new();
+    let stripes = STRIPES.get_or_init(|| std::array::from_fn(|_| Mutex::new(())));
+    &stripes[image_stripe_index(job_id)]
 }
 
 fn abandoned_image_reservations() -> &'static Mutex<HashSet<String>> {
@@ -209,7 +226,7 @@ pub fn reserve_image_job(record: &ImageJobRecord) -> io::Result<Option<ImageJobR
 }
 
 pub fn mark_image_reservation_abandoned(job_id: &str) {
-    let _guard = image_job_lock()
+    let _guard = image_job_stripe_lock(job_id)
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Ok(path) = image_job_file_path(job_id) {
@@ -255,7 +272,7 @@ pub fn update_image_job(
 }
 
 pub fn try_claim_retryable_image_job(job_id: &str) -> io::Result<Option<ImageJobRecord>> {
-    let _guard = image_job_lock()
+    let _guard = image_job_stripe_lock(job_id)
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut record = load_image_job(job_id)?;
@@ -283,7 +300,7 @@ pub fn update_image_job_with_thread(
     thread_id: Option<&str>,
     error: Option<&str>,
 ) -> io::Result<()> {
-    let _guard = image_job_lock()
+    let _guard = image_job_stripe_lock(job_id)
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut record = load_image_job(job_id)?;
