@@ -9,12 +9,42 @@ use super::scenes::{
     enrich_video_response_with_scenes, save_scene_manifest, MultiSceneManifest, MultiScenePlan,
     SceneProgressRecord, SceneSpec, VideoStitcherPort,
 };
-use super::url::{build_video_prompt_with_attachments, extract_url_from_text, is_vm_media_url};
+use super::url::{
+    build_video_prompt_with_attachments, extract_url_from_text, is_supported_video_url,
+    is_vm_media_url,
+};
 use crate::config::Config;
 use crate::providers::museai::media::ArtifactWait;
 use std::io;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+const MAX_REMOTE_CLIP_BYTES: u64 = 150 * 1024 * 1024;
+
+fn try_cache_remote_clip(raw_url: &str, clip_job_id: &str, config: &Config) -> bool {
+    use std::io::Read;
+    if !raw_url.starts_with("https://") || !is_supported_video_url(raw_url) {
+        return false;
+    }
+    let proxy =
+        (!config.museai_proxy_url.trim().is_empty()).then_some(config.museai_proxy_url.as_str());
+    let Ok(agent) = crate::providers::museai::transport::ureq_agent_for_proxy_with_timeout(
+        raw_url,
+        proxy,
+        std::time::Duration::from_secs(90),
+    ) else {
+        return false;
+    };
+    let Ok(resp) = agent.get(raw_url).call() else {
+        return false;
+    };
+    let mut reader = resp.into_body().into_reader().take(MAX_REMOTE_CLIP_BYTES);
+    let mut bytes = Vec::new();
+    if reader.read_to_end(&mut bytes).is_err() || bytes.len() < 1024 {
+        return false;
+    }
+    super::media::save_video_media(clip_job_id, &bytes).is_ok()
+}
 
 fn build_clip_attachments(
     scene: &SceneSpec,
@@ -436,7 +466,8 @@ where
             last_thread_id = tid;
         }
 
-        let has_local_clip = has_video_media(&clip_job_id);
+        let has_local_clip = has_video_media(&clip_job_id)
+            || try_cache_remote_clip(&raw_video_url, &clip_job_id, config);
         let (clip_url, clip_status) = if has_local_clip {
             local_clip_paths.push(video_media_path(&clip_job_id));
             (

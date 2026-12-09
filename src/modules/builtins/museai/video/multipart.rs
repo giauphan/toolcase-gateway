@@ -137,7 +137,11 @@ fn validate_prompt_field(fields: &HashMap<String, String>) -> io::Result<()> {
         .get("prompt")
         .map(|p| !p.trim().is_empty())
         .unwrap_or(false);
-    if !prompt_valid {
+    let scenes_valid = fields
+        .get("scenes")
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    if !prompt_valid && !scenes_valid {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "missing 'prompt' field",
@@ -299,12 +303,16 @@ fn parse_part_headers(headers: &[u8]) -> (Option<String>, Option<String>, Option
     let mut content_type = None;
 
     for line in text.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("Content-Disposition:") {
-            name = extract_header_param(rest, "name=");
-            filename = extract_header_param(rest, "filename=");
-        } else if let Some(rest) = trimmed.strip_prefix("Content-Type:") {
-            content_type = Some(rest.trim().to_ascii_lowercase());
+        if let Some((header_name, header_val)) = line.trim().split_once(':') {
+            if header_name
+                .trim()
+                .eq_ignore_ascii_case("content-disposition")
+            {
+                name = extract_header_param(header_val, "name=");
+                filename = extract_header_param(header_val, "filename=");
+            } else if header_name.trim().eq_ignore_ascii_case("content-type") {
+                content_type = Some(header_val.trim().to_ascii_lowercase());
+            }
         }
     }
 
@@ -401,6 +409,14 @@ fn build_json_from_fields(
     }
     if let Some(wait) = fields.remove("wait").or_else(|| fields.remove("sync")) {
         map.insert("wait".to_string(), serde_json::Value::String(wait));
+    }
+
+    if let Some(scenes_raw) = fields.remove("scenes") {
+        if let Ok(parsed_scenes) = serde_json::from_str::<serde_json::Value>(&scenes_raw) {
+            map.insert("scenes".to_string(), parsed_scenes);
+        } else {
+            map.insert("scenes".to_string(), serde_json::Value::String(scenes_raw));
+        }
     }
 
     for (k, v) in fields {

@@ -59,6 +59,7 @@ fn is_retryable_account_error(err: &io::Error) -> bool {
         || lower.contains("407")
         || lower.contains("proxy authentication")
         || lower.contains("timed out")
+        || lower.contains("timeout")
         || lower.contains("connection reset")
         || lower.contains("broken pipe")
         || lower.contains("unexpected eof")
@@ -225,6 +226,13 @@ mod tests {
 
         let err_timeout = io::Error::other("Muse.ai session bootstrap failed: operation timed out");
         assert!(is_retryable_account_error(&err_timeout));
+
+        let err_ureq_global = io::Error::other("Muse.ai session bootstrap failed: timeout: global");
+        assert!(is_retryable_account_error(&err_ureq_global));
+
+        let err_ureq_connect =
+            io::Error::other("Muse.ai session bootstrap failed: timeout: connect");
+        assert!(is_retryable_account_error(&err_ureq_connect));
 
         let err_invalid = io::Error::new(io::ErrorKind::InvalidInput, "bad prompt");
         assert!(!is_retryable_account_error(&err_invalid));

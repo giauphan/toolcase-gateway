@@ -336,9 +336,10 @@ pub fn parse_multi_scene_plan(
 }
 
 /// Returns the validated sidecar manifest path for a multi-scene video job.
+/// Uses a `.scenes` extension (not `.json`) so video job directory scans ignore sidecars.
 pub fn scene_manifest_path(job_id: &str) -> io::Result<PathBuf> {
     let base = super::super::lifecycle::job_file_path(job_id)?;
-    Ok(base.with_extension("scenes.json"))
+    Ok(base.with_extension("scenes"))
 }
 
 /// Atomically persists a multi-scene manifest to disk.
@@ -353,12 +354,20 @@ pub fn save_scene_manifest(manifest: &MultiSceneManifest) -> io::Result<()> {
 }
 
 /// Loads a persisted multi-scene manifest if one exists for `job_id`.
+/// Falls back to legacy `.scenes.json` manifests if present.
 pub fn load_scene_manifest(job_id: &str) -> Option<MultiSceneManifest> {
     let path = scene_manifest_path(job_id).ok()?;
-    if !path.is_file() {
-        return None;
-    }
-    let data = fs::read_to_string(path).ok()?;
+    let target = if path.is_file() {
+        path
+    } else {
+        let legacy = path.with_extension("scenes.json");
+        if legacy.is_file() {
+            legacy
+        } else {
+            return None;
+        }
+    };
+    let data = fs::read_to_string(target).ok()?;
     serde_json::from_str(&data).ok()
 }
 

@@ -88,12 +88,23 @@ pub fn ureq_agent_for(url: &str) -> ureq::Agent {
     })
 }
 
-/// Returns a pooled `ureq::Agent` with optional explicit per-account HTTP/HTTPS proxy (bypassing for loopback).
+/// Returns a pooled `ureq::Agent` with optional explicit per-account HTTP/HTTPS proxy (bypassing for loopback)
+/// and a bounded 30-second global HTTP timeout so stalled proxies fail over promptly.
 /// Fails closed with `InvalidInput` if an explicit non-empty proxy URL cannot be parsed.
 pub fn ureq_agent_for_proxy(url: &str, proxy_url: Option<&str>) -> io::Result<ureq::Agent> {
+    ureq_agent_for_proxy_with_timeout(url, proxy_url, Duration::from_secs(30))
+}
+
+/// Returns a pooled `ureq::Agent` with optional explicit per-account HTTP/HTTPS proxy and custom timeout.
+pub fn ureq_agent_for_proxy_with_timeout(
+    url: &str,
+    proxy_url: Option<&str>,
+    timeout: Duration,
+) -> io::Result<ureq::Agent> {
     let opts = crate::runtime::http_pool::HttpAgentOptions {
         bypass_proxy: is_loopback_url(url),
         proxy_url,
+        timeout_global: Some(timeout),
         ..Default::default()
     };
     crate::runtime::http_pool::pooled_http_agent(opts).map_err(|err| {

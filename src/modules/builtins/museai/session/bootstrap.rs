@@ -43,8 +43,11 @@ fn wake_vm_if_needed(base_url: &str, active_vm_id: &str, cookie: &str, proxy_url
         "retry_count": 0,
         "connect_attempt_id": uuid::Uuid::new_v4().to_string()
     });
-    let Ok(agent) = crate::providers::museai::transport::ureq_agent_for_proxy(base_url, proxy_url)
-    else {
+    let Ok(agent) = crate::providers::museai::transport::ureq_agent_for_proxy_with_timeout(
+        base_url,
+        proxy_url,
+        std::time::Duration::from_secs(10),
+    ) else {
         return;
     };
     let mut wake_req = agent
@@ -95,8 +98,12 @@ fn wake_vm_if_needed(base_url: &str, active_vm_id: &str, cookie: &str, proxy_url
 }
 
 fn fetch_auth_check_token(base_url: &str, cookie: &str, proxy_url: Option<&str>) -> Option<String> {
-    let agent =
-        crate::providers::museai::transport::ureq_agent_for_proxy(base_url, proxy_url).ok()?;
+    let agent = crate::providers::museai::transport::ureq_agent_for_proxy_with_timeout(
+        base_url,
+        proxy_url,
+        std::time::Duration::from_secs(10),
+    )
+    .ok()?;
     let mut auth_request = agent
         .post(&format!("{base_url}/api/auth/check"))
         .header("Accept", "application/json")
@@ -136,8 +143,11 @@ fn fetch_hatch_token(
     body: serde_json::Value,
     bootstrapped: &mut Config,
 ) {
-    let Ok(agent) = crate::providers::museai::transport::ureq_agent_for_proxy(base_url, proxy_url)
-    else {
+    let Ok(agent) = crate::providers::museai::transport::ureq_agent_for_proxy_with_timeout(
+        base_url,
+        proxy_url,
+        std::time::Duration::from_secs(10),
+    ) else {
         return;
     };
     let mut request = agent
@@ -206,7 +216,11 @@ fn fetch_session_metadata(
     cookie: &str,
     proxy_url: Option<&str>,
 ) -> io::Result<serde_json::Value> {
-    let agent = crate::providers::museai::transport::ureq_agent_for_proxy(base_url, proxy_url)?;
+    let agent = crate::providers::museai::transport::ureq_agent_for_proxy_with_timeout(
+        base_url,
+        proxy_url,
+        std::time::Duration::from_secs(20),
+    )?;
     let session_url = if crate::providers::museai::transport::is_loopback_url(base_url) {
         format!("{base_url}/api/session")
     } else {
@@ -242,6 +256,12 @@ fn fetch_session_metadata(
             return Err(io::Error::other(format!(
                 "Muse.ai session bootstrap failed: returned unexpected status HTTP {code}"
             )));
+        }
+        Err(ureq::Error::Timeout(kind)) => {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("Muse.ai session bootstrap failed: timeout: {kind:?}"),
+            ));
         }
         Err(error) => {
             return Err(io::Error::other(format!(
