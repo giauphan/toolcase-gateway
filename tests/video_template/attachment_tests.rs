@@ -144,7 +144,7 @@ fn test_backward_compatibility_without_attachment() {
     assert!(!prompt_sent.contains("animated from this reference image"));
     assert_eq!(
         prompt_sent,
-        "Create a video from this description if video generation is available: \"Just a standard text-to-video prompt\". Return a video artifact link when ready. Do not change sharing permissions."
+        "Create a video with horizontal widescreen aspect ratio 16:9 from this description if video generation is available: \"Just a standard text-to-video prompt\". Return a video artifact link when ready. Do not change sharing permissions."
     );
 }
 

@@ -130,16 +130,18 @@ def _download_bytes(url: str, *, api_key: str, timeout: float = 120.0) -> tuple[
         return resp.status, resp.headers.get("Content-Type", ""), resp.read()
 
 
-def _probe_duration(mp4_path: Path) -> float | None:
+def _probe_video_info(mp4_path: Path) -> tuple[float | None, int | None, int | None]:
     proc = subprocess.run(
         [
             "ffprobe",
             "-v",
             "error",
+            "-select_streams",
+            "v:0",
             "-show_entries",
-            "format=duration",
+            "format=duration:stream=width,height",
             "-of",
-            "default=noprint_wrappers=1:nokey=1",
+            "json",
             str(mp4_path),
         ],
         capture_output=True,
@@ -147,11 +149,43 @@ def _probe_duration(mp4_path: Path) -> float | None:
         check=False,
     )
     if proc.returncode != 0:
-        return None
+        return None, None, None
     try:
-        return float(proc.stdout.strip())
-    except ValueError:
-        return None
+        parsed = json.loads(proc.stdout)
+        dur = float(parsed.get("format", {}).get("duration", 0))
+        streams = parsed.get("streams") or []
+        w = int(streams[0]["width"]) if streams else None
+        h = int(streams[0]["height"]) if streams else None
+        return (dur if dur > 0 else None), w, h
+    except Exception:
+        return None, None, None
+
+
+def _probe_image_dims(img_path: Path) -> tuple[int | None, int | None]:
+    proc = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=width,height",
+            "-of",
+            "csv=p=0",
+            str(img_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None, None
+    try:
+        parts = proc.stdout.strip().split(",")
+        return int(parts[0]), int(parts[1])
+    except Exception:
+        return None, None
 
 
 def _create_sample_png(dest: Path) -> Path:
@@ -215,7 +249,31 @@ def _poll_job(
     raise TimeoutError(f"Timed out after {timeout_secs}s waiting for {kind} job {job_id}")
 
 
-def _verify_image_media(base_url: str, api_key: str, job: dict[str, Any], out_dir: Path, label: str) -> None:
+def _check_aspect(w: int | None, h: int | None, expected_aspect: str | None, label: str) -> None:
+    if not expected_aspect:
+        return
+    if not w or not h or w <= 0 or h <= 0:
+        raise RuntimeError(
+            f"[{label}] Missing or non-positive media dimensions when expecting {expected_aspect}: {w}x{h}"
+        )
+    num_s, den_s = expected_aspect.split(":", 1)
+    target_ratio = float(num_s) / float(den_s)
+    actual_ratio = float(w) / float(h)
+    if abs(actual_ratio - target_ratio) / target_ratio > 0.05:
+        raise RuntimeError(
+            f"[{label}] Aspect ratio mismatch: expected {expected_aspect} ({target_ratio:.3f}), got {w}x{h} ({actual_ratio:.3f})"
+        )
+
+
+def _verify_image_media(
+    base_url: str,
+    api_key: str,
+    job: dict[str, Any],
+    out_dir: Path,
+    label: str,
+    *,
+    expected_aspect: str | None = None,
+) -> None:
     url = str(job.get("image_url") or "")
     if not url:
         raise RuntimeError(f"[{label}] Missing image_url in completed job: {job}")
@@ -232,7 +290,9 @@ def _verify_image_media(base_url: str, api_key: str, job: dict[str, Any], out_di
         raise RuntimeError(f"[{label}] Downloaded bytes are not valid PNG/JPEG/WEBP (len={len(raw)}, ct={ctype})")
     saved = out_dir / f"{label}.img"
     saved.write_bytes(raw)
-    print(f"  PASS [{label}] {len(raw)} bytes ({ctype}) -> {saved}", flush=True)
+    w, h = _probe_image_dims(saved)
+    _check_aspect(w, h, expected_aspect, label)
+    print(f"  PASS [{label}] {len(raw)} bytes ({ctype}, {w}x{h}) -> {saved}", flush=True)
 
 
 def _verify_video_media(
@@ -243,6 +303,7 @@ def _verify_video_media(
     label: str,
     *,
     expect_scenes: int | None = None,
+    expected_aspect: str | None = None,
 ) -> None:
     url = str(job.get("video_url") or "")
     if not url:
@@ -259,11 +320,12 @@ def _verify_video_media(
         raise RuntimeError(f"[{label}] Invalid video download: HTTP {code}, {len(raw)} bytes, ct={ctype}")
     saved = out_dir / f"{label}.mp4"
     saved.write_bytes(raw)
-    dur = _probe_duration(saved)
+    dur, w, h = _probe_video_info(saved)
     if dur is None or dur <= 0.5:
         raise RuntimeError(f"[{label}] ffprobe failed or invalid duration ({dur}) for {saved}")
+    _check_aspect(w, h, expected_aspect, label)
     print(
-        f"  PASS [{label}] {len(raw)} bytes, ffprobe_duration={dur:.2f}s, "
+        f"  PASS [{label}] {len(raw)} bytes, {w}x{h}, ffprobe_duration={dur:.2f}s, "
         f"stitched={job.get('stitched')}, scenes={job.get('total_scenes', 1)} -> {saved}",
         flush=True,
     )
@@ -323,7 +385,7 @@ def main() -> int:
         if code >= 400 or not resp.get("id"):
             raise RuntimeError(f"Submit failed HTTP {code}: {resp}")
         done = _poll_job(base_url, api_key, "image", resp["id"], timeout_secs=240)
-        _verify_image_media(base_url, api_key, done, out_dir, "image_t2i")
+        _verify_image_media(base_url, api_key, done, out_dir, "image_t2i", expected_aspect="1:1")
 
     def test_image_attach() -> None:
         code, resp = _http_multipart(
@@ -340,7 +402,7 @@ def main() -> int:
         if code >= 400 or not resp.get("id"):
             raise RuntimeError(f"Multipart submit failed HTTP {code}: {resp}")
         done = _poll_job(base_url, api_key, "image", resp["id"], timeout_secs=240)
-        _verify_image_media(base_url, api_key, done, out_dir, "image_i2i_attach")
+        _verify_image_media(base_url, api_key, done, out_dir, "image_i2i_attach", expected_aspect="1:1")
 
     def test_video_attach() -> None:
         code, resp = _http_multipart(
@@ -358,7 +420,7 @@ def main() -> int:
         if code >= 400 or not resp.get("id"):
             raise RuntimeError(f"Multipart video submit failed HTTP {code}: {resp}")
         done = _poll_job(base_url, api_key, "video", resp["id"], timeout_secs=420)
-        _verify_video_media(base_url, api_key, done, out_dir, "video_10s_attach")
+        _verify_video_media(base_url, api_key, done, out_dir, "video_10s_attach", expected_aspect="9:16")
 
     def test_video_20s() -> None:
         code, resp = _http_json(
@@ -376,7 +438,7 @@ def main() -> int:
         if code >= 400 or not resp.get("id"):
             raise RuntimeError(f"20s video submit failed HTTP {code}: {resp}")
         done = _poll_job(base_url, api_key, "video", resp["id"], timeout_secs=720)
-        _verify_video_media(base_url, api_key, done, out_dir, "video_20s", expect_scenes=2)
+        _verify_video_media(base_url, api_key, done, out_dir, "video_20s", expect_scenes=2, expected_aspect="9:16")
 
     def test_video_30s() -> None:
         code, resp = _http_json(
@@ -394,7 +456,7 @@ def main() -> int:
         if code >= 400 or not resp.get("id"):
             raise RuntimeError(f"30s video submit failed HTTP {code}: {resp}")
         done = _poll_job(base_url, api_key, "video", resp["id"], timeout_secs=960)
-        _verify_video_media(base_url, api_key, done, out_dir, "video_30s", expect_scenes=3)
+        _verify_video_media(base_url, api_key, done, out_dir, "video_30s", expect_scenes=3, expected_aspect="9:16")
 
     def test_video_60s() -> None:
         scenes = [
@@ -421,7 +483,7 @@ def main() -> int:
         if code >= 400 or not resp.get("id"):
             raise RuntimeError(f"60s video submit failed HTTP {code}: {resp}")
         done = _poll_job(base_url, api_key, "video", resp["id"], timeout_secs=1800)
-        _verify_video_media(base_url, api_key, done, out_dir, "video_60s_1min", expect_scenes=6)
+        _verify_video_media(base_url, api_key, done, out_dir, "video_60s_1min", expect_scenes=6, expected_aspect="9:16")
 
     run_case("image", test_image)
     run_case("image-attach", test_image_attach)

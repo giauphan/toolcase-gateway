@@ -21,8 +21,13 @@ impl VideoStitcherPort for FfmpegStitcher {
         extract_last_frame_png(video_path)
     }
 
-    fn stitch_clips(&self, clip_paths: &[PathBuf], output_path: &Path) -> io::Result<()> {
-        stitch_video_clips(clip_paths, output_path)
+    fn stitch_clips(
+        &self,
+        clip_paths: &[PathBuf],
+        output_path: &Path,
+        requested_aspect_ratio: Option<&str>,
+    ) -> io::Result<()> {
+        stitch_video_clips_with_aspect(clip_paths, output_path, requested_aspect_ratio)
     }
 
     fn probe_duration_secs(&self, video_path: &Path) -> Option<f64> {
@@ -297,17 +302,41 @@ fn try_stream_copy_concat(clip_paths: &[PathBuf], tmp_out: &Path) -> io::Result<
     Ok(())
 }
 
+fn target_dimensions_for_aspect_ratio(aspect_ratio: &str) -> Option<(u32, u32)> {
+    match aspect_ratio.trim() {
+        "9:16" => Some((720, 1280)),
+        "16:9" => Some((1280, 720)),
+        "1:1" => Some((720, 720)),
+        "4:3" => Some((960, 720)),
+        "5:4" => Some((900, 720)),
+        _ => None,
+    }
+}
+
+fn profile_matches_aspect_ratio(profile: &ClipStreamProfile, target_w: u32, target_h: u32) -> bool {
+    if profile.width == 0 || profile.height == 0 || target_w == 0 || target_h == 0 {
+        return false;
+    }
+    let clip_ratio = f64::from(profile.width) / f64::from(profile.height);
+    let target_ratio = f64::from(target_w) / f64::from(target_h);
+    (clip_ratio - target_ratio).abs() / target_ratio <= 0.03
+}
+
 fn run_normalized_reencode_concat(
     clip_paths: &[PathBuf],
     profiles: &[Option<ClipStreamProfile>],
+    target_dims: Option<(u32, u32)>,
     tmp_out: &Path,
 ) -> io::Result<()> {
-    let (target_w, target_h) = profiles
-        .iter()
-        .flatten()
-        .next()
-        .map(|p| ((p.width / 2) * 2, (p.height / 2) * 2))
-        .filter(|(w, h)| *w >= 2 && *h >= 2)
+    let (target_w, target_h) = target_dims
+        .or_else(|| {
+            profiles
+                .iter()
+                .flatten()
+                .next()
+                .map(|p| ((p.width / 2) * 2, (p.height / 2) * 2))
+                .filter(|(w, h)| *w >= 2 && *h >= 2)
+        })
         .unwrap_or((720, 1280));
 
     let all_have_audio = !profiles.is_empty()
@@ -324,8 +353,8 @@ fn run_normalized_reencode_concat(
     let mut filter = String::with_capacity(clip_paths.len() * 128);
     for idx in 0..clip_paths.len() {
         filter.push_str(&format!(
-            "[{idx}:v]scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,\
-             pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p[v{idx}];"
+            "[{idx}:v]scale={target_w}:{target_h}:force_original_aspect_ratio=increase,\
+             crop={target_w}:{target_h},setsar=1,fps=30,format=yuv420p[v{idx}];"
         ));
         if all_have_audio {
             filter.push_str(&format!(
@@ -381,6 +410,16 @@ fn run_normalized_reencode_concat(
 
 /// Concatenates one or more local MP4 clips sequentially into `output_path` atomically.
 pub fn stitch_video_clips(clip_paths: &[PathBuf], output_path: &Path) -> io::Result<()> {
+    stitch_video_clips_with_aspect(clip_paths, output_path, None)
+}
+
+/// Concatenates local MP4 clips sequentially into `output_path` and normalizes aspect ratio
+/// if any clip diverges from `requested_aspect_ratio`.
+pub fn stitch_video_clips_with_aspect(
+    clip_paths: &[PathBuf],
+    output_path: &Path,
+    requested_aspect_ratio: Option<&str>,
+) -> io::Result<()> {
     if clip_paths.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -400,22 +439,33 @@ pub fn stitch_video_clips(clip_paths: &[PathBuf], output_path: &Path) -> io::Res
     fs::create_dir_all(parent)?;
     let tmp_out = parent.join(format!(".tmp-stitch-{}.mp4", Uuid::new_v4()));
 
-    if clip_paths.len() == 1 {
+    let target_dims = requested_aspect_ratio.and_then(target_dimensions_for_aspect_ratio);
+    let profiles: Vec<Option<ClipStreamProfile>> =
+        clip_paths.iter().map(|p| probe_clip_profile(p)).collect();
+
+    let matches_target_aspect = match target_dims {
+        Some((tw, th)) => profiles.iter().all(|p| {
+            p.as_ref()
+                .is_some_and(|prof| profile_matches_aspect_ratio(prof, tw, th))
+        }),
+        None => true,
+    };
+
+    if clip_paths.len() == 1 && matches_target_aspect {
         fs::copy(&clip_paths[0], &tmp_out)?;
         return finalize_stitched_output(&tmp_out, output_path);
     }
 
-    let profiles: Vec<Option<ClipStreamProfile>> =
-        clip_paths.iter().map(|p| probe_clip_profile(p)).collect();
-
-    let compatible_for_copy = profiles
-        .first()
-        .and_then(|p| p.as_ref())
-        .is_some_and(|first| {
-            profiles
-                .iter()
-                .all(|other| other.as_ref().is_some_and(|o| o == first))
-        });
+    let compatible_for_copy = matches_target_aspect
+        && clip_paths.len() > 1
+        && profiles
+            .first()
+            .and_then(|p| p.as_ref())
+            .is_some_and(|first| {
+                profiles
+                    .iter()
+                    .all(|other| other.as_ref().is_some_and(|o| o == first))
+            });
 
     let concat_result = if compatible_for_copy {
         match try_stream_copy_concat(clip_paths, &tmp_out) {
@@ -429,11 +479,11 @@ pub fn stitch_video_clips(clip_paths: &[PathBuf], output_path: &Path) -> io::Res
                     ),
                 );
                 cleanup_temp_file(&tmp_out);
-                run_normalized_reencode_concat(clip_paths, &profiles, &tmp_out)
+                run_normalized_reencode_concat(clip_paths, &profiles, target_dims, &tmp_out)
             }
         }
     } else {
-        run_normalized_reencode_concat(clip_paths, &profiles, &tmp_out)
+        run_normalized_reencode_concat(clip_paths, &profiles, target_dims, &tmp_out)
     };
 
     if let Err(e) = concat_result {
@@ -442,6 +492,27 @@ pub fn stitch_video_clips(clip_paths: &[PathBuf], output_path: &Path) -> io::Res
     }
 
     finalize_stitched_output(&tmp_out, output_path)
+}
+
+/// Ensures an existing local MP4 matches `requested_aspect_ratio` (no-op if already matching).
+pub fn ensure_video_aspect_ratio(
+    video_path: &Path,
+    requested_aspect_ratio: &str,
+) -> io::Result<()> {
+    let Some((tw, th)) = target_dimensions_for_aspect_ratio(requested_aspect_ratio) else {
+        return Ok(());
+    };
+    if !video_path.is_file() {
+        return Ok(());
+    }
+    let Some(prof) = probe_clip_profile(video_path) else {
+        return Ok(());
+    };
+    if profile_matches_aspect_ratio(&prof, tw, th) {
+        return Ok(());
+    }
+    let clips = [video_path.to_path_buf()];
+    stitch_video_clips_with_aspect(&clips, video_path, Some(requested_aspect_ratio))
 }
 
 fn finalize_stitched_output(tmp_out: &Path, output_path: &Path) -> io::Result<()> {

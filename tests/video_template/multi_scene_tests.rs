@@ -140,7 +140,7 @@ fn test_create_video_1min_explicit_6_scenes_with_continuity_and_stitching() {
     let seen_clone = Arc::clone(&seen_requests);
     let colors = ["red", "green", "blue", "yellow", "cyan", "magenta"];
 
-    let result = create_video_with_completion(
+    let result = toolcase_gateway::museai::video::create_video_with_completion(
         &serde_json::to_vec(&req_payload).unwrap(),
         &test_config(),
         move |req_bytes, _cfg, _wait| {
@@ -182,9 +182,14 @@ fn test_create_video_1min_explicit_6_scenes_with_continuity_and_stitching() {
     assert!(result["actual_duration_secs"].as_f64().unwrap_or(0.0) >= 5.0);
 
     // Verify scenes 2..6 received continuity last-frame attachments from previous scene
+    // AND every scene prompt explicitly carries the requested aspect ratio.
     let recorded = seen_requests.lock().unwrap();
     assert_eq!(recorded.len(), 6);
     assert!(recorded[0].get("attachment_items").is_none());
+    assert!(recorded[0]["messages"][0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("vertical portrait aspect ratio 9:16"));
     for (idx, req_val) in recorded.iter().enumerate().skip(1) {
         let items = req_val["attachment_items"]
             .as_array()
@@ -198,7 +203,28 @@ fn test_create_video_1min_explicit_6_scenes_with_continuity_and_stitching() {
         );
         let msg = req_val["messages"][0]["content"].as_str().unwrap();
         assert!(msg.contains("Continue seamlessly from the attached final frame"));
+        assert!(msg.contains("vertical portrait aspect ratio 9:16"));
     }
+
+    // Verify stitched output MP4 matches requested 9:16 aspect ratio (720x1280) even from 4:3 inputs
+    let stitched_probe = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=width,height",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(video_media_path(&job_id))
+        .output()
+        .expect("ffprobe must run");
+    assert_eq!(
+        String::from_utf8_lossy(&stitched_probe.stdout).trim(),
+        "720,1280"
+    );
 
     // Verify GET status route exposes all 6 scenes and stitched status
     let (get_status, get_body) = request_route_json(

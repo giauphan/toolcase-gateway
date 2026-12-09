@@ -498,7 +498,9 @@ where
     let (final_video_url, final_status, media_validated) = if local_clip_paths.len() == total_scenes
     {
         let output_path = video_media_path(&req.allocated_job_id);
-        if let Err(stitch_err) = stitcher.stitch_clips(&local_clip_paths, &output_path) {
+        if let Err(stitch_err) =
+            stitcher.stitch_clips(&local_clip_paths, &output_path, Some(&req.aspect_ratio))
+        {
             let err_msg = format!("Failed to stitch {total_scenes} scene clips: {stitch_err}");
             if let Err(e) = super::super::lifecycle::update_video_job_with_error(
                 &req.allocated_job_id,

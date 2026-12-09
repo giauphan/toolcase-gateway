@@ -65,16 +65,20 @@ fn test_extract_url_from_text() {
 }
 
 #[test]
-fn test_video_prompt_avoids_unsupported_capability_claims() {
+fn test_video_prompt_includes_requested_aspect_ratio_and_avoids_unsupported_claims() {
     let prompt = build_video_prompt("gen-3", "a dancing cat", "16:9", 5);
-    for unsupported in ["gen-3", "kling", "Muse Video", "16:9", "5 seconds"] {
+    for unsupported in ["gen-3", "kling", "Muse Video", "5 seconds"] {
         assert!(!prompt.contains(unsupported));
     }
+    assert!(prompt.contains("16:9"));
     assert!(prompt.contains("a dancing cat"));
     assert!(prompt.contains("if video generation is available"));
     assert!(prompt.contains("video artifact link"));
     assert!(!prompt.contains("Google Drive"));
     assert!(!prompt.contains("public"));
+
+    let portrait = build_video_prompt("muse-video", "a fox baker", "9:16", 10);
+    assert!(portrait.contains("vertical portrait aspect ratio 9:16"));
 }
 
 #[test]

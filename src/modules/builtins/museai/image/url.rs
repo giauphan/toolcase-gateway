@@ -42,8 +42,14 @@ pub fn map_size_to_aspect_ratio(size: &str) -> Option<&'static str> {
 
 pub fn build_image_prompt(model: &str, prompt: &str, aspect_ratio: &str) -> String {
     let _ = model;
+    let ar_clause = crate::providers::museai::video::format_aspect_ratio_instruction(aspect_ratio);
+    let with_ar = if ar_clause.is_empty() {
+        format!("aspect ratio {aspect_ratio}")
+    } else {
+        ar_clause
+    };
     format!(
-        "Create an image with aspect ratio {aspect_ratio} from this description if image generation is available: \"{prompt}\". Return an image artifact link when ready. Do not change sharing permissions."
+        "Create an image with {with_ar} from this description if image generation is available: \"{prompt}\". Return an image artifact link when ready. Do not change sharing permissions."
     )
 }
 

@@ -11,7 +11,12 @@ use std::path::{Path, PathBuf};
 /// so the multi-scene application layer remains decoupled from FFmpeg/OS processes.
 pub trait VideoStitcherPort {
     fn extract_last_frame_png(&self, video_path: &Path) -> io::Result<Vec<u8>>;
-    fn stitch_clips(&self, clip_paths: &[PathBuf], output_path: &Path) -> io::Result<()>;
+    fn stitch_clips(
+        &self,
+        clip_paths: &[PathBuf],
+        output_path: &Path,
+        requested_aspect_ratio: Option<&str>,
+    ) -> io::Result<()>;
     fn probe_duration_secs(&self, video_path: &Path) -> Option<f64>;
 }
 

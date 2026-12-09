@@ -49,6 +49,22 @@ pub fn build_video_prompt_with_attachment(
     }
 }
 
+pub fn format_aspect_ratio_instruction(aspect_ratio: &str) -> String {
+    match aspect_ratio.trim() {
+        "9:16" => "vertical portrait aspect ratio 9:16".to_string(),
+        "16:9" => "horizontal widescreen aspect ratio 16:9".to_string(),
+        "1:1" => "square aspect ratio 1:1".to_string(),
+        "4:3" => "classic 4:3 aspect ratio".to_string(),
+        "5:4" => "5:4 aspect ratio".to_string(),
+        "3:4" => "vertical portrait aspect ratio 3:4".to_string(),
+        "3:2" => "horizontal aspect ratio 3:2".to_string(),
+        "2:3" => "vertical portrait aspect ratio 2:3".to_string(),
+        "4:5" => "vertical portrait aspect ratio 4:5".to_string(),
+        other if !other.is_empty() => format!("aspect ratio {other}"),
+        _ => String::new(),
+    }
+}
+
 pub fn build_video_prompt_with_attachments(
     model: &str,
     prompt: &str,
@@ -56,20 +72,26 @@ pub fn build_video_prompt_with_attachments(
     duration: u64,
     attachments: &[String],
 ) -> String {
-    let _ = (model, aspect_ratio, duration);
+    let _ = (model, duration);
+    let ar_clause = format_aspect_ratio_instruction(aspect_ratio);
+    let with_ar = if ar_clause.is_empty() {
+        String::new()
+    } else {
+        format!(" with {ar_clause}")
+    };
     if attachments.is_empty() {
         format!(
-            "Create a video from this description if video generation is available: \"{prompt}\". Return a video artifact link when ready. Do not change sharing permissions."
+            "Create a video{with_ar} from this description if video generation is available: \"{prompt}\". Return a video artifact link when ready. Do not change sharing permissions."
         )
     } else if attachments.len() == 1 {
         format!(
-            "Create a video animated from this reference image ({}) and description if video generation is available: \"{prompt}\". Return a video artifact link when ready. Do not change sharing permissions.",
+            "Create a video{with_ar} animated from this reference image ({}) and description if video generation is available: \"{prompt}\". Return a video artifact link when ready. Do not change sharing permissions.",
             attachments[0]
         )
     } else {
         let refs = attachments.join(", ");
         format!(
-            "Create a video animated from these reference images ({refs}) and description if video generation is available: \"{prompt}\". Return a video artifact link when ready. Do not change sharing permissions."
+            "Create a video{with_ar} animated from these reference images ({refs}) and description if video generation is available: \"{prompt}\". Return a video artifact link when ready. Do not change sharing permissions."
         )
     }
 }

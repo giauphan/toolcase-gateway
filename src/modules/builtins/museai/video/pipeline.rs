@@ -336,6 +336,20 @@ where
     let (video_url, media_validated) = if is_vm {
         let content_url = format!("/muse-ai/v1/videos/{}/content", req.allocated_job_id);
         let validated = has_video_media(&req.allocated_job_id);
+        if validated {
+            let local_path = super::media::video_media_path(&req.allocated_job_id);
+            if let Err(e) = super::ffmpeg::ensure_video_aspect_ratio(&local_path, &req.aspect_ratio)
+            {
+                crate::runtime::logger::log_message(
+                    "WARN",
+                    "museai_video",
+                    &format!(
+                        "Aspect ratio normalization skipped for job {}: {e}",
+                        req.allocated_job_id
+                    ),
+                );
+            }
+        }
         (content_url, validated)
     } else {
         (raw_video_url, false)
