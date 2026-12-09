@@ -336,7 +336,7 @@ def main() -> int:
     parser.add_argument("--base-url", default="http://127.0.0.1:28130")
     parser.add_argument(
         "--only",
-        default="image,image-attach,video-attach,video-20s,video-30s,video-60s",
+        default="image,image-9x16,image-attach,video-attach,video-16x9,video-1x1,video-20s,video-30s,video-60s",
         help="Comma-separated subset of tests to run",
     )
     args = parser.parse_args()
@@ -387,13 +387,29 @@ def main() -> int:
         done = _poll_job(base_url, api_key, "image", resp["id"], timeout_secs=240)
         _verify_image_media(base_url, api_key, done, out_dir, "image_t2i", expected_aspect="1:1")
 
+    def test_image_9x16() -> None:
+        code, resp = _http_json(
+            "POST",
+            f"{base_url}/muse-ai/v1/create-image",
+            api_key=api_key,
+            payload={
+                "prompt": "A tall glowing neon lantern in a misty bamboo forest, 3D cartoon style",
+                "aspect_ratio": "9:16",
+                "async": True,
+            },
+        )
+        if code >= 400 or not resp.get("id"):
+            raise RuntimeError(f"9:16 image submit failed HTTP {code}: {resp}")
+        done = _poll_job(base_url, api_key, "image", resp["id"], timeout_secs=240)
+        _verify_image_media(base_url, api_key, done, out_dir, "image_9x16", expected_aspect="9:16")
+
     def test_image_attach() -> None:
         code, resp = _http_multipart(
             f"{base_url}/muse-ai/v1/create-image",
             api_key=api_key,
             fields={
                 "prompt": "Transform this warm orange palette into a cute round fox baker character portrait",
-                "aspect_ratio": "1:1",
+                "aspect_ratio": "16:9",
                 "async": "true",
             },
             file_field="file",
@@ -402,7 +418,41 @@ def main() -> int:
         if code >= 400 or not resp.get("id"):
             raise RuntimeError(f"Multipart submit failed HTTP {code}: {resp}")
         done = _poll_job(base_url, api_key, "image", resp["id"], timeout_secs=240)
-        _verify_image_media(base_url, api_key, done, out_dir, "image_i2i_attach", expected_aspect="1:1")
+        _verify_image_media(base_url, api_key, done, out_dir, "image_i2i_attach_16x9", expected_aspect="16:9")
+
+    def test_video_16x9() -> None:
+        code, resp = _http_json(
+            "POST",
+            f"{base_url}/muse-ai/v1/create-video",
+            api_key=api_key,
+            payload={
+                "prompt": "A cozy rustic bakery counter at sunrise with golden steam rising from fresh bread",
+                "aspect_ratio": "16:9",
+                "duration": 10,
+                "async": True,
+            },
+        )
+        if code >= 400 or not resp.get("id"):
+            raise RuntimeError(f"16:9 video submit failed HTTP {code}: {resp}")
+        done = _poll_job(base_url, api_key, "video", resp["id"], timeout_secs=420)
+        _verify_video_media(base_url, api_key, done, out_dir, "video_10s_16x9", expected_aspect="16:9")
+
+    def test_video_1x1() -> None:
+        code, resp = _http_json(
+            "POST",
+            f"{base_url}/muse-ai/v1/create-video",
+            api_key=api_key,
+            payload={
+                "prompt": "A cheerful orange fox waving in a sunlit bakery",
+                "aspect_ratio": "1:1",
+                "duration": 10,
+                "async": True,
+            },
+        )
+        if code >= 400 or not resp.get("id"):
+            raise RuntimeError(f"1:1 video submit failed HTTP {code}: {resp}")
+        done = _poll_job(base_url, api_key, "video", resp["id"], timeout_secs=420)
+        _verify_video_media(base_url, api_key, done, out_dir, "video_10s_1x1", expected_aspect="1:1")
 
     def test_video_attach() -> None:
         code, resp = _http_multipart(
@@ -486,8 +536,11 @@ def main() -> int:
         _verify_video_media(base_url, api_key, done, out_dir, "video_60s_1min", expect_scenes=6, expected_aspect="9:16")
 
     run_case("image", test_image)
+    run_case("image-9x16", test_image_9x16)
     run_case("image-attach", test_image_attach)
     run_case("video-attach", test_video_attach)
+    run_case("video-16x9", test_video_16x9)
+    run_case("video-1x1", test_video_1x1)
     run_case("video-20s", test_video_20s)
     run_case("video-30s", test_video_30s)
     run_case("video-60s", test_video_60s)
