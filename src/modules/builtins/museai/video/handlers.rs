@@ -365,6 +365,7 @@ fn handle_get_video_with_host(
                 });
                 response["error_message"] = serde_json::Value::String(err.clone());
             }
+            super::scenes::enrich_video_response_with_scenes(&record.job_id, &mut response);
             let response_str = serde_json::to_string(&response)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
             crate::http::write_json_ok(client, &response_str)?;

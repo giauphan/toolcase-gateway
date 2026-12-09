@@ -237,6 +237,89 @@
   text-transform: uppercase;
   margin-left: var(--sp-8);
 }
+.turn-preset {
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-ink);
+  color: var(--accent-fg);
+  padding: var(--sp-8) var(--sp-12);
+  border-radius: var(--radius-md);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.turn-remove {
+  background: transparent;
+  border: 1px solid var(--edge);
+  color: var(--text-muted);
+  padding: var(--sp-8) var(--sp-12);
+  border-radius: var(--radius-md);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.continuity-check {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-8);
+  font-size: 13px;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+.scene-progress-box {
+  display: none;
+  margin-top: var(--sp-16);
+  padding: var(--sp-12) var(--sp-16);
+  background: var(--surface-2);
+  border: 1px solid var(--edge);
+  border-radius: var(--radius-md);
+}
+.scene-progress-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 13px;
+  font-weight: 600;
+  margin-bottom: var(--sp-8);
+}
+.scene-progress-bar {
+  width: 100%;
+  height: 8px;
+  background: var(--surface-1);
+  border-radius: 999px;
+  overflow: hidden;
+  margin-bottom: var(--sp-12);
+}
+.scene-progress-fill {
+  height: 100%;
+  width: 0%;
+  background: var(--accent);
+  transition: width 0.25s ease;
+}
+.scene-clips-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+  gap: var(--sp-8);
+}
+.scene-clip-item {
+  padding: var(--sp-8) var(--sp-12);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--edge);
+  background: var(--surface-1);
+  font-size: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.scene-clip-status {
+  font-weight: 600;
+  text-transform: uppercase;
+  font-size: 11px;
+}
+.scene-clip-status.completed { color: var(--ok); }
+.scene-clip-status.generating { color: var(--busy); }
+.scene-clip-status.failed { color: var(--err); }
 </style>
 </head>
 <body>
@@ -289,6 +372,8 @@
       <button type="button" class="turn-tab" data-turn="2">Turn 2: Motion Beat</button>
       <button type="button" class="turn-tab" data-turn="3">Turn 3: Reaction Climax</button>
       <button type="button" class="turn-add" id="btn-add-turn">+ New Scene Turn</button>
+      <button type="button" class="turn-preset" id="btn-preset-1min">1-Min Short (6 × 10s)</button>
+      <button type="button" class="turn-remove" id="btn-remove-turn" title="Remove active scene turn">− Remove Turn</button>
     </div>
 
     <div class="grid">
@@ -378,17 +463,36 @@
       <div class="pill" id="model">
         <span class="chip on" data-v="muse-video">Muse Video</span>
       </div>
-      <p class="hint">Muse uses its built in video model. Duration and aspect ratio are requests, not guaranteed output settings.</p>
+      <p class="hint">Muse uses its built in video model (max 10s per clip). Durations over 10s or multiple Scene Turns automatically chain sequential 10s clips and stitch them into a single continuous MP4 (up to 60s).</p>
+    </div>
+
+    <div class="row">
+      <div class="label" id="gen-mode-label">Scene generation mode</div>
+      <div class="pill" id="gen-mode">
+        <span class="chip on" data-v="all">All Scene Turns (Multi-Scene Short, up to 60s)</span>
+        <span class="chip" data-v="single">Current Turn Only (Single Clip ≤ 10s)</span>
+      </div>
     </div>
 
     <div class="row">
       <label for="duration">Duration (seconds)</label>
       <select id="duration">
-        <option value="5">5s</option>
-        <option value="10" selected>10s</option>
-        <option value="15">15s</option>
-        <option value="30">30s</option>
+        <option value="5">5s (1 clip)</option>
+        <option value="10" selected>10s (1 clip — Muse max)</option>
+        <option value="15">15s (2 chained clips)</option>
+        <option value="20">20s (2 × 10s scenes)</option>
+        <option value="30">30s (3 × 10s scenes)</option>
+        <option value="40">40s (4 × 10s scenes)</option>
+        <option value="50">50s (5 × 10s scenes)</option>
+        <option value="60">60s (1 min — 6 × 10s scenes)</option>
       </select>
+    </div>
+
+    <div class="row">
+      <label class="continuity-check">
+        <input type="checkbox" id="continuity-toggle" checked>
+        <span>Visual continuity: extract the final frame of each 10s clip and pass it into the next scene turn</span>
+      </label>
     </div>
 
     <div class="row">
@@ -429,6 +533,17 @@
       <span class="status" id="status" role="status" aria-live="polite"></span>
     </div>
 
+    <div class="scene-progress-box" id="scene-progress">
+      <div class="scene-progress-header">
+        <span id="scene-progress-label">Multi-scene progress</span>
+        <span id="scene-progress-meta" class="mono"></span>
+      </div>
+      <div class="scene-progress-bar">
+        <div class="scene-progress-fill" id="scene-progress-fill"></div>
+      </div>
+      <div class="scene-clips-list" id="scene-clips-list"></div>
+    </div>
+
     <div class="row video-output-row">
       <video id="video-player" controls class="video-player-el"></video>
       <div class="video-download-wrap">
@@ -453,29 +568,38 @@
 (function(){
   "use strict";
 
-  var state={aspect:"9:16",model:"muse-video"};
+  var state={aspect:"9:16",model:"muse-video",genMode:"all"};
+  var MAX_SCENES = 6;
+  var MAX_CLIP_SECS = 10;
 
   // Multi-turn scene storage
   var turnsData = {
-    1: { topic: "", character: "", setting: "", action: "", camera: "", sound: "" },
-    2: { topic: "", character: "", setting: "", action: "", camera: "", sound: "" },
-    3: { topic: "", character: "", setting: "", action: "", camera: "", sound: "" }
+    1: { title: "Turn 1: Main Action", topic: "", character: "", setting: "", action: "", camera: "", sound: "" },
+    2: { title: "Turn 2: Motion Beat", topic: "", character: "", setting: "", action: "", camera: "", sound: "" },
+    3: { title: "Turn 3: Reaction Climax", topic: "", character: "", setting: "", action: "", camera: "", sound: "" }
   };
   var currentTurn = 1;
 
-  var turnTabs = document.querySelectorAll(".turn-tab");
-  turnTabs.forEach(function(tab){
+  function sortedTurnNumbers(){
+    return Object.keys(turnsData).map(function(k){ return Number.parseInt(k, 10); }).sort(function(a, b){ return a - b; });
+  }
+
+  function bindTurnTab(tab){
     tab.addEventListener("click", function(){
       saveCurrentTurn();
-      turnTabs.forEach(function(t){ t.classList.remove("active"); });
+      document.querySelectorAll(".turn-tab").forEach(function(t){ t.classList.remove("active"); });
       tab.classList.add("active");
       currentTurn = Number.parseInt(tab.dataset.turn, 10) || 1;
       loadTurn(currentTurn);
     });
-  });
+  }
+
+  document.querySelectorAll(".turn-tab").forEach(bindTurnTab);
 
   function saveCurrentTurn(){
+    var existing = turnsData[currentTurn] || {};
     turnsData[currentTurn] = {
+      title: existing.title || ("Turn " + currentTurn),
       topic: document.getElementById("topic").value,
       character: document.getElementById("character").value,
       setting: document.getElementById("setting").value,
@@ -493,32 +617,102 @@
     render();
   }
 
+  function createTurnTabButton(turnNum, label){
+    var btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "turn-tab";
+    btn.dataset.turn = String(turnNum);
+    btn.textContent = label;
+    bindTurnTab(btn);
+    return btn;
+  }
+
   var btnAddTurn = document.getElementById("btn-add-turn");
   if(btnAddTurn) {
     btnAddTurn.addEventListener("click", function(){
-      var newTurnNum = Object.keys(turnsData).length + 1;
+      saveCurrentTurn();
+      var nums = sortedTurnNumbers();
+      if(nums.length >= MAX_SCENES){
+        setError("Maximum of 6 scene turns (60s total) supported per 1-minute short video.");
+        return;
+      }
+      clearError();
+      var newTurnNum = (nums[nums.length - 1] || 0) + 1;
+      var label = "Turn " + newTurnNum + ": Follow-up";
+      var baseTurn = turnsData[1] || {};
       turnsData[newTurnNum] = {
-        topic: document.getElementById("topic").value,
-        character: document.getElementById("character").value,
-        setting: document.getElementById("setting").value,
+        title: label,
+        topic: baseTurn.topic || document.getElementById("topic").value,
+        character: baseTurn.character || document.getElementById("character").value,
+        setting: baseTurn.setting || document.getElementById("setting").value,
         action: "",
         camera: "",
         sound: ""
       };
-      var btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "turn-tab";
-      btn.dataset.turn = String(newTurnNum);
-      btn.textContent = "🎬 Turn " + newTurnNum + ": Follow-up";
-      btn.addEventListener("click", function(){
-        saveCurrentTurn();
-        document.querySelectorAll(".turn-tab").forEach(function(t){ t.classList.remove("active"); });
-        btn.classList.add("active");
-        currentTurn = newTurnNum;
-        loadTurn(newTurnNum);
-      });
+      var btn = createTurnTabButton(newTurnNum, label);
       btnAddTurn.parentNode.insertBefore(btn, btnAddTurn);
       btn.click();
+    });
+  }
+
+  var btnPreset1Min = document.getElementById("btn-preset-1min");
+  if(btnPreset1Min) {
+    btnPreset1Min.addEventListener("click", function(){
+      saveCurrentTurn();
+      clearError();
+      var base = turnsData[1] || {};
+      var baseTopic = (base.topic || document.getElementById("topic").value || "a cozy rustic bakery at sunrise").trim();
+      var baseChar = (base.character || document.getElementById("character").value || "a round orange fox baker, big eyes, flour on paws, apron").trim();
+      var baseSetting = (base.setting || document.getElementById("setting").value || "").trim();
+      var presetBeats = [
+        { title: "Turn 1: Opening Hook", action: "establishes the scene with a warm wide reveal and inviting motion", camera: "slow push-in establishing shot" },
+        { title: "Turn 2: First Motion Beat", action: "begins the signature activity with lively, expressive detail", camera: "smooth lateral tracking pan" },
+        { title: "Turn 3: Rising Momentum", action: "builds energy with dynamic movement and sparkling ambient accents", camera: "gentle orbital arc around the subject" },
+        { title: "Turn 4: Midpoint Detail", action: "focuses on a charming close-up reaction and tactile craftsmanship", camera: "macro close-up with shallow depth of field" },
+        { title: "Turn 5: Climax Reveal", action: "completes the centerpiece moment with triumphant joyful energy", camera: "low-angle dramatic hero push-in" },
+        { title: "Turn 6: Warm Finale", action: "settles into a cozy, satisfying closing pose as golden light glows", camera: "gentle pull-back closing shot" }
+      ];
+      document.querySelectorAll(".turn-tab").forEach(function(el){ el.remove(); });
+      turnsData = {};
+      presetBeats.forEach(function(beat, i){
+        var num = i + 1;
+        turnsData[num] = {
+          title: beat.title,
+          topic: baseTopic,
+          character: baseChar,
+          setting: baseSetting,
+          action: beat.action,
+          camera: beat.camera,
+          sound: base.sound || "warm lo-fi acoustic guitar, subtle ambient SFX"
+        };
+        var tab = createTurnTabButton(num, beat.title);
+        if(num === 1) tab.classList.add("active");
+        btnAddTurn.parentNode.insertBefore(tab, btnAddTurn);
+      });
+      currentTurn = 1;
+      document.getElementById("duration").value = "60";
+      state.genMode = "all";
+      document.querySelectorAll("#gen-mode .chip").forEach(function(c){
+        c.classList.toggle("on", c.dataset.v === "all");
+      });
+      loadTurn(1);
+    });
+  }
+
+  var btnRemoveTurn = document.getElementById("btn-remove-turn");
+  if(btnRemoveTurn) {
+    btnRemoveTurn.addEventListener("click", function(){
+      var nums = sortedTurnNumbers();
+      if(nums.length <= 1 || currentTurn === 1){
+        setError("Turn 1 cannot be removed.");
+        return;
+      }
+      clearError();
+      delete turnsData[currentTurn];
+      var activeTab = document.querySelector('.turn-tab[data-turn="' + currentTurn + '"]');
+      if(activeTab) activeTab.remove();
+      var firstTab = document.querySelector(".turn-tab");
+      if(firstTab) firstTab.click();
     });
   }
 
@@ -565,6 +759,25 @@
     return ratio;
   }
 
+  function buildPromptFromFields(fields, fallbackTopic, fallbackCharacter){
+    var topic = (fields.topic || "").trim() || (fallbackTopic || "").trim();
+    var character = (fields.character || "").trim() || (fallbackCharacter || "").trim();
+    var setting = (fields.setting || "").trim() || derived("setting", topic);
+    var action = (fields.action || "").trim() || derived("action", topic);
+    var camera = (fields.camera || "").trim() || derived("camera", topic);
+    var sound = (fields.sound || "").trim() || derived("sound", topic);
+    return [
+      header(state.aspect)+", high-quality 3D cartoon animation, soft rounded character design, warm cinematic lighting, vibrant colors.",
+      "",
+      "Character: "+character,
+      "Setting: "+setting,
+      "Action (ONE beat only): "+action,
+      "Camera: "+camera,
+      "Sound: "+sound,
+      "No dialogue, no on-screen text, no watermark, no logos."
+    ].join("\n");
+  }
+
   function buildPrompt(){
     return [
       header(state.aspect)+", high-quality 3D cartoon animation, soft rounded character design, warm cinematic lighting, vibrant colors.",
@@ -576,6 +789,48 @@
       "Sound: "+val("sound"),
       "No dialogue, no on-screen text, no watermark, no logos."
     ].join("\n");
+  }
+
+  function continuityEnabled(){
+    var el = document.getElementById("continuity-toggle");
+    return !el || el.checked;
+  }
+
+  function collectPopulatedScenes(){
+    saveCurrentTurn();
+    var nums = sortedTurnNumbers();
+    var base = turnsData[1] || {};
+    var baseTopic = (base.topic || "").trim();
+    var baseChar = (base.character || "").trim();
+    var populated = [];
+    nums.forEach(function(num){
+      var t = turnsData[num] || {};
+      var hasOwnContent = Boolean(
+        (t.action || "").trim() ||
+        (t.setting || "").trim() ||
+        (t.camera || "").trim() ||
+        (t.sound || "").trim() ||
+        (t.topic || "").trim()
+      );
+      if(num === 1 || hasOwnContent){
+        populated.push({
+          turn: num,
+          title: t.title || ("Turn " + num),
+          prompt: buildPromptFromFields(t, baseTopic, baseChar)
+        });
+      }
+    });
+    var capped = populated.slice(0, MAX_SCENES);
+    if(capped.length <= 1) return [];
+    var targetTotal = duration();
+    var perScene = Math.min(MAX_CLIP_SECS, Math.max(5, Math.round(targetTotal / capped.length)));
+    return capped.map(function(item){
+      return {
+        title: item.title,
+        prompt: item.prompt,
+        duration: perScene
+      };
+    });
   }
 
   function duration(){return Number.parseInt(document.getElementById("duration").value,10)||10}
@@ -711,6 +966,18 @@
 
   function render(){
     var settings = {model:state.model, aspect_ratio:state.aspect, duration:duration()};
+    var scenes = state.genMode === "all" ? collectPopulatedScenes() : [];
+    if(scenes.length > 1){
+      settings.mode = "multi-scene";
+      settings.scenes_count = scenes.length;
+      settings.duration = Math.min(60, scenes.reduce(function(acc, s){ return acc + s.duration; }, 0));
+      settings.continuity = continuityEnabled();
+      settings.scenes = scenes.map(function(s){ return {title: s.title, duration: s.duration}; });
+    } else if(duration() > MAX_CLIP_SECS){
+      settings.mode = "auto-multi-scene";
+      settings.scenes_count = Math.min(MAX_SCENES, Math.ceil(duration() / MAX_CLIP_SECS));
+      settings.continuity = continuityEnabled();
+    }
     if(attachmentsList.length > 0){
       settings.images = attachmentsList.map(function(s){
         return s.startsWith("data:") ? "<embedded data:image base64>" : s;
@@ -743,7 +1010,9 @@
 
   bindGroup(document.getElementById("aspect"), "aspect");
   bindGroup(document.getElementById("model"), "model");
+  bindGroup(document.getElementById("gen-mode"), "genMode");
   document.getElementById("duration").addEventListener("change", render);
+  document.getElementById("continuity-toggle").addEventListener("change", render);
 
   function setStatus(text, cls){
     var s=document.getElementById("status");
@@ -768,12 +1037,58 @@
     if(polling){clearTimeout(polling);polling=null;}
   }
 
+  function renderSceneProgress(d){
+    var box = document.getElementById("scene-progress");
+    var label = document.getElementById("scene-progress-label");
+    var meta = document.getElementById("scene-progress-meta");
+    var fill = document.getElementById("scene-progress-fill");
+    var list = document.getElementById("scene-clips-list");
+    if(!box || !d || !d.total_scenes || d.total_scenes <= 1){
+      if(box) box.style.display = "none";
+      return;
+    }
+    box.style.display = "block";
+    var total = d.total_scenes;
+    var done = d.completed_scenes || 0;
+    var pct = Math.min(100, Math.round((done / total) * 100));
+    fill.style.width = pct + "%";
+    var durNote = d.actual_duration_secs ? (" · " + Number(d.actual_duration_secs).toFixed(1) + "s stitched") : "";
+    label.textContent = d.stitched
+      ? ("Stitched " + total + " scenes into 1 continuous video" + durNote)
+      : ("Generating scene " + (d.current_scene || 1) + " of " + total + " (" + done + "/" + total + " ready)");
+    meta.textContent = (d.continuity ? "Last-frame continuity ON" : "Continuity OFF");
+    list.innerHTML = "";
+    if(Array.isArray(d.scenes)){
+      d.scenes.forEach(function(sc){
+        var item = document.createElement("div");
+        item.className = "scene-clip-item";
+        var title = document.createElement("strong");
+        title.textContent = sc.title || ("Scene " + sc.scene_index);
+        var st = document.createElement("span");
+        st.className = "scene-clip-status " + (sc.status || "pending");
+        st.textContent = (sc.status || "pending") + " · " + (sc.duration || 10) + "s";
+        item.appendChild(title);
+        item.appendChild(st);
+        if(sc.video_url){
+          var link = document.createElement("a");
+          link.href = sc.video_url;
+          link.target = "_blank";
+          link.rel = "noopener noreferrer";
+          link.textContent = "Play scene clip";
+          item.appendChild(link);
+        }
+        list.appendChild(item);
+      });
+    }
+  }
+
   function showResult(d){
     var raw=document.getElementById("raw");
     var urlEl=document.getElementById("video-url");
     raw.innerHTML="";
     urlEl.style.display="none";
     hideVideo();
+    renderSceneProgress(d);
     if(d && (d.status==="completed" || d.status==="artifact_reported") && d.video_url){
       var verified=d.media_validated===true;
       setStatus(verified?"Done.":"Artifact URL returned; media not validated.",verified?"ok":"busy");
@@ -815,18 +1130,23 @@
   }
 
   function handlePollSuccess(d, go, check){
+    renderSceneProgress(d);
     if(showResult(d)){
-      go.disabled = false;
+      go.disabled=false;
       stopPolling();
       return;
     }
     if(d.status==="failed" || d.status==="approval_required" || d.status==="submission_unknown"){
-      go.disabled = false;
+      go.disabled=false;
       setStatus("", "");
       setError(resolvePollFailureMessage(d));
       return;
     }
-    setStatus("Generating…", "busy");
+    if(d.total_scenes && d.total_scenes > 1){
+      setStatus("Generating scene " + (d.current_scene || 1) + "/" + d.total_scenes + "…", "busy");
+    } else {
+      setStatus("Generating…", "busy");
+    }
     polling = setTimeout(check, 5000);
   }
 
@@ -873,6 +1193,17 @@
       duration: duration()
     };
 
+    var multiScenes = state.genMode === "all" ? collectPopulatedScenes() : [];
+    if(multiScenes.length > 1){
+      body.scenes = multiScenes;
+      body.duration = Math.min(60, multiScenes.reduce(function(acc, s){ return acc + s.duration; }, 0));
+      body.continuity = continuityEnabled();
+      setStatus("Generating " + multiScenes.length + "-scene short (" + body.duration + "s)…", "busy");
+    } else if(body.duration > MAX_CLIP_SECS){
+      body.continuity = continuityEnabled();
+      setStatus("Generating " + Math.ceil(body.duration / MAX_CLIP_SECS) + "-scene short (" + body.duration + "s)…", "busy");
+    }
+
     var currentList = attachmentsList.slice();
     var pending = imageAttachmentInput ? imageAttachmentInput.value.trim() : "";
     if(pending && !currentList.includes(pending) && currentList.length < 5){
@@ -913,7 +1244,7 @@
       var d=res.data;
       if(showResult(d)){
         go.disabled=false;
-      } else if(d && (d.id || id) && (d.status==="submitting" || d.status==="generating" || d.status==="queued")){
+      } else if(d && (d.id || id) && (d.status==="submitting" || d.status==="processing" || d.status==="generating" || d.status==="queued")){
         setStatus("Video is processing…", "busy");
         pollVideo(d.id || id,go);
       } else {

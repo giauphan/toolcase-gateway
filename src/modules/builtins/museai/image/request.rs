@@ -135,11 +135,15 @@ pub fn parse_and_validate_image_request(request_body: &[u8]) -> io::Result<Valid
     };
 
     let attachments = crate::providers::museai::video::parse_and_validate_attachments(&body)?;
+    let negative_prompt = crate::providers::museai::video::extract_negative_prompt(&body)?;
     let mut full_prompt = build_image_prompt(&upstream_model, &prompt, &aspect_ratio);
     if !attachments.is_empty() {
         full_prompt.push_str(
             " Use the attached reference image(s) from workspace/your_files/ to guide the generation.",
         );
+    }
+    if let Some(ref neg) = negative_prompt {
+        full_prompt.push_str(&format!(" Avoid: {neg}."));
     }
 
     let mut request_val = serde_json::json!({

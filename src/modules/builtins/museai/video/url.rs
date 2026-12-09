@@ -161,3 +161,36 @@ pub fn normalize_video_model(model: &str) -> &str {
         _ => model,
     }
 }
+
+/// Validates an optional `negative_prompt` field at the API boundary.
+pub fn extract_negative_prompt(body: &serde_json::Value) -> std::io::Result<Option<String>> {
+    let Some(val) = body.get("negative_prompt") else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let raw = val.as_str().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "negative_prompt must be a string",
+        )
+    })?;
+    if raw.contains('\0') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "negative_prompt must not contain NUL bytes",
+        ));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().count() > 2_000 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "negative_prompt exceeds maximum length of 2000 characters",
+        ));
+    }
+    Ok(Some(trimmed.to_string()))
+}

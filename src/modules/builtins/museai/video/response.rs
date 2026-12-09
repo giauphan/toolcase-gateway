@@ -57,7 +57,7 @@ pub fn video_job_response(
                 "revisions": existing.revisions
             }));
         }
-        return Ok(serde_json::json!({
+        let mut resp = serde_json::json!({
             "id": existing.job_id,
             "object": "video.generation",
             "created": existing.created_at,
@@ -80,7 +80,9 @@ pub fn video_job_response(
             "attachment_urls": existing.attachment_urls,
             "revision_id": rev_id,
             "revisions": existing.revisions
-        }));
+        });
+        super::scenes::enrich_video_response_with_scenes(&existing.job_id, &mut resp);
+        return Ok(resp);
     }
 
     if existing.status == "submitting" {

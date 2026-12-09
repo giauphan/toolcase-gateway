@@ -105,7 +105,7 @@ where
         ),
     );
 
-    let response = serde_json::json!({
+    let mut response = serde_json::json!({
         "id": req.allocated_job_id,
         "object": "video.generation",
         "created": req.now,
@@ -125,6 +125,25 @@ where
         "attachment_urls": req.attachment_urls,
         "revisions": []
     });
+    if let Some(ref plan) = req.multi_scene {
+        if let Some(obj) = response.as_object_mut() {
+            obj.insert(
+                "total_scenes".to_string(),
+                serde_json::Value::from(plan.scenes.len()),
+            );
+            obj.insert("completed_scenes".to_string(), serde_json::Value::from(0));
+            obj.insert("current_scene".to_string(), serde_json::Value::from(1));
+            obj.insert(
+                "continuity".to_string(),
+                serde_json::Value::from(plan.continuity),
+            );
+            obj.insert(
+                "auto_expanded".to_string(),
+                serde_json::Value::from(plan.auto_expanded),
+            );
+            obj.insert("stitched".to_string(), serde_json::Value::from(false));
+        }
+    }
 
     let job_id_for_err = req.allocated_job_id.clone();
     let config_clone = config.clone();
@@ -214,13 +233,22 @@ fn handle_video_request_error(e: &io::Error, req: &ValidatedVideoRequest) -> io:
 }
 
 fn finish_video_request<F>(
-    req: ValidatedVideoRequest,
+    mut req: ValidatedVideoRequest,
     config: &Config,
     request_completion: F,
 ) -> io::Result<serde_json::Value>
 where
     F: Fn(&[u8], &Config, ArtifactWait) -> io::Result<String>,
 {
+    if let Some(plan) = req.multi_scene.take() {
+        return super::multi_scene::execute_multi_scene_request(
+            req,
+            plan,
+            config,
+            request_completion,
+        );
+    }
+
     let completion = match request_completion(&req.request_json, config, ArtifactWait::Video) {
         Ok(c) => c,
         Err(e) => {

@@ -23,6 +23,8 @@ pub struct ValidatedVideoRequest {
     pub attachment_url: Option<String>,
     pub attachments: Vec<VideoAttachment>,
     pub attachment_urls: Vec<String>,
+    pub negative_prompt: Option<String>,
+    pub multi_scene: Option<super::scenes::MultiScenePlan>,
     pub request_json: Vec<u8>,
     pub now: u64,
 }
@@ -55,11 +57,7 @@ fn parse_request_json(request_body: &[u8]) -> io::Result<serde_json::Value> {
 }
 
 fn extract_prompt(body: &serde_json::Value) -> io::Result<String> {
-    let raw = body
-        .get("prompt")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing 'prompt' field"))?;
-    crate::providers::museai::media::validate_prompt_text(raw)
+    super::scenes::extract_primary_prompt(body)
 }
 
 fn load_parent_job(
@@ -358,14 +356,24 @@ pub fn parse_and_validate_video_request(request_body: &[u8]) -> io::Result<Valid
     let submission_key = extract_submission_key(&body);
     let (requested_model, upstream_model) = resolve_model(&body, existing_job.as_ref())?;
     let aspect_ratio = resolve_aspect_ratio(&body, existing_job.as_ref())?;
-    let duration = resolve_duration(&body, existing_job.as_ref())?;
+    let mut duration = resolve_duration(&body, existing_job.as_ref())?;
 
     let attachments = parse_and_validate_attachments(&body)?;
     let attachment_urls = resolve_attachment_urls(&attachments, existing_job.as_ref());
     let attachment_url = attachment_urls.first().cloned();
     let attachment = attachments.first().cloned();
+    let negative_prompt = super::url::extract_negative_prompt(&body)?;
 
-    let full_prompt = build_full_prompt(
+    let multi_scene = if existing_job.is_none() {
+        super::scenes::parse_multi_scene_plan(&body, &prompt, duration, &attachments)?
+    } else {
+        None
+    };
+    if let Some(ref plan) = multi_scene {
+        duration = plan.total_duration;
+    }
+
+    let mut full_prompt = build_full_prompt(
         &prompt,
         &upstream_model,
         &aspect_ratio,
@@ -373,6 +381,9 @@ pub fn parse_and_validate_video_request(request_body: &[u8]) -> io::Result<Valid
         &attachments,
         existing_job.as_ref(),
     );
+    if let Some(ref neg) = negative_prompt {
+        full_prompt.push_str(&format!(" Avoid: {neg}."));
+    }
 
     let (allocated_job_id, request_val) = build_request_payload(
         &body,
@@ -403,6 +414,8 @@ pub fn parse_and_validate_video_request(request_body: &[u8]) -> io::Result<Valid
         attachment_url,
         attachments,
         attachment_urls,
+        negative_prompt,
+        multi_scene,
         request_json,
         now,
     })

@@ -1,0 +1,512 @@
+//! Multi-scene video application use case: chains sequential <=10s Muse clips with
+//! optional last-frame visual continuity and stitches completed clips via `VideoStitcherPort`.
+
+use super::attachment::{VideoAttachment, MAX_ATTACHMENTS_PER_REQUEST};
+use super::ffmpeg::FfmpegStitcher;
+use super::media::{has_video_media, video_media_path};
+use super::request::{build_attachment_item, ValidatedVideoRequest};
+use super::scenes::{
+    enrich_video_response_with_scenes, save_scene_manifest, MultiSceneManifest, MultiScenePlan,
+    SceneProgressRecord, SceneSpec, VideoStitcherPort,
+};
+use super::url::{build_video_prompt_with_attachments, extract_url_from_text, is_vm_media_url};
+use crate::config::Config;
+use crate::providers::museai::media::ArtifactWait;
+use std::io;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn build_clip_attachments(
+    scene: &SceneSpec,
+    prev_frame_image_id: Option<&str>,
+) -> Vec<VideoAttachment> {
+    let mut attachments = Vec::with_capacity(
+        (scene.attachments.len() + usize::from(prev_frame_image_id.is_some()))
+            .min(MAX_ATTACHMENTS_PER_REQUEST),
+    );
+    if let Some(frame_id) = prev_frame_image_id {
+        attachments.push(VideoAttachment::InternalImage {
+            job_id: frame_id.to_string(),
+            path: format!("/muse-ai/v1/images/{frame_id}/content"),
+        });
+    }
+    for att in &scene.attachments {
+        if attachments.len() >= MAX_ATTACHMENTS_PER_REQUEST {
+            break;
+        }
+        attachments.push(att.clone());
+    }
+    attachments
+}
+
+fn build_clip_request_payload(
+    clip_job_id: &str,
+    req: &ValidatedVideoRequest,
+    scene: &SceneSpec,
+    attachments: &[VideoAttachment],
+    has_continuity_frame: bool,
+) -> io::Result<Vec<u8>> {
+    let display_refs: Vec<String> = attachments
+        .iter()
+        .enumerate()
+        .map(|(i, a)| match a {
+            VideoAttachment::DataUri { .. } => format!("<attached image {}>", i + 1),
+            _ => a.as_reference().to_string(),
+        })
+        .collect();
+
+    let effective_prompt = if has_continuity_frame && scene.index > 1 {
+        format!(
+            "Continue seamlessly from the attached final frame of the previous scene: {}",
+            scene.prompt
+        )
+    } else {
+        scene.prompt.clone()
+    };
+
+    let mut full_prompt = build_video_prompt_with_attachments(
+        &req.upstream_model,
+        &effective_prompt,
+        &req.aspect_ratio,
+        scene.duration,
+        &display_refs,
+    );
+    if let Some(ref neg) = req.negative_prompt {
+        full_prompt.push_str(&format!(" Avoid: {neg}."));
+    }
+
+    let mut request_val = serde_json::json!({
+        "model": "muse",
+        "job_id": clip_job_id,
+        "messages": [{"role": "user", "content": full_prompt}]
+    });
+    if !attachments.is_empty() {
+        let items: Vec<serde_json::Value> = attachments
+            .iter()
+            .enumerate()
+            .map(|(i, att)| build_attachment_item(i, att))
+            .collect();
+        request_val["attachment_items"] = serde_json::Value::Array(items);
+    }
+    serde_json::to_vec(&request_val).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+fn extract_continuity_frame<S: VideoStitcherPort>(
+    stitcher: &S,
+    clip_job_id: &str,
+) -> Option<String> {
+    let clip_path = video_media_path(clip_job_id);
+    if !clip_path.is_file() {
+        return None;
+    }
+    match stitcher.extract_last_frame_png(&clip_path) {
+        Ok(png_bytes) => {
+            let frame_id = format!("img-cont-{clip_job_id}");
+            match crate::providers::museai::image::save_image_media(&frame_id, &png_bytes, "png") {
+                Ok(_) => Some(frame_id),
+                Err(e) => {
+                    log_warn(&format!(
+                        "Failed to save continuity frame {clip_job_id}: {e}"
+                    ));
+                    None
+                }
+            }
+        }
+        Err(e) => {
+            log_warn(&format!(
+                "Could not extract last frame from {clip_job_id} ({e}); continuing without frame handoff"
+            ));
+            None
+        }
+    }
+}
+
+fn log_warn(msg: &str) {
+    crate::runtime::logger::log_message("WARN", "museai_video", msg);
+}
+
+fn save_manifest_best_effort(manifest: &MultiSceneManifest, context: &str) {
+    if let Err(e) = save_scene_manifest(manifest) {
+        log_warn(&format!(
+            "Failed to persist scene manifest ({context}) for {}: {e}",
+            manifest.parent_job_id
+        ));
+    }
+}
+
+fn classify_scene_error(e: &io::Error) -> (&'static str, Option<&'static str>) {
+    if e.get_ref()
+        .and_then(
+            <dyn std::error::Error + Send + Sync>::downcast_ref::<
+                crate::providers::museai::MuseApprovalRequired,
+            >,
+        )
+        .is_some()
+    {
+        ("approval_required", Some("manual_required"))
+    } else if matches!(
+        e.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::UnexpectedEof
+    ) {
+        ("submission_unknown", None)
+    } else {
+        ("failed", None)
+    }
+}
+
+fn record_scene_failure(
+    manifest: &mut MultiSceneManifest,
+    idx: usize,
+    parent_status: &str,
+    approval_status: Option<&str>,
+    thread_id: Option<&str>,
+    err_msg: &str,
+) {
+    manifest.scenes[idx].status = "failed".to_string();
+    manifest.scenes[idx].error = Some(err_msg.to_string());
+    save_manifest_best_effort(manifest, "scene failure");
+    if let Err(e) = super::super::lifecycle::update_video_job_with_error(
+        &manifest.parent_job_id,
+        parent_status,
+        approval_status,
+        thread_id,
+        Some(err_msg),
+    ) {
+        log_warn(&format!(
+            "Failed to mark multi-scene job {} as {parent_status}: {e}",
+            manifest.parent_job_id
+        ));
+    }
+}
+
+fn persist_completed_parent_job(
+    req: &ValidatedVideoRequest,
+    video_url: &str,
+    status: &str,
+    media_validated: bool,
+    thread_id: Option<String>,
+) -> serde_json::Value {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+
+    let _guard = super::super::lifecycle::job_update_lock()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    let existing = super::super::lifecycle::load_video_job(&req.allocated_job_id).ok();
+    let created_at = existing.as_ref().map(|e| e.created_at).unwrap_or(now);
+
+    let mut record = super::super::lifecycle::VideoJobRecord {
+        job_id: req.allocated_job_id.clone(),
+        owner_id: "default-owner".to_string(),
+        model: req.upstream_model.clone(),
+        requested_model: req.requested_model.clone(),
+        prompt: req.prompt.clone(),
+        aspect_ratio: req.aspect_ratio.clone(),
+        duration: req.duration,
+        thread_id,
+        created_at,
+        last_activity_at: now,
+        pinned: false,
+        status: status.to_string(),
+        media_validated,
+        output_verified: media_validated,
+        video_url: video_url.to_string(),
+        revisions: Vec::new(),
+        approval_status: None,
+        approval_id: None,
+        submission_key: req.submission_key.clone(),
+        last_checked_at: Some(now),
+        attachment_url: req.attachment_url.clone(),
+        attachment_urls: req.attachment_urls.clone(),
+        error: None,
+    };
+
+    if let Some(prev) = existing {
+        record.pinned = prev.pinned;
+        record.revisions = prev.revisions;
+        record.approval_status = prev.approval_status;
+        record.approval_id = prev.approval_id;
+        record.submission_key = prev.submission_key;
+    }
+
+    if let Err(e) = super::super::lifecycle::save_video_job(&record) {
+        crate::runtime::logger::log_message(
+            "ERROR",
+            "museai_video",
+            &format!(
+                "Failed to persist multi-scene video job {}: {e}",
+                req.allocated_job_id
+            ),
+        );
+    }
+
+    serde_json::json!({
+        "id": req.allocated_job_id,
+        "object": "video.generation",
+        "created": created_at,
+        "provider": "muse_chat",
+        "resolved_provider": "muse_chat",
+        "requested_model": req.requested_model,
+        "resolved_model": req.upstream_model,
+        "model": req.upstream_model,
+        "prompt": req.prompt,
+        "requested_aspect_ratio": req.aspect_ratio,
+        "requested_duration": req.duration,
+        "status": status,
+        "provider_status": "artifact_url_reported",
+        "output_verified": media_validated,
+        "media_validated": media_validated,
+        "video_url": video_url
+    })
+}
+
+fn parse_clip_completion(
+    completion: &str,
+    scene_index: usize,
+    total_scenes: usize,
+) -> Result<(String, Option<String>), (io::ErrorKind, String)> {
+    let completion_json: serde_json::Value = serde_json::from_str(completion).map_err(|e| {
+        (
+            io::ErrorKind::InvalidData,
+            format!("Scene {scene_index}/{total_scenes} returned invalid completion JSON: {e}"),
+        )
+    })?;
+
+    let content = completion_json
+        .get("choices")
+        .and_then(|c| c.as_array())
+        .and_then(|a| a.first())
+        .and_then(|c| c.get("message"))
+        .and_then(|m| m.get("content"))
+        .and_then(|c| c.as_str())
+        .unwrap_or("");
+
+    let thread_id = completion_json
+        .get("thread_id")
+        .or_else(|| completion_json.get("session_id"))
+        .and_then(|t| t.as_str())
+        .filter(|t| !t.is_empty())
+        .map(str::to_string);
+
+    let raw_video_url = extract_url_from_text(content);
+    if raw_video_url.is_empty() {
+        let reason = if crate::providers::museai::chat::explicit_video_refusal(content) {
+            format!("Muse video generation was declined: {content}")
+        } else {
+            "Muse video generation completed without a supported public HTTPS artifact".to_string()
+        };
+        return Err((
+            io::ErrorKind::Unsupported,
+            format!("Scene {scene_index}/{total_scenes} failed: {reason}"),
+        ));
+    }
+
+    Ok((raw_video_url, thread_id))
+}
+
+/// Executes a multi-scene video plan using the default FFmpeg infrastructure adapter.
+pub fn execute_multi_scene_request<F>(
+    req: ValidatedVideoRequest,
+    plan: MultiScenePlan,
+    config: &Config,
+    request_completion: F,
+) -> io::Result<serde_json::Value>
+where
+    F: Fn(&[u8], &Config, ArtifactWait) -> io::Result<String>,
+{
+    execute_multi_scene_with_stitcher(req, plan, config, &FfmpegStitcher, request_completion)
+}
+
+/// Executes a multi-scene video plan sequentially against an injected [`VideoStitcherPort`].
+pub fn execute_multi_scene_with_stitcher<S, F>(
+    req: ValidatedVideoRequest,
+    plan: MultiScenePlan,
+    config: &Config,
+    stitcher: &S,
+    request_completion: F,
+) -> io::Result<serde_json::Value>
+where
+    S: VideoStitcherPort,
+    F: Fn(&[u8], &Config, ArtifactWait) -> io::Result<String>,
+{
+    let total_scenes = plan.scenes.len();
+    let mut manifest = MultiSceneManifest {
+        parent_job_id: req.allocated_job_id.clone(),
+        total_scenes,
+        completed_scenes: 0,
+        current_scene: 1,
+        continuity: plan.continuity,
+        auto_expanded: plan.auto_expanded,
+        stitched: false,
+        actual_duration_secs: None,
+        scenes: plan
+            .scenes
+            .iter()
+            .map(|s| SceneProgressRecord {
+                scene_index: s.index,
+                title: s.title.clone(),
+                clip_job_id: format!("{}-s{}", req.allocated_job_id, s.index),
+                prompt: s.prompt.clone(),
+                duration: s.duration,
+                status: "pending".to_string(),
+                video_url: String::new(),
+                continuity_frame_id: None,
+                error: None,
+            })
+            .collect(),
+    };
+    save_manifest_best_effort(&manifest, "init");
+
+    let mut local_clip_paths: Vec<PathBuf> = Vec::with_capacity(total_scenes);
+    let mut prev_frame_image_id: Option<String> = None;
+    let mut last_thread_id: Option<String> = None;
+
+    for (idx, scene) in plan.scenes.iter().enumerate() {
+        let clip_job_id = manifest.scenes[idx].clip_job_id.clone();
+        manifest.current_scene = scene.index;
+        manifest.scenes[idx].status = "generating".to_string();
+
+        let used_continuity = plan
+            .continuity
+            .then_some(prev_frame_image_id.as_deref())
+            .flatten();
+        if let Some(frame_id) = used_continuity {
+            manifest.scenes[idx].continuity_frame_id = Some(frame_id.to_string());
+        }
+        save_manifest_best_effort(&manifest, "scene start");
+
+        // Refresh parent job activity with "processing" status for tg-bot & Studio polling.
+        if let Err(e) = super::super::lifecycle::update_video_job(
+            &req.allocated_job_id,
+            "processing",
+            None,
+            last_thread_id.as_deref(),
+        ) {
+            log_warn(&format!(
+                "Failed to touch parent job {} activity: {e}",
+                req.allocated_job_id
+            ));
+        }
+
+        let clip_attachments = build_clip_attachments(scene, used_continuity);
+        let clip_payload = build_clip_request_payload(
+            &clip_job_id,
+            &req,
+            scene,
+            &clip_attachments,
+            used_continuity.is_some(),
+        )?;
+
+        let completion = match request_completion(&clip_payload, config, ArtifactWait::Video) {
+            Ok(c) => c,
+            Err(e) => {
+                let err_msg = format!("Scene {}/{total_scenes} failed: {e}", scene.index);
+                let (parent_status, approval_status) = classify_scene_error(&e);
+                record_scene_failure(
+                    &mut manifest,
+                    idx,
+                    parent_status,
+                    approval_status,
+                    last_thread_id.as_deref(),
+                    &err_msg,
+                );
+                return Err(e);
+            }
+        };
+
+        let (raw_video_url, tid) =
+            match parse_clip_completion(&completion, scene.index, total_scenes) {
+                Ok(parsed) => parsed,
+                Err((kind, err_msg)) => {
+                    record_scene_failure(
+                        &mut manifest,
+                        idx,
+                        "failed",
+                        None,
+                        last_thread_id.as_deref(),
+                        &err_msg,
+                    );
+                    return Err(io::Error::new(kind, err_msg));
+                }
+            };
+        if tid.is_some() {
+            last_thread_id = tid;
+        }
+
+        let has_local_clip = has_video_media(&clip_job_id);
+        let (clip_url, clip_status) = if has_local_clip {
+            local_clip_paths.push(video_media_path(&clip_job_id));
+            (
+                format!("/muse-ai/v1/videos/{clip_job_id}/content"),
+                "completed",
+            )
+        } else if is_vm_media_url(&raw_video_url) {
+            (
+                format!("/muse-ai/v1/videos/{clip_job_id}/content"),
+                "artifact_reported",
+            )
+        } else {
+            (raw_video_url, "artifact_reported")
+        };
+
+        manifest.scenes[idx].video_url = clip_url;
+        manifest.scenes[idx].status = clip_status.to_string();
+        manifest.completed_scenes += 1;
+        save_manifest_best_effort(&manifest, "scene complete");
+
+        prev_frame_image_id = if idx + 1 < total_scenes && plan.continuity && has_local_clip {
+            extract_continuity_frame(stitcher, &clip_job_id)
+        } else {
+            None
+        };
+    }
+
+    let (final_video_url, final_status, media_validated) = if local_clip_paths.len() == total_scenes
+    {
+        let output_path = video_media_path(&req.allocated_job_id);
+        if let Err(stitch_err) = stitcher.stitch_clips(&local_clip_paths, &output_path) {
+            let err_msg = format!("Failed to stitch {total_scenes} scene clips: {stitch_err}");
+            if let Err(e) = super::super::lifecycle::update_video_job_with_error(
+                &req.allocated_job_id,
+                "failed",
+                None,
+                last_thread_id.as_deref(),
+                Some(&err_msg),
+            ) {
+                log_warn(&format!(
+                    "Failed to mark stitched failure for {}: {e}",
+                    req.allocated_job_id
+                ));
+            }
+            return Err(io::Error::other(err_msg));
+        }
+        manifest.stitched = true;
+        manifest.actual_duration_secs = stitcher.probe_duration_secs(&output_path);
+        save_manifest_best_effort(&manifest, "stitched");
+        (
+            format!("/muse-ai/v1/videos/{}/content", req.allocated_job_id),
+            "completed",
+            true,
+        )
+    } else {
+        let fallback_url = manifest
+            .scenes
+            .first()
+            .map(|s| s.video_url.clone())
+            .unwrap_or_default();
+        (fallback_url, "artifact_reported", false)
+    };
+
+    let mut response = persist_completed_parent_job(
+        &req,
+        &final_video_url,
+        final_status,
+        media_validated,
+        last_thread_id,
+    );
+    enrich_video_response_with_scenes(&req.allocated_job_id, &mut response);
+    Ok(response)
+}

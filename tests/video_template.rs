@@ -15,3 +15,6 @@ mod attachment_tests;
 
 #[path = "video_template/native_attachment_tests.rs"]
 mod native_attachment_tests;
+
+#[path = "video_template/multi_scene_tests.rs"]
+mod multi_scene_tests;
