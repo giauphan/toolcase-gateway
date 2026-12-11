@@ -91,13 +91,14 @@ fn handle_set_module_state_tool(params: &Value, store: &ConfigStore) -> Result<V
         (resolved_id, pm)
     };
 
-    if store
-        .storage
-        .set_module_enabled(&resolved_id, enabled)
-        .is_err()
-    {
+    if let Err(err) = store.storage.set_module_enabled(&resolved_id, enabled) {
         if let Some(manifest) = personal_manifest {
-            let _ = store.storage.save_module_with_status(&manifest, enabled);
+            store
+                .storage
+                .save_module_with_status(&manifest, enabled)
+                .map_err(|e| format!("Failed to persist module state to SQLite: {e}"))?;
+        } else if !matches!(err, crate::storage::StorageError::NotFound(_)) {
+            return Err(format!("Failed to persist module state to SQLite: {err}"));
         }
     }
     store
@@ -118,20 +119,10 @@ fn handle_install_personal_module_tool(
 ) -> Result<Value, String> {
     let opts = extract_install_options(params);
     let state_dir = crate::gateway::installer::get_state_dir();
-    let source_opt = if let Some(src) = params
-        .get("source")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(crate::gateway::installer::resolve_source(src))
-    } else if let Some(b64) = params
-        .get("zip_base64")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let bytes = crate::gateway::installer::decode_base64(b64)
+    let source_opt = if let Some(src) = opt_trimmed(params, "source") {
+        Some(crate::gateway::installer::resolve_source(&src))
+    } else if let Some(b64) = opt_trimmed(params, "zip_base64") {
+        let bytes = crate::gateway::installer::decode_base64(&b64)
             .map_err(|e| format!("Invalid zip_base64: {e}"))?;
         Some(crate::gateway::installer::InstallSource::ZipBytes(bytes))
     } else {
@@ -159,7 +150,10 @@ fn handle_install_personal_module_tool(
             return Err(e.to_string());
         }
     }
-    let _ = store.storage.save_module_with_status(&manifest, true);
+    store
+        .storage
+        .save_module_with_status(&manifest, true)
+        .map_err(|e| format!("Module installed in memory but SQLite persistence failed: {e}"))?;
     store
         .save_to_persistent_file()
         .map_err(|e| format!("Module state updated but persistence failed: {e}"))?;
@@ -276,19 +270,14 @@ fn handle_upgrade_personal_module(params: &Value, store: &ConfigStore) -> Result
     let _upgrade_guard = crate::features::dashboard::try_acquire_upgrade(&id)
         .map_err(|msg| format!("Upgrade conflict: {msg}"))?;
 
-    let install_source = if let Some(b64) = params
-        .get("zip_base64")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let bytes = crate::gateway::installer::decode_base64(b64)
+    let install_source = if let Some(b64) = opt_trimmed(params, "zip_base64") {
+        let bytes = crate::gateway::installer::decode_base64(&b64)
             .map_err(|e| format!("Invalid zip_base64: {e}"))?;
         crate::gateway::installer::InstallSource::ZipBytes(bytes)
     } else {
-        let explicit_source = params.get("source").and_then(Value::as_str);
+        let explicit_source = opt_trimmed(params, "source");
         let raw_source = crate::features::dashboard::resolve_upgrade_source_candidate(
-            explicit_source,
+            explicit_source.as_deref(),
             &existing_desc,
             &id,
         )
@@ -306,10 +295,7 @@ fn handle_upgrade_personal_module(params: &Value, store: &ConfigStore) -> Result
         namespace: None,
         entrypoint: None,
         protocol: None,
-        branch: params
-            .get("branch")
-            .and_then(Value::as_str)
-            .map(str::to_string),
+        branch: opt_trimmed(params, "branch"),
     };
 
     let state_dir = crate::gateway::installer::get_state_dir();
@@ -332,9 +318,10 @@ fn handle_upgrade_personal_module(params: &Value, store: &ConfigStore) -> Result
     };
 
     let is_enabled = updated_desc.status == ModuleStatus::Enabled;
-    let _ = store
+    store
         .storage
-        .save_module_with_status(&new_manifest, is_enabled);
+        .save_module_with_status(&new_manifest, is_enabled)
+        .map_err(|e| format!("Module upgraded in memory but SQLite persistence failed: {e}"))?;
     store
         .save_to_persistent_file()
         .map_err(|e| format!("Module upgraded but persistence failed: {e}"))?;
@@ -413,21 +400,22 @@ pub fn read_core_resource(uri: &str, store: &ConfigStore) -> Option<Result<Value
     }
 }
 
+fn opt_trimmed(params: &Value, key: &str) -> Option<String> {
+    params
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 fn extract_install_options(params: &Value) -> crate::gateway::installer::InstallOptions {
-    let opt_str = |key| {
-        params
-            .get(key)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-    };
     crate::gateway::installer::InstallOptions {
-        id: opt_str("id"),
-        name: opt_str("name"),
-        namespace: opt_str("namespace"),
-        entrypoint: opt_str("entrypoint"),
-        protocol: opt_str("protocol"),
-        branch: opt_str("branch"),
+        id: opt_trimmed(params, "id"),
+        name: opt_trimmed(params, "name"),
+        namespace: opt_trimmed(params, "namespace"),
+        entrypoint: opt_trimmed(params, "entrypoint"),
+        protocol: opt_trimmed(params, "protocol"),
+        branch: opt_trimmed(params, "branch"),
     }
 }

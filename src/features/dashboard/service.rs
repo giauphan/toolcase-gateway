@@ -53,9 +53,15 @@ pub fn handle_update_gateway_config(
             "target_port must be greater than 0",
         );
     }
+    let has_http_scheme = |u: &str| {
+        u.get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+            || u.get(..8)
+                .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    };
     if let Some(ref base) = payload.jev_base_url {
         let t = base.trim();
-        if !t.is_empty() && !t.starts_with("http://") && !t.starts_with("https://") {
+        if !t.is_empty() && !has_http_scheme(t) {
             return write_error(
                 client,
                 400,
@@ -66,7 +72,7 @@ pub fn handle_update_gateway_config(
     }
     if let Some(ref base) = payload.jev_openrouter_base_url {
         let t = base.trim();
-        if !t.is_empty() && !t.starts_with("http://") && !t.starts_with("https://") {
+        if !t.is_empty() && !has_http_scheme(t) {
             return write_error(
                 client,
                 400,

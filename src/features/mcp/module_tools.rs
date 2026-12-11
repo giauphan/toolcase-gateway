@@ -377,12 +377,23 @@ fn execute_builtin_tool(module_id: &str, action: &str) -> Result<Value, String> 
     ))
 }
 
+fn is_truthy_error(val: &Value) -> bool {
+    match val {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::String(s) => !s.trim().is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(m) => !m.is_empty(),
+        Value::Number(_) => true,
+    }
+}
+
 /// Normalizes output from child processes into the standard MCP tool content response.
 pub(crate) fn normalize_module_output(raw_line: &str) -> Result<Value, String> {
     let parsed: Value = serde_json::from_str(raw_line)
         .map_err(|e| format!("Invalid JSON output from module: {e}"))?;
 
-    if let Some(err) = parsed.get("error").filter(|v| !v.is_null()) {
+    if let Some(err) = parsed.get("error").filter(|v| is_truthy_error(v)) {
         if parsed.get("content").is_none() && parsed.get("result").is_none() {
             let msg = err
                 .get("message")

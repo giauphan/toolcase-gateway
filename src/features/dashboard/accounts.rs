@@ -203,7 +203,8 @@ pub fn handle_save_provider_settings(
             None
         };
         let added_count = store.add_jev_openrouter_typed_accounts(&entries, force_type);
-        if let Err(err) = store.save_to_persistent_file() {
+        let persist_err = store.save_to_persistent_file().err().map(|e| e.to_string());
+        if let Some(ref err) = persist_err {
             eprintln!("warning: failed to persist OpenRouter accounts: {err}");
         }
 
@@ -221,13 +222,19 @@ pub fn handle_save_provider_settings(
             })
             .collect();
 
-        let resp = serde_json::json!({
+        let mut resp = serde_json::json!({
             "ok": true,
             "provider": "openrouter/jev",
             "added_count": added_count,
             "total_accounts": accounts.len(),
             "accounts": accounts,
+            "persisted": persist_err.is_none(),
         });
+        if let Some(err) = persist_err {
+            resp["warning"] = serde_json::json!(format!(
+                "Accounts added in memory, but persistence failed: {err}"
+            ));
+        }
 
         let resp_bytes = serde_json::to_vec(&resp).unwrap_or_default();
         write!(
@@ -240,7 +247,8 @@ pub fn handle_save_provider_settings(
     }
 
     let added_count = store.add_jev_accounts(&entries);
-    if let Err(err) = store.save_to_persistent_file() {
+    let persist_err = store.save_to_persistent_file().err().map(|e| e.to_string());
+    if let Some(ref err) = persist_err {
         eprintln!("warning: failed to persist JEV accounts: {err}");
     }
 
@@ -256,13 +264,19 @@ pub fn handle_save_provider_settings(
         })
         .collect();
 
-    let resp = serde_json::json!({
+    let mut resp = serde_json::json!({
         "ok": true,
         "provider": "jev",
         "added_count": added_count,
         "total_accounts": accounts.len(),
         "accounts": accounts,
+        "persisted": persist_err.is_none(),
     });
+    if let Some(err) = persist_err {
+        resp["warning"] = serde_json::json!(format!(
+            "Accounts added in memory, but persistence failed: {err}"
+        ));
+    }
 
     let resp_bytes = serde_json::to_vec(&resp).unwrap_or_default();
     write!(

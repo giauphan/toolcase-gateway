@@ -18,6 +18,14 @@ pub struct UpdateJevConfigPayload {
     pub jev_credit_cooldown_secs: Option<u64>,
 }
 
+fn has_http_scheme(url: &str) -> bool {
+    url.get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        || url
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+}
+
 pub fn handle_update_jev_config(
     client: &mut TcpStream,
     body: &[u8],
@@ -32,10 +40,7 @@ pub fn handle_update_jev_config(
 
     if let Some(ref base) = payload.jev_base_url {
         let trimmed = base.trim();
-        if !trimmed.is_empty()
-            && !trimmed.starts_with("http://")
-            && !trimmed.starts_with("https://")
-        {
+        if !trimmed.is_empty() && !has_http_scheme(trimmed) {
             return write_error(
                 client,
                 400,
@@ -47,10 +52,7 @@ pub fn handle_update_jev_config(
 
     if let Some(ref base) = payload.jev_openrouter_base_url {
         let trimmed = base.trim();
-        if !trimmed.is_empty()
-            && !trimmed.starts_with("http://")
-            && !trimmed.starts_with("https://")
-        {
+        if !trimmed.is_empty() && !has_http_scheme(trimmed) {
             return write_error(
                 client,
                 400,
@@ -121,7 +123,14 @@ pub fn handle_update_jev_config(
     }
 
     if let Err(err) = store.save_to_persistent_file() {
-        eprintln!("warning: failed to persist JEV config file: {err}");
+        return write_error(
+            client,
+            500,
+            "Internal Server Error",
+            &format!(
+                "Jev runtime configuration updated, but failed to save persistent config file: {err}"
+            ),
+        );
     }
 
     let snapshot = store.snapshot();

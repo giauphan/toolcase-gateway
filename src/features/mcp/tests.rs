@@ -79,6 +79,10 @@ fn synthesized_chat_accepts_messages_without_prompt_and_normalizes_outputs() {
     // Module JSON-RPC error envelope surfaces as Err rather than Ok text
     let err_env = normalize_module_output(r#"{"error":{"code":-32000,"message":"boom"}}"#);
     assert!(err_env.is_err());
+    // Falsy/empty `error` values remain valid success payloads
+    assert!(normalize_module_output(r#"{"error":false,"data":"ok"}"#).is_ok());
+    assert!(normalize_module_output(r#"{"error":"","data":"ok"}"#).is_ok());
+    assert!(normalize_module_output(r#"{"error":{},"data":"ok"}"#).is_ok());
 
     let _ = call_tool(
         "gateway_remove_personal_module",
