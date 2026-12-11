@@ -128,22 +128,38 @@ impl ProxyService {
 
         let allowed_scope = resolve_allowed_service_worker_scope(request, req_path, prefix);
 
+        if let Some(pfx) = prefix {
+            if (300..=399).contains(&head.status) {
+                for (name, val) in &mut head.headers {
+                    if name.eq_ignore_ascii_case("location") {
+                        *val = rewrite_location_header(
+                            val,
+                            pfx,
+                            &config.target_host,
+                            config.target_port,
+                        );
+                    }
+                }
+            }
+        }
+
         if head.status == 304 || head.status == 204 || (100..=199).contains(&head.status) {
             let status = head.status;
-            handle_empty_body_forward(client, &head, allowed_scope.as_deref())?;
+            handle_empty_body_forward(client, &head, allowed_scope.as_deref(), false)?;
+            return Ok(Some(status));
+        }
+
+        if request.method.eq_ignore_ascii_case("head") {
+            let status = head.status;
+            let keep_cl = !(prefix.is_some() && super::prefix_rewrite::is_rewritable(&head));
+            handle_empty_body_forward(client, &head, allowed_scope.as_deref(), keep_cl)?;
             return Ok(Some(status));
         }
 
         if let Some(pfx) = prefix {
-            if let Some(status) = handle_prefix_rewrite(
-                client,
-                &mut upstream,
-                &mut head,
-                request,
-                pfx,
-                config,
-                allowed_scope.as_deref(),
-            )? {
+            if let Some(status) =
+                handle_prefix_rewrite(client, &mut upstream, &head, pfx, allowed_scope.as_deref())?
+            {
                 return Ok(Some(status));
             }
         }
@@ -374,11 +390,13 @@ fn handle_empty_body_forward(
     client: &mut TcpStream,
     head: &crate::http::ResponseHead,
     allowed_scope: Option<&str>,
+    preserve_content_length: bool,
 ) -> io::Result<()> {
     let status = head.status;
     write!(client, "HTTP/1.1 {status} {}\r\n", head.reason)?;
     for (name, val) in &head.headers {
-        if name.eq_ignore_ascii_case("content-length")
+        if (!preserve_content_length && name.eq_ignore_ascii_case("content-length"))
+            || name.eq_ignore_ascii_case("content-encoding")
             || name.eq_ignore_ascii_case("transfer-encoding")
             || (allowed_scope.is_some() && name.eq_ignore_ascii_case("service-worker-allowed"))
             || crate::http::HOP_BY_HOP
@@ -399,22 +417,11 @@ fn handle_empty_body_forward(
 fn handle_prefix_rewrite(
     client: &mut TcpStream,
     upstream: &mut TcpStream,
-    head: &mut crate::http::ResponseHead,
-    request: &Request,
+    head: &crate::http::ResponseHead,
     pfx: &str,
-    config: &Config,
     allowed_scope: Option<&str>,
 ) -> io::Result<Option<u16>> {
-    if (300..=399).contains(&head.status) {
-        let target_host = &config.target_host;
-        let target_port = config.target_port;
-        for (name, val) in &mut head.headers {
-            if name.eq_ignore_ascii_case("location") {
-                *val = rewrite_location_header(val, pfx, target_host, target_port);
-            }
-        }
-    }
-    if super::prefix_rewrite::is_rewritable(head) && request.method != "HEAD" {
+    if super::prefix_rewrite::is_rewritable(head) {
         let body = super::prefix_rewrite::read_full_body(upstream, head)?;
         let rewritten =
             super::prefix_rewrite::rewrite_root_relative(&String::from_utf8_lossy(&body), pfx);

@@ -26,6 +26,7 @@ use crate::gateway::modules::ModuleStatus;
 use crate::http::write_error;
 use std::io::{self, Write};
 use std::net::TcpStream;
+use std::path::Path;
 
 pub fn handle_set_module_state(
     client: &mut TcpStream,
@@ -54,16 +55,19 @@ pub fn handle_set_module_state(
         Ok(g) => g,
         Err(e) => return write_error(client, 500, "Internal Error", &e.to_string()),
     };
-    if let Err(e) = guard.set_module_status(&payload.id, status) {
+    let resolved_id = guard
+        .resolve_module_id(payload.id.trim())
+        .unwrap_or_else(|| payload.id.trim().to_string());
+    if let Err(e) = guard.set_module_status(&resolved_id, status) {
         return write_error(client, 400, "Bad Request", &e.to_string());
     }
-    let personal_manifest = guard.get_personal_manifest(&payload.id).cloned();
+    let personal_manifest = guard.get_personal_manifest(&resolved_id).cloned();
     drop(guard);
 
     // Persist to authoritative SQLite modules table
     if let Err(e) = store
         .storage
-        .set_module_enabled(&payload.id, payload.enabled)
+        .set_module_enabled(&resolved_id, payload.enabled)
     {
         if let Some(manifest) = personal_manifest {
             let _ = store
@@ -72,7 +76,7 @@ pub fn handle_set_module_state(
         } else {
             eprintln!(
                 "info: module '{}' not found in database modules table: {e}",
-                payload.id
+                resolved_id
             );
         }
     }
@@ -88,7 +92,7 @@ pub fn handle_set_module_state(
 
     let resp = serde_json::json!({
         "ok": true,
-        "id": payload.id,
+        "id": resolved_id,
         "status": status
     });
     let resp_bytes = serde_json::to_vec(&resp).unwrap_or_default();
@@ -106,12 +110,27 @@ pub fn handle_install_personal_module(
     body: &[u8],
     store: &ConfigStore,
 ) -> io::Result<()> {
+    if !body.iter().all(u8::is_ascii_whitespace)
+        && serde_json::from_slice::<serde_json::Value>(body).is_err()
+    {
+        return write_error(client, 400, "Bad Request", "Invalid JSON payload");
+    }
     let payload = serde_json::from_slice::<InstallPayload>(body).unwrap_or_default();
-    let has_direct_source = payload.source.is_some() || payload.zip_base64.is_some();
+    let clean_source = payload
+        .source
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let clean_zip = payload
+        .zip_base64
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let has_direct_source = clean_source.is_some() || clean_zip.is_some();
     let (manifest, installed_from_source) = if has_direct_source {
-        let source = if let Some(ref s) = payload.source {
+        let source = if let Some(s) = clean_source {
             crate::gateway::installer::resolve_source(s)
-        } else if let Some(ref b64) = payload.zip_base64 {
+        } else if let Some(b64) = clean_zip {
             match crate::gateway::installer::decode_base64(b64) {
                 Ok(bytes) => InstallSource::ZipBytes(bytes),
                 Err(e) => return write_error(client, 400, "Bad Request", &e),
@@ -157,7 +176,12 @@ pub fn handle_install_personal_module(
 
     if !installed_from_source {
         let target_dir = get_state_dir().join("modules").join(&id);
-        if !target_dir.join("run.sh").is_file() {
+        let _ = std::fs::create_dir_all(&target_dir);
+        let is_http = manifest.protocol == "local-http" || manifest.protocol == "http";
+        if !is_http
+            && !Path::new(&manifest.entrypoint).is_file()
+            && !target_dir.join("run.sh").is_file()
+        {
             let _ = generate_module_adapter_script(&target_dir);
         }
         let _ = std::fs::write(
@@ -208,18 +232,21 @@ pub fn handle_remove_personal_module(
         Ok(g) => g,
         Err(e) => return write_error(client, 500, "Internal Error", &e.to_string()),
     };
-    if let Err(e) = guard.unregister_personal_module(&payload.id) {
+    let resolved_id = guard
+        .resolve_module_id(payload.id.trim())
+        .unwrap_or_else(|| payload.id.trim().to_string());
+    if let Err(e) = guard.unregister_personal_module(&resolved_id) {
         return write_error(client, 400, "Bad Request", &e.to_string());
     }
     drop(guard);
     let state_dir = get_state_dir();
-    cleanup_module_files(&payload.id, &state_dir);
-    match store.storage.remove_module(&payload.id) {
+    cleanup_module_files(&resolved_id, &state_dir);
+    match store.storage.remove_module(&resolved_id) {
         Ok(()) | Err(crate::storage::StorageError::NotFound(_)) => {}
         Err(e) => {
             eprintln!(
                 "warning: failed to remove module '{}' from storage: {e:?}",
-                payload.id
+                resolved_id
             );
         }
     }
@@ -233,7 +260,7 @@ pub fn handle_remove_personal_module(
     }
     let resp = serde_json::json!({
         "ok": true,
-        "id": payload.id,
+        "id": resolved_id,
         "message": "Personal module removed successfully"
     });
     let resp_bytes = serde_json::to_vec(&resp).unwrap_or_default();

@@ -1,6 +1,7 @@
 //! Dashboard REST API handlers for Module Database Tables in `gateway.db`.
 
 use crate::config::ConfigStore;
+use crate::features::auth::policy::url_decode_component;
 use crate::gateway::modules::{ModuleTableColumn, ModuleTableDefinition};
 use crate::http::write_error;
 use serde::Deserialize;
@@ -27,8 +28,12 @@ fn query_param(path: &str, key: &str) -> Option<String> {
     let (_, query) = path.split_once('?')?;
     for pair in query.split('&') {
         if let Some((k, v)) = pair.split_once('=') {
-            if k == key && !v.trim().is_empty() {
-                return Some(v.trim().to_string());
+            if url_decode_component(k) == key && !v.trim().is_empty() {
+                let decoded = url_decode_component(v.trim());
+                let trimmed = decoded.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
             }
         }
     }
@@ -110,9 +115,13 @@ pub fn handle_query_module_rows(
     let Some(table) = query_param(path, "table") else {
         return write_error(client, 400, "Bad Request", "Missing 'table' query param");
     };
-    let limit = query_param(path, "limit")
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(50);
+    let limit = match query_param(path, "limit") {
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(n) if n > 0 => n.min(1000),
+            _ => return write_error(client, 400, "Bad Request", "Invalid 'limit' query param"),
+        },
+        None => 50,
+    };
 
     match store.storage.query_module_rows(&module_id, &table, limit) {
         Ok(rows) => write_json(

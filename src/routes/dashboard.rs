@@ -230,6 +230,9 @@ pub fn dispatch_dashboard_route(
                     crate::features::dashboard::handle_query_module_rows(c, &request.path, store)
                 })
             } else if request.method.eq_ignore_ascii_case("delete") {
+                if let Some(err_status) = validate_dashboard_mutation_request(client, request)? {
+                    return Ok(Some(err_status));
+                }
                 crate::features::dashboard::handle_delete_module_rows(client, &request.body, store)
                     .map(|_| Some(200))
             } else {
@@ -369,17 +372,17 @@ where
         )?;
         return Ok(Some(405));
     }
-    if !validate_dashboard_mutation_request(client, request)? {
-        return Ok(Some(403));
+    if let Some(err_status) = validate_dashboard_mutation_request(client, request)? {
+        return Ok(Some(err_status));
     }
     handler(client, &request.body)?;
     Ok(Some(200))
 }
 
-fn validate_dashboard_mutation_request(
+fn validate_loopback_origin_only(
     client: &mut TcpStream,
     request: &crate::http::Request,
-) -> io::Result<bool> {
+) -> io::Result<Option<u16>> {
     if let Some((_, origin)) = request
         .headers
         .iter()
@@ -392,8 +395,24 @@ fn validate_dashboard_mutation_request(
                 "Forbidden",
                 "Cross-origin requests from untrusted origins are prohibited",
             )?;
-            return Ok(false);
+            return Ok(Some(403));
         }
+    }
+    Ok(None)
+}
+
+fn validate_dashboard_mutation_request(
+    client: &mut TcpStream,
+    request: &crate::http::Request,
+) -> io::Result<Option<u16>> {
+    let has_origin = request
+        .headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("origin"));
+    if let Some(status) = validate_loopback_origin_only(client, request)? {
+        return Ok(Some(status));
+    }
+    if has_origin {
         let ct_ok = request
             .headers
             .iter()
@@ -406,7 +425,7 @@ fn validate_dashboard_mutation_request(
                 "Unsupported Media Type",
                 "Endpoint expects Content-Type: application/json",
             )?;
-            return Ok(false);
+            return Ok(Some(415));
         }
     } else if let Some((_, ct)) = request
         .headers
@@ -420,11 +439,11 @@ fn validate_dashboard_mutation_request(
                 "Unsupported Media Type",
                 "Endpoint expects Content-Type: application/json",
             )?;
-            return Ok(false);
+            return Ok(Some(415));
         }
     }
 
-    Ok(true)
+    Ok(None)
 }
 
 pub fn dispatch_muse_config_route(
@@ -464,6 +483,9 @@ pub fn dispatch_muse_config_route(
         }
         "/muse-ai/v1/config/har" | "/api/v1/muse-config/har" => {
             if request.method.eq_ignore_ascii_case("post") {
+                if let Some(err_status) = validate_loopback_origin_only(client, request)? {
+                    return Ok(Some(err_status));
+                }
                 crate::features::har::apply_har_config_for_path(
                     client,
                     &request.path,

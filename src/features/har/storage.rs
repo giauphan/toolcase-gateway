@@ -2,6 +2,38 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
+fn parse_env_line_key(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let after_export = match trimmed.strip_prefix("export") {
+        Some(rest) if rest.starts_with(char::is_whitespace) => rest.trim_start(),
+        _ => trimmed,
+    };
+    let (key, _) = after_export.split_once('=')?;
+    let clean = key.trim();
+    (!clean.is_empty()).then_some(clean)
+}
+
+fn format_env_assignment(key: &str, raw_value: &str) -> String {
+    let sanitized: String = raw_value
+        .chars()
+        .filter(|c| !c.is_ascii_control())
+        .collect();
+    let needs_quotes = sanitized
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '#' | ';' | '\\'));
+    if needs_quotes {
+        format!(
+            "{key}=\"{}\"",
+            sanitized.replace('\\', "\\\\").replace('"', "\\\"")
+        )
+    } else {
+        format!("{key}={sanitized}")
+    }
+}
+
 pub fn persist_muse_env(path: &Path, fields: &[(&str, &str)]) -> io::Result<()> {
     const MANAGED: [&str; 6] = [
         "GW_MUSEAI_WS_URL",
@@ -31,22 +63,11 @@ pub fn persist_muse_env(path: &Path, fields: &[(&str, &str)]) -> io::Result<()> 
         vec![]
     };
 
-    // `kept_in_place` tracks managed keys whose existing line we keep untouched
-    // (no new value supplied). Managed keys with a new value are dropped here and
-    // re-appended below in their freshly encoded form.
     let mut kept_in_place: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut kept: Vec<String> = Vec::with_capacity(lines.len());
     for line in lines {
-        let key = line
-            .trim_start_matches(|c: char| c.is_whitespace())
-            .split('=')
-            .next()
-            .unwrap_or("");
-        let bare = key.trim_start_matches("export ");
-        if MANAGED.contains(&bare) {
-            if managed.contains_key(bare) {
-                // New value available — drop the old line, re-append fresh below.
-            } else {
+        if let Some(bare) = parse_env_line_key(&line).filter(|k| MANAGED.contains(k)) {
+            if !managed.contains_key(bare) {
                 kept_in_place.insert(bare.to_string());
                 kept.push(line);
             }
@@ -60,16 +81,7 @@ pub fn persist_muse_env(path: &Path, fields: &[(&str, &str)]) -> io::Result<()> 
         if kept_in_place.contains(*key) {
             continue;
         }
-        let quoted = if value.contains(' ') || value.contains('"') {
-            format!(
-                "{}=\"{}\"",
-                key,
-                value.replace('\\', "\\\\").replace('"', "\\\"")
-            )
-        } else {
-            format!("{key}={value}")
-        };
-        lines.push(quoted);
+        lines.push(format_env_assignment(key, value));
     }
 
     let mut content = lines.join("\n");
@@ -81,4 +93,22 @@ pub fn persist_muse_env(path: &Path, fields: &[(&str, &str)]) -> io::Result<()> 
     }
 
     crate::storage::write_atomic_0600(path, content.as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{format_env_assignment, parse_env_line_key};
+
+    #[test]
+    fn parses_export_and_spaced_env_keys_and_quotes_dotenv_special_chars() {
+        assert_eq!(
+            parse_env_line_key("  export   GW_MUSEAI_COOKIE = \"abc\""),
+            Some("GW_MUSEAI_COOKIE")
+        );
+        assert_eq!(parse_env_line_key("# GW_MUSEAI_COOKIE=abc"), None);
+        assert_eq!(
+            format_env_assignment("GW_MUSEAI_ACCESS_TOKEN", "tok#hash'quote"),
+            "GW_MUSEAI_ACCESS_TOKEN=\"tok#hash'quote\""
+        );
+    }
 }

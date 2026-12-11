@@ -2,10 +2,11 @@
 
 use super::http_helpers::{
     parse_json_body, require_method, validate_json_mutation, write_json_response,
+    write_json_response_opts,
 };
 use super::middleware::{
-    client_ip_key, extract_session_token, format_clear_cookie_for_config,
-    format_session_cookie_for_config,
+    client_ip_key, find_valid_session, format_clear_cookie_for_config,
+    format_session_cookie_for_config, revoke_all_request_sessions,
 };
 use super::page_handlers::{handle_login_route, handle_logout_page_route};
 use super::password_change::handle_auth_change_password;
@@ -70,7 +71,7 @@ fn handle_auth_status(
     let auth = store.ui_auth();
     let (cred_source, configured_user) = auth.credential_source(&config);
     let needs_setup = matches!(cred_source, AuthCredentialSource::Unconfigured);
-    let session = extract_session_token(&request.headers).and_then(|t| auth.validate_session(t));
+    let session = find_valid_session(&auth, &request.headers);
     let authenticated = !config.ui_auth_enabled || session.is_some();
     let username = session.map(|s| s.username);
 
@@ -174,12 +175,21 @@ pub(super) fn acquire_attempt_or_429<'a>(
     match auth.acquire_login_attempt(peer_ip) {
         Ok(guard) => Ok(Ok(guard)),
         Err(retry_after) => {
+            let retry_hdr = retry_after.to_string();
             let resp = serde_json::json!({
                 "error": { "message": format!("Too many failed login attempts. Retry in {retry_after}s.") },
                 "message": format!("Too many failed login attempts. Retry in {retry_after}s."),
                 "retry_after_secs": retry_after
             });
-            write_json_response(client, 429, "Too Many Requests", None, &resp)?;
+            write_json_response_opts(
+                client,
+                429,
+                "Too Many Requests",
+                None,
+                &[("Retry-After", &retry_hdr)],
+                &resp,
+                true,
+            )?;
             Ok(Err(429))
         }
     }
@@ -313,16 +323,14 @@ fn handle_auth_logout(
     if let Some(status) = validate_json_mutation(client, request)? {
         return Ok(status);
     }
-    if let Some(token) = extract_session_token(&request.headers) {
-        if let Err(err) = store.ui_auth().revoke_session(token) {
-            write_error(
-                client,
-                500,
-                "Internal Server Error",
-                &format!("Failed to persist session revocation: {err}"),
-            )?;
-            return Ok(500);
-        }
+    if let Err(err) = revoke_all_request_sessions(&store.ui_auth(), &request.headers) {
+        write_error(
+            client,
+            500,
+            "Internal Server Error",
+            &format!("Failed to persist session revocation: {err}"),
+        )?;
+        return Ok(500);
     }
     let config = store.snapshot();
     let clear = format_clear_cookie_for_config(&config, &request.headers);

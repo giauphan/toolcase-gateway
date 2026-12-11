@@ -1,4 +1,5 @@
 use crate::config::ConfigStore;
+use crate::features::har::safe_ws_url;
 use std::io::{self, Write};
 use std::net::TcpStream;
 
@@ -20,7 +21,7 @@ pub fn handle_dashboard_page(client: &mut TcpStream) -> io::Result<()> {
     let html = include_str!("../../../assets/dashboard.html");
     write!(
         client,
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-cache, no-store, must-revalidate\r\nAccess-Control-Allow-Origin: *\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-cache, no-store, must-revalidate\r\nAccess-Control-Allow-Origin: *\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         html.len(),
         html
     )?;
@@ -77,7 +78,7 @@ pub fn handle_dashboard_asset(
     };
     write!(
         client,
-        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nCache-Control: no-cache, no-store, must-revalidate\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nCache-Control: no-cache, no-store, must-revalidate\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     )?;
     if include_body {
@@ -118,12 +119,14 @@ pub fn handle_dashboard_overview(client: &mut TcpStream, store: &ConfigStore) ->
     let muse_queue = store.muse_queue();
     let muse_accounts = muse_pool.summaries();
     let max_queue_depth = muse_queue.max_depth();
+    let masked_ws_url = safe_ws_url(&config.museai_ws_url);
     let museai_provider = serde_json::json!({
         "name": "Muse AI Subsystem",
         "base_url": config.museai_base_url,
-        "ws_url": config.museai_ws_url,
+        "ws_url": masked_ws_url,
         "vm_id": config.museai_vm_id,
         "configured": super::muse::is_muse_configured(&config, &muse_pool),
+        "has_proxy": !config.museai_proxy_url.is_empty(),
         "total_accounts": muse_accounts.len(),
         "healthy_accounts": muse_pool.healthy_account_count(),
         "cooldown_accounts": muse_pool.cooldown_count(),
@@ -173,7 +176,7 @@ pub fn handle_dashboard_overview(client: &mut TcpStream, store: &ConfigStore) ->
             "default_model": config.default_model,
             "io_timeout_secs": config.io_timeout.map(|d| d.as_secs()).unwrap_or(0),
             "museai_base_url": config.museai_base_url,
-            "museai_ws_url": config.museai_ws_url,
+            "museai_ws_url": masked_ws_url,
             "museai_vm_id": config.museai_vm_id,
             "default_video_prompt": config.default_video_prompt,
             "config_storage": store.config_file.file_name().unwrap_or_default().to_string_lossy(),
@@ -254,7 +257,7 @@ pub fn handle_dashboard_overview(client: &mut TcpStream, store: &ConfigStore) ->
     let body = serde_json::to_vec(&overview).unwrap_or_default();
     write!(
         client,
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     )?;
     client.write_all(&body)?;

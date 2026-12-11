@@ -1,6 +1,8 @@
 //! Optional constant-time API key / Bearer token authentication guard for API and MCP routes.
 
+use super::policy::{classify_ui_route, UiRouteKind};
 use crate::config::ConfigStore;
+use crate::gateway::modules::ModuleKind;
 use crate::http::{header_value, Request};
 use std::io::{self, Write};
 use std::net::TcpStream;
@@ -70,16 +72,40 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// Returns true if `clean_path` is an API or MCP route covered by `ApiKeyGuard`.
+fn has_prefix_segment(path: &str, prefix: &str) -> bool {
+    path == prefix
+        || path
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Returns true if `clean_path` is a built-in API or MCP route covered by `ApiKeyGuard`.
 pub fn is_protected_api_route(clean_path: &str) -> bool {
-    clean_path == "/mcp"
-        || clean_path.starts_with("/mcp/")
-        || clean_path.starts_with("/muse-ai/")
-        || clean_path == "/muse-ai"
-        || clean_path.starts_with("/v1/")
-        || clean_path == "/api/v1/videos"
-        || clean_path.starts_with("/api/v1/videos/")
+    has_prefix_segment(clean_path, "/mcp")
+        || clean_path == "/sse"
+        || has_prefix_segment(clean_path, "/muse-ai")
+        || has_prefix_segment(clean_path, "/v1")
+        || has_prefix_segment(clean_path, "/omniroute/v1")
+        || has_prefix_segment(clean_path, "/ominroute/v1")
+        || has_prefix_segment(clean_path, "/jev")
+        || has_prefix_segment(clean_path, "/jev-ai")
+        || has_prefix_segment(clean_path, "/api/v1/videos")
+        || has_prefix_segment(clean_path, "/video/v1")
         || clean_path.starts_with("/custom/")
+}
+
+fn is_personal_module_api_route(request: &Request, store: &ConfigStore, clean_path: &str) -> bool {
+    let is_personal = store
+        .module_registry()
+        .read()
+        .ok()
+        .and_then(|guard| {
+            guard
+                .match_path_with_provider(clean_path)
+                .map(|(desc, _, _)| desc.kind == ModuleKind::Personal)
+        })
+        .unwrap_or(false);
+    is_personal && classify_ui_route(request, store, clean_path) == UiRouteKind::NonUi
 }
 
 fn extract_api_key_candidate(headers: &[(String, String)]) -> Option<&str> {
@@ -103,7 +129,12 @@ pub fn enforce_api_key(
     clean_path: &str,
 ) -> io::Result<Option<u16>> {
     let guard = store.api_key_guard();
-    if !guard.is_enabled() || !is_protected_api_route(clean_path) {
+    if !guard.is_enabled() {
+        return Ok(None);
+    }
+    if !is_protected_api_route(clean_path)
+        && !is_personal_module_api_route(request, store, clean_path)
+    {
         return Ok(None);
     }
 
@@ -114,10 +145,8 @@ pub fn enforce_api_key(
     }
 
     // Permit authenticated Admin UI sessions (e.g. /image-template, /video-template, /dashboard).
-    if let Some(token) = super::middleware::extract_session_token(&request.headers) {
-        if store.ui_auth().validate_session(token).is_some() {
-            return Ok(None);
-        }
+    if super::middleware::find_valid_session(&store.ui_auth(), &request.headers).is_some() {
+        return Ok(None);
     }
 
     let body = r#"{"error":{"message":"API authentication required: provide a valid Authorization: Bearer token or X-API-Key header","code":"UNAUTHORIZED"},"message":"API authentication required: provide a valid Authorization: Bearer token or X-API-Key header"}"#;
@@ -145,9 +174,17 @@ mod tests {
 
         assert!(is_protected_api_route("/muse-ai/v1/create-video"));
         assert!(is_protected_api_route("/v1/chat/completions"));
+        assert!(is_protected_api_route("/omniroute/v1/chat/completions"));
+        assert!(is_protected_api_route("/ominroute/v1/models"));
+        assert!(is_protected_api_route("/jev/v1/systemone"));
+        assert!(is_protected_api_route("/jev-ai/v1/models"));
+        assert!(is_protected_api_route("/video/v1/providers"));
+        assert!(is_protected_api_route("/video/v1/providers/kling/tasks"));
         assert!(is_protected_api_route("/mcp"));
         assert!(is_protected_api_route("/mcp/sse"));
+        assert!(is_protected_api_route("/sse"));
         assert!(!is_protected_api_route("/dashboard"));
+        assert!(!is_protected_api_route("/omniroute/dashboard"));
         assert!(!is_protected_api_route("/login"));
     }
 }

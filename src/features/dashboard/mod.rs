@@ -3,7 +3,7 @@ mod jev;
 mod module_db;
 mod module_ui;
 mod modules;
-mod muse;
+pub(crate) mod muse;
 mod muse_accounts;
 mod overview;
 mod service;

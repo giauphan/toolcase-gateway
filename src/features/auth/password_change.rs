@@ -5,7 +5,7 @@ use super::handlers::{acquire_attempt_or_429, write_storage_unavailable};
 use super::http_helpers::{
     parse_json_body, require_method, validate_json_mutation, write_json_response,
 };
-use super::middleware::{client_ip_key, extract_session_token, format_session_cookie_for_config};
+use super::middleware::{client_ip_key, find_valid_session, format_session_cookie_for_config};
 use super::session::{
     AuthCredentialSource, CredentialCheck, PasswordChangeError, PasswordChangeOutcome,
 };
@@ -38,8 +38,7 @@ pub(super) fn handle_auth_change_password(
 
     let config = store.snapshot();
     let auth = store.ui_auth();
-    let current_session =
-        extract_session_token(&request.headers).and_then(|t| auth.validate_session(t));
+    let current_session = find_valid_session(&auth, &request.headers);
     if config.ui_auth_enabled && current_session.is_none() {
         write_error(client, 401, "Unauthorized", "Authentication required")?;
         return Ok(401);

@@ -60,6 +60,8 @@ pub fn handle_update_jev_config(
         }
     }
 
+    let mut new_or_key = None;
+    let mut new_or_cookie = None;
     {
         let mut conf = store.write_guard();
         if let Some(base) = payload.jev_base_url {
@@ -78,12 +80,14 @@ pub fn handle_update_jev_config(
             let trimmed = key.trim();
             if !trimmed.is_empty() {
                 conf.jev_openrouter_api_key = trimmed.to_string();
+                new_or_key = Some(trimmed.to_string());
             }
         }
         if let Some(cookie) = payload.jev_openrouter_cookie {
             let trimmed = cookie.trim();
             if !trimmed.is_empty() {
                 conf.jev_openrouter_cookie = trimmed.to_string();
+                new_or_cookie = Some(trimmed.to_string());
             }
         }
         if let Some(model) = payload.jev_openrouter_model {
@@ -98,14 +102,27 @@ pub fn handle_update_jev_config(
         if let Some(enabled) = payload.jev_openrouter_enabled {
             conf.jev_openrouter_enabled = enabled;
         }
-        if let Some(secs) = payload.jev_credit_cooldown_secs {
-            if secs > 0 {
-                conf.jev_credit_cooldown_secs = secs;
-            }
+        if let Some(secs) = payload.jev_credit_cooldown_secs.filter(|&s| s > 0) {
+            conf.jev_credit_cooldown_secs = secs;
         }
     }
 
-    let _ = store.save_to_persistent_file();
+    if let Some(k) = new_or_key {
+        let _ = store.add_jev_openrouter_typed_accounts(
+            &[(k, Some("openrouter-api-key".into()))],
+            Some(true),
+        );
+    }
+    if let Some(c) = new_or_cookie {
+        let _ = store.add_jev_openrouter_typed_accounts(
+            &[(c, Some("openrouter-cookie".into()))],
+            Some(false),
+        );
+    }
+
+    if let Err(err) = store.save_to_persistent_file() {
+        eprintln!("warning: failed to persist JEV config file: {err}");
+    }
 
     let snapshot = store.snapshot();
     let resp = serde_json::json!({

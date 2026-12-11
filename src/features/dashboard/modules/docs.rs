@@ -1,6 +1,7 @@
 //! Module documentation routing, markdown/block rendering, and document URL linking.
 
 use crate::config::ConfigStore;
+use crate::features::auth::policy::url_decode_component;
 use crate::gateway::modules::ModuleDescriptor;
 use crate::http::write_error;
 use std::io::{self, Write};
@@ -11,8 +12,12 @@ fn extract_query_param(path: &str, key: &str) -> Option<String> {
     let (_, query) = path.split_once('?')?;
     for pair in query.split('&') {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        if k == key && !v.trim().is_empty() {
-            return Some(v.trim().to_string());
+        if url_decode_component(k) == key && !v.trim().is_empty() {
+            let decoded = url_decode_component(v.trim());
+            let trimmed = decoded.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
         }
     }
     None
@@ -28,7 +33,7 @@ pub fn extract_module_id_from_doc_path(path: &str) -> Option<String> {
     if parts.len() >= 3 && parts[0] == "modules" {
         let sub = parts[2];
         if sub == "doc" || sub == "docs" || sub == "documentation" || sub == "doc.html" {
-            return Some(parts[1].to_string());
+            return Some(url_decode_component(parts[1]));
         }
     }
     None
@@ -106,7 +111,6 @@ fn render_markdown_to_safe_html(markdown: &str) -> String {
 
 fn render_inline_markup(text: &str) -> String {
     let escaped = escape_html(text);
-    // Replace `code` with <code>code</code>
     let mut out = String::new();
     let parts = escaped.split('`');
     let mut is_code = false;
@@ -123,27 +127,44 @@ fn render_inline_markup(text: &str) -> String {
     out
 }
 
+fn is_safe_doc_identifier(seg: &str) -> bool {
+    !seg.is_empty() && !seg.contains("..") && !seg.contains(['/', '\\', '\0'])
+}
+
 fn read_local_doc_file(module_id: &str, relative_path: &str) -> Option<String> {
-    if relative_path.contains("..") {
+    let rel = Path::new(relative_path);
+    if !is_safe_doc_identifier(module_id)
+        || relative_path.contains("..")
+        || relative_path.contains('\0')
+        || rel.is_absolute()
+    {
         return None;
     }
     let state_dir = crate::gateway::installer::get_state_dir();
-    let candidates = [
-        state_dir
-            .join("modules")
-            .join(module_id)
-            .join(relative_path),
-        Path::new("addons").join(module_id).join(relative_path),
-        Path::new(relative_path).to_path_buf(),
+    let roots = [
+        state_dir.join("modules").join(module_id),
+        Path::new("addons").join(module_id),
     ];
-    for cand in &candidates {
-        if cand.is_file() {
-            if let Ok(content) = std::fs::read_to_string(cand) {
+    for root in &roots {
+        let Ok(canon_root) = std::fs::canonicalize(root) else {
+            continue;
+        };
+        let cand = canon_root.join(rel);
+        let Ok(canon_cand) = std::fs::canonicalize(&cand) else {
+            continue;
+        };
+        if canon_cand.starts_with(&canon_root) && canon_cand.is_file() {
+            if let Ok(content) = std::fs::read_to_string(&canon_cand) {
                 return Some(content);
             }
         }
     }
     None
+}
+
+fn is_safe_external_doc_url(url: &str) -> bool {
+    (url.starts_with("http://") || url.starts_with("https://"))
+        && !url.bytes().any(|b| b.is_ascii_control())
 }
 
 /// Renders HTML document viewer page for a module.
@@ -178,18 +199,16 @@ pub fn handle_module_doc_page(
     };
     drop(guard);
 
-    // If an external doc URL is set and no custom doc_content block was provided, redirect directly
     let has_doc_content = desc
         .doc_content
         .as_ref()
-        .map(|s| !s.trim().is_empty())
-        .unwrap_or(false);
+        .is_some_and(|s| !s.trim().is_empty());
     if !has_doc_content {
         if let Some(ref url) = desc.doc_url {
             let trimmed = url.trim();
-            if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            if is_safe_external_doc_url(trimmed) {
                 let redirect = format!(
-                    "HTTP/1.1 302 Found\r\nLocation: {trimmed}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    "HTTP/1.1 302 Found\r\nLocation: {trimmed}\r\nX-Content-Type-Options: nosniff\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 );
                 client.write_all(redirect.as_bytes())?;
                 return client.flush();
@@ -200,7 +219,7 @@ pub fn handle_module_doc_page(
     let rendered_html = generate_doc_page_html(&desc);
     write!(
         client,
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-cache, no-store, must-revalidate\r\nAccess-Control-Allow-Origin: *\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-cache, no-store, must-revalidate\r\nAccess-Control-Allow-Origin: *\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         rendered_html.len(),
         rendered_html
     )?;
@@ -271,17 +290,16 @@ fn generate_doc_page_html(desc: &ModuleDescriptor) -> String {
     let name = escape_html(&desc.name);
     let id = escape_html(&desc.id);
     let ns = escape_html(&desc.namespace);
-    let ver = desc.version.as_deref().unwrap_or("1.0.0");
+    let ver = escape_html(desc.version.as_deref().unwrap_or("1.0.0"));
     let doc_url_val = desc
         .doc_url
         .clone()
-        .unwrap_or_else(|| format!("/modules/{id}/doc"));
+        .unwrap_or_else(|| format!("/modules/{}/doc", desc.id));
 
-    let ext_link_btn = if doc_url_val.starts_with("http://") || doc_url_val.starts_with("https://")
-    {
+    let ext_link_btn = if is_safe_external_doc_url(doc_url_val.trim()) {
         format!(
             "<a href=\"{}\" class=\"btn-secondary\" target=\"_blank\" rel=\"noopener noreferrer\">Official external docs</a>",
-            escape_html(&doc_url_val)
+            escape_html(doc_url_val.trim())
         )
     } else {
         String::new()
@@ -401,4 +419,46 @@ fn generate_doc_page_html(desc: &ModuleDescriptor) -> String {
 </body>
 </html>"##
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{generate_doc_page_html, is_safe_external_doc_url, read_local_doc_file};
+    use crate::gateway::modules::{ModuleDescriptor, ModuleKind, ModuleStatus};
+
+    #[test]
+    fn escapes_version_xss_and_blocks_crlf_doc_urls_and_path_traversal() {
+        assert!(!is_safe_external_doc_url(
+            "https://example.com\r\nSet-Cookie: a=b"
+        ));
+        assert!(is_safe_external_doc_url("https://example.com/docs"));
+        assert!(read_local_doc_file("../etc", "passwd").is_none());
+        assert!(read_local_doc_file("demo", "/etc/passwd").is_none());
+        assert!(read_local_doc_file("demo", "../secret.txt").is_none());
+        let desc = ModuleDescriptor {
+            id: "demo".into(),
+            name: "Demo".into(),
+            short_name: None,
+            namespace: "/custom/demo".into(),
+            kind: ModuleKind::Personal,
+            status: ModuleStatus::Enabled,
+            capabilities: vec![],
+            version: Some("1.0</span><script>alert(1)</script>".into()),
+            providers: None,
+            menu_position: "providers".into(),
+            menu_order: 1,
+            icon: None,
+            description: None,
+            config_url: None,
+            settings_tab: None,
+            config_schema: None,
+            source: None,
+            tools: None,
+            doc_url: None,
+            doc_content: Some("Hello".into()),
+        };
+        let html = generate_doc_page_html(&desc);
+        assert!(!html.contains("<script>alert(1)</script>"));
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    }
 }

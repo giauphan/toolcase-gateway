@@ -146,22 +146,24 @@ pub fn handle_save_provider_settings(
         .to_ascii_lowercase();
 
     let is_direct_jev = provider == "jev" || provider == "jev-ai";
-    let is_openrouter_key = provider == "openrouter-key"
-        || provider == "openrouter_key"
-        || provider == "openrouter/key"
-        || provider == "openroute-key"
-        || provider == "openroute/key";
-    let is_openrouter_cookie = provider == "openrouter-cookie"
-        || provider == "openrouter_cookie"
-        || provider == "openrouter/cookie"
-        || provider == "openroute-cookie"
-        || provider == "openroute/cookie"
-        || provider == "jev-browser";
-    let is_openrouter_general = provider == "openrouter"
-        || provider == "openroute"
-        || provider == "openroute/jev"
-        || provider == "openrouter/jev";
-    let is_muse = provider == "muse" || provider == "museai" || provider == "muse-ai";
+    let is_openrouter_key = matches!(
+        provider.as_str(),
+        "openrouter-key" | "openrouter_key" | "openrouter/key" | "openroute-key" | "openroute/key"
+    );
+    let is_openrouter_cookie = matches!(
+        provider.as_str(),
+        "openrouter-cookie"
+            | "openrouter_cookie"
+            | "openrouter/cookie"
+            | "openroute-cookie"
+            | "openroute/cookie"
+            | "jev-browser"
+    );
+    let is_openrouter_general = matches!(
+        provider.as_str(),
+        "openrouter" | "openroute" | "openroute/jev" | "openrouter/jev"
+    );
+    let is_muse = matches!(provider.as_str(), "muse" | "museai" | "muse-ai");
 
     if !is_direct_jev
         && !is_openrouter_key
@@ -201,7 +203,9 @@ pub fn handle_save_provider_settings(
             None
         };
         let added_count = store.add_jev_openrouter_typed_accounts(&entries, force_type);
-        let _ = store.save_to_persistent_file();
+        if let Err(err) = store.save_to_persistent_file() {
+            eprintln!("warning: failed to persist OpenRouter accounts: {err}");
+        }
 
         let accounts: Vec<serde_json::Value> = store
             .jev_pool()
@@ -236,7 +240,9 @@ pub fn handle_save_provider_settings(
     }
 
     let added_count = store.add_jev_accounts(&entries);
-    let _ = store.save_to_persistent_file();
+    if let Err(err) = store.save_to_persistent_file() {
+        eprintln!("warning: failed to persist JEV accounts: {err}");
+    }
 
     let accounts: Vec<serde_json::Value> = store
         .jev_pool()
@@ -268,12 +274,40 @@ pub fn handle_save_provider_settings(
     client.flush()
 }
 
+fn is_jev_api_keys_env_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    if trimmed.starts_with('#') {
+        return false;
+    }
+    let after_export = match trimmed.strip_prefix("export") {
+        Some(rest) if rest.starts_with(char::is_whitespace) => rest.trim_start(),
+        _ => trimmed,
+    };
+    after_export
+        .split_once('=')
+        .is_some_and(|(k, _)| k.trim() == "GW_JEV_API_KEYS")
+}
+
 pub fn persist_jev_keys(path: &Path, keys: &[String]) -> io::Result<()> {
-    if keys.is_empty() {
+    let clean_keys: Vec<String> = keys
+        .iter()
+        .map(|k| {
+            k.chars()
+                .filter(|c| !c.is_ascii_control())
+                .collect::<String>()
+                .trim()
+                .to_string()
+        })
+        .filter(|k| !k.is_empty())
+        .collect();
+    if clean_keys.is_empty() {
         return Ok(());
     }
 
-    let joined_keys = keys.join(",");
+    let joined_keys = clean_keys
+        .join(",")
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
     let new_line = format!("GW_JEV_API_KEYS=\"{joined_keys}\"");
 
     let lines: Vec<String> = if path.exists() {
@@ -289,11 +323,11 @@ pub fn persist_jev_keys(path: &Path, keys: &[String]) -> io::Result<()> {
     let mut updated_lines = Vec::with_capacity(lines.len() + 1);
 
     for line in lines {
-        let trimmed = line.trim_start();
-        let bare = trimmed.trim_start_matches("export ");
-        if bare.starts_with("GW_JEV_API_KEYS=") {
-            updated_lines.push(new_line.clone());
-            replaced = true;
+        if is_jev_api_keys_env_line(&line) {
+            if !replaced {
+                updated_lines.push(new_line.clone());
+                replaced = true;
+            }
         } else {
             updated_lines.push(line);
         }

@@ -57,7 +57,7 @@ pub fn call_tool_checked(
     if let Some(res) = core_tools::call_core_tool(name, params, store) {
         return res.map_err(McpToolError::Execution);
     }
-    module_tools::call_module_tool(name, params, store).map_err(McpToolError::Execution)
+    module_tools::call_module_tool_checked(name, params, store)
 }
 
 /// Executes an MCP tool call by name, delegating to core tools or module tools.

@@ -154,10 +154,7 @@ fn probe_stdio_module(manifest: &PersonalManifest) -> (bool, u64, String, serde_
             false,
             0,
             format!("Entrypoint file does not exist: {}", manifest.entrypoint),
-            serde_json::json!({
-                "entrypoint": manifest.entrypoint,
-                "exists": false,
-            }),
+            serde_json::json!({ "entrypoint": manifest.entrypoint, "exists": false }),
         );
     }
 
@@ -173,10 +170,7 @@ fn probe_stdio_module(manifest: &PersonalManifest) -> (bool, u64, String, serde_
                         "Entrypoint file lacks executable permissions: {}",
                         manifest.entrypoint
                     ),
-                    serde_json::json!({
-                        "entrypoint": manifest.entrypoint,
-                        "executable": false,
-                    }),
+                    serde_json::json!({ "entrypoint": manifest.entrypoint, "executable": false }),
                 );
             }
         }
@@ -191,18 +185,16 @@ fn probe_stdio_module(manifest: &PersonalManifest) -> (bool, u64, String, serde_
                 false,
                 0,
                 format!("Failed to spawn module process: {e}"),
-                serde_json::json!({
-                    "entrypoint": manifest.entrypoint,
-                    "error": e.to_string(),
-                }),
+                serde_json::json!({ "entrypoint": manifest.entrypoint, "error": e.to_string() }),
             );
         }
     };
 
+    // Match stdio-stream wire format (`headers` is `Vec<(String, String)>`, serialized as `[]`).
     let probe_payload = serde_json::json!({
         "method": "GET",
         "path": "/health",
-        "headers": {},
+        "headers": [],
         "body": "",
         "probe": true
     });
@@ -241,7 +233,7 @@ fn probe_stdio_module(manifest: &PersonalManifest) -> (bool, u64, String, serde_
                 let status_err = val
                     .get("status")
                     .and_then(|s| s.as_f64())
-                    .is_some_and(|code| code < 200.0 || code >= 400.0);
+                    .is_some_and(|code| !(200.0..400.0).contains(&code));
                 let ok_err = val.get("ok").and_then(|o| o.as_bool()).is_some_and(|o| !o);
                 let healthy_err = val
                     .get("healthy")
@@ -295,7 +287,6 @@ fn probe_stdio_module(manifest: &PersonalManifest) -> (bool, u64, String, serde_
             )
         }
     };
-    // Do not join: a grandchild process can keep the stderr pipe open after `kill()`.
     drop(err_handle);
     result
 }
@@ -311,10 +302,12 @@ fn probe_builtin_module(
         ),
         "muse" | "museai" => {
             let conf = store.snapshot();
-            let has_token = !conf.museai_access_token.is_empty() || !conf.museai_cookie.is_empty();
-            let text = if has_token {
+            let pool = store.muse_pool();
+            let configured = crate::features::dashboard::muse::is_muse_configured(&conf, &pool);
+            let text = if configured {
                 format!(
-                    "Built-in Muse AI module is ready (thread cleanup: {}, TTL: {}s, interval: {}s)",
+                    "Built-in Muse AI module is ready (accounts: {}, thread cleanup: {}, TTL: {}s, interval: {}s)",
+                    pool.account_count(),
                     if conf.museai_auto_cleanup_threads { "enabled" } else { "disabled" },
                     conf.museai_thread_retention_secs,
                     conf.museai_cleanup_interval_secs,
@@ -325,7 +318,8 @@ fn probe_builtin_module(
             (
                 text,
                 serde_json::json!({
-                    "configured": has_token,
+                    "configured": configured,
+                    "account_count": pool.account_count(),
                     "auto_cleanup_threads": conf.museai_auto_cleanup_threads,
                     "thread_retention_secs": conf.museai_thread_retention_secs,
                     "cleanup_interval_secs": conf.museai_cleanup_interval_secs,
@@ -334,16 +328,27 @@ fn probe_builtin_module(
         }
         "jev" => {
             let conf = store.snapshot();
-            let has_keys = !conf.jev_api_keys.is_empty();
+            let pool = store.jev_pool();
+            let direct_count = pool.len().max(conf.jev_api_keys.len());
+            let or_count = pool.openrouter_len()
+                + usize::from(!conf.jev_openrouter_api_key.trim().is_empty())
+                + usize::from(!conf.jev_openrouter_cookie.trim().is_empty());
+            let has_keys = direct_count > 0 || or_count > 0;
             let text = if has_keys {
                 format!(
-                    "Built-in Jev gateway module is configured with {} API key(s)",
-                    conf.jev_api_keys.len()
+                    "Built-in Jev gateway module is configured (direct accounts: {direct_count}, OpenRouter credentials: {or_count})"
                 )
             } else {
                 "Built-in Jev gateway module is enabled (no API keys configured)".to_string()
             };
-            (text, serde_json::json!({ "configured": has_keys }))
+            (
+                text,
+                serde_json::json!({
+                    "configured": has_keys,
+                    "direct_accounts": direct_count,
+                    "openrouter_accounts": pool.openrouter_len(),
+                }),
+            )
         }
         _ => (
             format!("Built-in module '{}' is registered and healthy", desc.id),
@@ -377,25 +382,25 @@ pub fn handle_test_personal_module(
         Ok(g) => g,
         Err(e) => return write_error(client, 500, "Internal Error", &e.to_string()),
     };
+    let resolved_id = read_guard
+        .resolve_module_id(clean_id)
+        .unwrap_or_else(|| clean_id.to_string());
 
-    let desc = match read_guard.get_module(clean_id) {
-        Some(d) => d.clone(),
-        None => {
-            drop(read_guard);
-            return write_error(
-                client,
-                404,
-                "Not Found",
-                &format!("Module '{clean_id}' not found in registry"),
-            );
-        }
+    let Some(desc) = read_guard.get_module(&resolved_id).cloned() else {
+        drop(read_guard);
+        return write_error(
+            client,
+            404,
+            "Not Found",
+            &format!("Module '{clean_id}' not found in registry"),
+        );
     };
 
-    let personal_manifest = read_guard.get_personal_manifest(clean_id).cloned();
+    let personal_manifest = read_guard.get_personal_manifest(&resolved_id).cloned();
     drop(read_guard);
 
     let (ok, latency_ms, message, details) = if let Some(manifest) = personal_manifest.as_ref() {
-        if manifest.protocol == "local-http" {
+        if manifest.protocol == "local-http" || manifest.protocol == "http" {
             probe_local_http(manifest)
         } else {
             probe_stdio_module(manifest)
@@ -404,12 +409,11 @@ pub fn handle_test_personal_module(
         probe_builtin_module(&desc, store)
     };
 
-    let status = if ok { "healthy" } else { "unhealthy" };
     let resp = TestModuleResult {
         ok,
         id: desc.id.clone(),
         name: desc.name.clone(),
-        status: status.to_string(),
+        status: if ok { "healthy" } else { "unhealthy" }.to_string(),
         protocol: if desc.kind == ModuleKind::BuiltIn {
             "builtin".to_string()
         } else {

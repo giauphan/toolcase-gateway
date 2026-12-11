@@ -26,10 +26,7 @@ pub fn call_core_tool(
 
 fn handle_list_modules_tool(store: &ConfigStore) -> Result<Value, String> {
     let reg = store.module_registry();
-    let guard = match reg.read() {
-        Ok(g) => g,
-        Err(e) => return Err(e.to_string()),
-    };
+    let guard = reg.read().map_err(|e| e.to_string())?;
     let modules = guard.list_modules();
     Ok(json!({
         "content": [{
@@ -40,20 +37,19 @@ fn handle_list_modules_tool(store: &ConfigStore) -> Result<Value, String> {
 }
 
 fn handle_get_module_info_tool(params: &Value, store: &ConfigStore) -> Result<Value, String> {
-    let id = match params.get("id").and_then(|v| v.as_str()) {
-        Some(i) => i,
-        None => return Err("Missing parameter 'id'".to_string()),
+    let id = match params.get("id").and_then(Value::as_str).map(str::trim) {
+        Some(i) if !i.is_empty() => i,
+        _ => return Err("Missing parameter 'id'".to_string()),
     };
     let reg = store.module_registry();
-    let guard = match reg.read() {
-        Ok(g) => g,
-        Err(e) => return Err(e.to_string()),
-    };
-    let module = match guard.get_module(id) {
-        Some(m) => m,
-        None => return Err(format!("Module '{id}' not found")),
-    };
-    let personal_manifest = guard.get_personal_manifest(id);
+    let guard = reg.read().map_err(|e| e.to_string())?;
+    let resolved_id = guard
+        .resolve_module_id(id)
+        .unwrap_or_else(|| id.to_string());
+    let module = guard
+        .get_module(&resolved_id)
+        .ok_or_else(|| format!("Module '{id}' not found"))?;
+    let personal_manifest = guard.get_personal_manifest(&resolved_id);
 
     let result = json!({
         "module": module,
@@ -68,38 +64,50 @@ fn handle_get_module_info_tool(params: &Value, store: &ConfigStore) -> Result<Va
 }
 
 fn handle_set_module_state_tool(params: &Value, store: &ConfigStore) -> Result<Value, String> {
-    let id = match params.get("id").and_then(|v| v.as_str()) {
-        Some(i) => i,
-        None => return Err("Missing parameter 'id'".to_string()),
+    let id = match params.get("id").and_then(Value::as_str).map(str::trim) {
+        Some(i) if !i.is_empty() => i,
+        _ => return Err("Missing parameter 'id'".to_string()),
     };
-    let enabled = match params.get("enabled").and_then(|v| v.as_bool()) {
-        Some(b) => b,
-        None => return Err("Missing parameter 'enabled'".to_string()),
-    };
+    let enabled = params
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| "Missing parameter 'enabled'".to_string())?;
     let status = if enabled {
         ModuleStatus::Enabled
     } else {
         ModuleStatus::Disabled
     };
 
-    {
+    let (resolved_id, personal_manifest) = {
         let reg = store.module_registry();
-        let mut guard = match reg.write() {
-            Ok(g) => g,
-            Err(e) => return Err(e.to_string()),
-        };
-        if let Err(e) = guard.set_module_status(id, status) {
-            return Err(e.to_string());
+        let mut guard = reg.write().map_err(|e| e.to_string())?;
+        let resolved_id = guard
+            .resolve_module_id(id)
+            .unwrap_or_else(|| id.to_string());
+        guard
+            .set_module_status(&resolved_id, status)
+            .map_err(|e| e.to_string())?;
+        let pm = guard.get_personal_manifest(&resolved_id).cloned();
+        (resolved_id, pm)
+    };
+
+    if store
+        .storage
+        .set_module_enabled(&resolved_id, enabled)
+        .is_err()
+    {
+        if let Some(manifest) = personal_manifest {
+            let _ = store.storage.save_module_with_status(&manifest, enabled);
         }
     }
-    if let Err(e) = store.save_to_persistent_file() {
-        return Err(format!("Module state updated but persistence failed: {e}"));
-    }
+    store
+        .save_to_persistent_file()
+        .map_err(|e| format!("Module state updated but persistence failed: {e}"))?;
 
     Ok(json!({
         "content": [{
             "type": "text",
-            "text": format!("Module '{id}' state updated to {:?}", status)
+            "text": format!("Module '{resolved_id}' state updated to {:?}", status)
         }]
     }))
 }
@@ -110,13 +118,21 @@ fn handle_install_personal_module_tool(
 ) -> Result<Value, String> {
     let opts = extract_install_options(params);
     let state_dir = crate::gateway::installer::get_state_dir();
-    let source_opt = if let Some(src) = params.get("source").and_then(|v| v.as_str()) {
+    let source_opt = if let Some(src) = params
+        .get("source")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(crate::gateway::installer::resolve_source(src))
-    } else if let Some(b64) = params.get("zip_base64").and_then(|v| v.as_str()) {
-        let bytes = match crate::gateway::installer::decode_base64(b64) {
-            Ok(b) => b,
-            Err(e) => return Err(format!("Invalid zip_base64: {e}")),
-        };
+    } else if let Some(b64) = params
+        .get("zip_base64")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let bytes = crate::gateway::installer::decode_base64(b64)
+            .map_err(|e| format!("Invalid zip_base64: {e}"))?;
         Some(crate::gateway::installer::InstallSource::ZipBytes(bytes))
     } else {
         None
@@ -124,24 +140,17 @@ fn handle_install_personal_module_tool(
 
     let installed_from_source = source_opt.is_some();
     let manifest = if let Some(source) = source_opt {
-        match crate::gateway::installer::install_module(source, opts, &state_dir) {
-            Ok(m) => m,
-            Err(e) => return Err(format!("Module installation failed: {e}")),
-        }
+        crate::gateway::installer::install_module(source, opts, &state_dir)
+            .map_err(|e| format!("Module installation failed: {e}"))?
     } else {
-        match serde_json::from_value::<PersonalManifest>(params.clone()) {
-            Ok(m) => m,
-            Err(e) => return Err(format!("Invalid personal module manifest parameters: {e}")),
-        }
+        serde_json::from_value::<PersonalManifest>(params.clone())
+            .map_err(|e| format!("Invalid personal module manifest parameters: {e}"))?
     };
 
     let id = manifest.id.clone();
     {
         let reg = store.module_registry();
-        let mut guard = match reg.write() {
-            Ok(g) => g,
-            Err(e) => return Err(e.to_string()),
-        };
+        let mut guard = reg.write().map_err(|e| e.to_string())?;
         if let Err(e) = guard.register_personal_module(manifest.clone()) {
             drop(guard);
             if installed_from_source {
@@ -151,9 +160,9 @@ fn handle_install_personal_module_tool(
         }
     }
     let _ = store.storage.save_module_with_status(&manifest, true);
-    if let Err(e) = store.save_to_persistent_file() {
-        return Err(format!("Module state updated but persistence failed: {e}"));
-    }
+    store
+        .save_to_persistent_file()
+        .map_err(|e| format!("Module state updated but persistence failed: {e}"))?;
 
     Ok(json!({
         "content": [{
@@ -167,31 +176,32 @@ fn handle_remove_personal_module_tool(
     params: &Value,
     store: &ConfigStore,
 ) -> Result<Value, String> {
-    let id = match params.get("id").and_then(|v| v.as_str()) {
-        Some(i) => i,
-        None => return Err("Missing parameter 'id'".to_string()),
+    let id = match params.get("id").and_then(Value::as_str).map(str::trim) {
+        Some(i) if !i.is_empty() => i,
+        _ => return Err("Missing parameter 'id'".to_string()),
     };
-    {
+    let resolved_id = {
         let reg = store.module_registry();
-        let mut guard = match reg.write() {
-            Ok(g) => g,
-            Err(e) => return Err(e.to_string()),
-        };
-        if let Err(e) = guard.unregister_personal_module(id) {
-            return Err(e.to_string());
-        }
-    }
+        let mut guard = reg.write().map_err(|e| e.to_string())?;
+        let resolved_id = guard
+            .resolve_module_id(id)
+            .unwrap_or_else(|| id.to_string());
+        guard
+            .unregister_personal_module(&resolved_id)
+            .map_err(|e| e.to_string())?;
+        resolved_id
+    };
     let state_dir = crate::gateway::installer::get_state_dir();
-    crate::gateway::installer::cleanup_module_files(id, &state_dir);
-    let _ = store.storage.remove_module(id);
-    if let Err(e) = store.save_to_persistent_file() {
-        return Err(format!("Module state updated but persistence failed: {e}"));
-    }
+    crate::gateway::installer::cleanup_module_files(&resolved_id, &state_dir);
+    let _ = store.storage.remove_module(&resolved_id);
+    store
+        .save_to_persistent_file()
+        .map_err(|e| format!("Module state updated but persistence failed: {e}"))?;
 
     Ok(json!({
         "content": [{
             "type": "text",
-            "text": format!("Personal module '{id}' removed successfully")
+            "text": format!("Personal module '{resolved_id}' removed successfully")
         }]
     }))
 }
@@ -200,16 +210,16 @@ fn handle_get_system_metrics_tool(store: &ConfigStore) -> Result<Value, String> 
     let config = store.snapshot();
     let admission = store.admission();
     let registry = store.module_registry();
-    let reg = match registry.read() {
-        Ok(r) => r,
-        Err(e) => return Err(format!("Module registry unavailable: {e}")),
-    };
+    let reg = registry
+        .read()
+        .map_err(|e| format!("Module registry unavailable: {e}"))?;
     let list = reg.list_modules();
     let total_modules = list.len();
     let enabled_modules = list
         .iter()
-        .filter(|m| m.status == crate::gateway::modules::ModuleStatus::Enabled)
+        .filter(|m| m.status == ModuleStatus::Enabled)
         .count();
+    let muse_pool = store.muse_pool();
     let metrics = json!({
         "status": "healthy",
         "system": "toolcase-gateway",
@@ -225,6 +235,8 @@ fn handle_get_system_metrics_tool(store: &ConfigStore) -> Result<Value, String> 
         "jev_accounts_count": store.jev_pool().len(),
         "jev_exhausted_count": store.jev_pool().exhausted_accounts_count(),
         "openrouter_accounts_count": store.jev_pool().openrouter_accounts().len(),
+        "muse_accounts_count": muse_pool.account_count(),
+        "muse_healthy_accounts_count": muse_pool.healthy_account_count(),
     });
     Ok(json!({
         "content": [{
@@ -236,98 +248,96 @@ fn handle_get_system_metrics_tool(store: &ConfigStore) -> Result<Value, String> 
 
 /// Upgrades an installed personal provider module, maintaining config and persistent data.
 fn handle_upgrade_personal_module(params: &Value, store: &ConfigStore) -> Result<Value, String> {
-    let id = match params.get("id").and_then(|v| v.as_str()).map(|s| s.trim()) {
+    let raw_id = match params.get("id").and_then(Value::as_str).map(str::trim) {
         Some(i) if !i.is_empty() => i,
         _ => return Err("Missing parameter 'id'".to_string()),
     };
 
     let reg = store.module_registry();
-    let (existing_desc, registered_mods) = {
-        let read_guard = match reg.read() {
-            Ok(g) => g,
-            Err(e) => return Err(format!("Module registry read error: {e}")),
-        };
-        let desc = match read_guard.get_module(id) {
-            Some(d) => d.clone(),
-            None => return Err(format!("Module '{id}' is not installed; cannot upgrade")),
-        };
+    let (id, existing_desc, registered_mods) = {
+        let read_guard = reg
+            .read()
+            .map_err(|e| format!("Module registry read error: {e}"))?;
+        let resolved_id = read_guard
+            .resolve_module_id(raw_id)
+            .unwrap_or_else(|| raw_id.to_string());
+        let desc = read_guard
+            .get_module(&resolved_id)
+            .cloned()
+            .ok_or_else(|| format!("Module '{raw_id}' is not installed; cannot upgrade"))?;
         if desc.kind == crate::gateway::modules::ModuleKind::BuiltIn {
             return Err(format!(
-                "Built-in module '{id}' cannot be upgraded via this tool"
+                "Built-in module '{resolved_id}' cannot be upgraded via this tool"
             ));
         }
-        (desc, read_guard.modules().clone())
+        (resolved_id, desc, read_guard.modules().clone())
     };
 
-    let _upgrade_guard = match crate::features::dashboard::try_acquire_upgrade(id) {
-        Ok(g) => g,
-        Err(msg) => return Err(format!("Upgrade conflict: {msg}")),
-    };
+    let _upgrade_guard = crate::features::dashboard::try_acquire_upgrade(&id)
+        .map_err(|msg| format!("Upgrade conflict: {msg}"))?;
 
-    let install_source = if let Some(b64) = params.get("zip_base64").and_then(|v| v.as_str()) {
-        let bytes = match crate::gateway::installer::decode_base64(b64) {
-            Ok(b) => b,
-            Err(e) => return Err(format!("Invalid zip_base64: {e}")),
-        };
+    let install_source = if let Some(b64) = params
+        .get("zip_base64")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let bytes = crate::gateway::installer::decode_base64(b64)
+            .map_err(|e| format!("Invalid zip_base64: {e}"))?;
         crate::gateway::installer::InstallSource::ZipBytes(bytes)
     } else {
-        let explicit_source = params.get("source").and_then(|v| v.as_str());
-        let candidate = crate::features::dashboard::resolve_upgrade_source_candidate(
+        let explicit_source = params.get("source").and_then(Value::as_str);
+        let raw_source = crate::features::dashboard::resolve_upgrade_source_candidate(
             explicit_source,
             &existing_desc,
-            id,
-        );
-        let raw_source = match candidate {
-            Some(s) => s,
-            None => {
-                return Err(format!(
-                    "Module '{id}' has no configured source repository to upgrade from. Please provide a 'source' parameter."
-                ))
-            }
-        };
+            &id,
+        )
+        .ok_or_else(|| {
+            format!(
+                "Module '{id}' has no configured source repository to upgrade from. Please provide a 'source' parameter."
+            )
+        })?;
         crate::gateway::installer::resolve_source(&raw_source)
     };
 
-    let branch = params
-        .get("branch")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
     let opts = crate::gateway::installer::InstallOptions {
-        id: Some(id.to_string()),
+        id: Some(id.clone()),
         name: None,
         namespace: None,
         entrypoint: None,
         protocol: None,
-        branch,
+        branch: params
+            .get("branch")
+            .and_then(Value::as_str)
+            .map(str::to_string),
     };
 
     let state_dir = crate::gateway::installer::get_state_dir();
-    let new_manifest = match crate::gateway::installer::upgrade_module(
-        id,
+    let new_manifest = crate::gateway::installer::upgrade_module(
+        &id,
         install_source,
         opts,
         &state_dir,
         Some(&registered_mods),
-    ) {
-        Ok(m) => m,
-        Err(e) => return Err(format!("Module upgrade failed: {e}")),
-    };
+    )
+    .map_err(|e| format!("Module upgrade failed: {e}"))?;
 
     let updated_desc = {
-        let mut write_guard = match reg.write() {
-            Ok(g) => g,
-            Err(e) => return Err(format!("Module registry write error: {e}")),
-        };
-        match write_guard.upgrade_personal_module(new_manifest.clone()) {
-            Ok(d) => d,
-            Err(e) => return Err(e.to_string()),
-        }
+        let mut write_guard = reg
+            .write()
+            .map_err(|e| format!("Module registry write error: {e}"))?;
+        write_guard
+            .upgrade_personal_module(new_manifest.clone())
+            .map_err(|e| e.to_string())?
     };
 
-    let _ = store.storage.save_module(&new_manifest);
-    if let Err(e) = store.save_to_persistent_file() {
-        return Err(format!("Module upgraded but persistence failed: {e}"));
-    }
+    let is_enabled = updated_desc.status == ModuleStatus::Enabled;
+    let _ = store
+        .storage
+        .save_module_with_status(&new_manifest, is_enabled);
+    store
+        .save_to_persistent_file()
+        .map_err(|e| format!("Module upgraded but persistence failed: {e}"))?;
 
     let version_str = updated_desc.version.as_deref().unwrap_or("unknown");
     Ok(json!({
@@ -407,8 +417,10 @@ fn extract_install_options(params: &Value) -> crate::gateway::installer::Install
     let opt_str = |key| {
         params
             .get(key)
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
     };
     crate::gateway::installer::InstallOptions {
         id: opt_str("id"),

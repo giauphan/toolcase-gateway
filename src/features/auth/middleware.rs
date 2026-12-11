@@ -5,29 +5,58 @@ use super::policy::{
     accept_prefers_html, accept_prefers_json, classify_ui_route, sanitize_next_path,
     split_outside_quotes, url_encode_component, UiRouteKind,
 };
-use super::session::SESSION_COOKIE_NAME;
+use super::session::{UiAuthState, SESSION_COOKIE_NAME};
+use super::types::UiSession;
 use crate::config::{Config, ConfigStore};
 use crate::http::Request;
-use crate::rewrite::escape_json_string;
 use std::io;
 use std::net::{IpAddr, SocketAddr, TcpStream};
 
-/// Extracts the `gw_session` cookie token from inbound HTTP headers.
-pub fn extract_session_token(headers: &[(String, String)]) -> Option<&str> {
+/// Extracts all non-empty `gw_session` cookie tokens from inbound HTTP headers in wire order.
+pub fn extract_session_tokens(headers: &[(String, String)]) -> Vec<&str> {
+    let mut tokens = Vec::new();
+    let prefix = format!("{SESSION_COOKIE_NAME}=");
     for (name, value) in headers {
         if name.eq_ignore_ascii_case("cookie") {
             for part in value.split(';') {
                 let trimmed = part.trim();
-                if let Some(val) = trimmed.strip_prefix(&format!("{SESSION_COOKIE_NAME}=")) {
+                if let Some(val) = trimmed.strip_prefix(&prefix) {
                     let token = val.trim();
                     if !token.is_empty() {
-                        return Some(token);
+                        tokens.push(token);
                     }
                 }
             }
         }
     }
-    None
+    tokens
+}
+
+/// Extracts the first `gw_session` cookie token from inbound HTTP headers.
+pub fn extract_session_token(headers: &[(String, String)]) -> Option<&str> {
+    extract_session_tokens(headers).into_iter().next()
+}
+
+/// Validates every `gw_session` cookie carried on the request so stale subpath/domain
+/// cookies ahead of a valid `Path=/` cookie cannot lock out an authenticated browser.
+pub(super) fn find_valid_session(
+    auth: &UiAuthState,
+    headers: &[(String, String)],
+) -> Option<UiSession> {
+    extract_session_tokens(headers)
+        .into_iter()
+        .find_map(|token| auth.validate_session(token))
+}
+
+/// Revokes all `gw_session` cookies carried on the request so no secondary cookie survives logout.
+pub(super) fn revoke_all_request_sessions(
+    auth: &UiAuthState,
+    headers: &[(String, String)],
+) -> Result<(), String> {
+    for token in extract_session_tokens(headers) {
+        auth.revoke_session(token)?;
+    }
+    Ok(())
 }
 
 fn unquote_forwarded_value(raw: &str) -> String {
@@ -208,11 +237,8 @@ pub fn enforce_ui_auth(
         UiRouteKind::ProtectedPage | UiRouteKind::ProtectedApi => {}
     }
 
-    let raw_token = extract_session_token(&request.headers);
-    if let Some(token) = raw_token {
-        if store.ui_auth().validate_session(token).is_some() {
-            return Ok(None);
-        }
+    if find_valid_session(&store.ui_auth(), &request.headers).is_some() {
+        return Ok(None);
     }
 
     // Do not emit a clearing Set-Cookie on rejections; concurrent logins can race with Max-Age=0.
@@ -233,7 +259,7 @@ pub fn enforce_ui_auth(
         return Ok(Some(302));
     }
 
-    let msg = escape_json_string("Authentication required. Please sign in at /login.");
+    let msg = "Authentication required. Please sign in at /login.";
     let payload = serde_json::json!({
         "error": { "message": msg },
         "message": msg,
@@ -255,18 +281,22 @@ pub fn enforce_ui_auth(
 #[cfg(test)]
 mod tests {
     use super::{
-        extract_session_token, format_clear_cookie_for_config, format_session_cookie_for_config,
-        resolve_client_ip_key,
+        extract_session_token, extract_session_tokens, format_clear_cookie_for_config,
+        format_session_cookie_for_config, resolve_client_ip_key,
     };
     use crate::config::Config;
 
     #[test]
-    fn extracts_session_cookie_ignoring_other_cookies() {
+    fn extracts_session_cookie_ignoring_other_cookies_and_preserves_multi_cookies() {
         let headers = vec![(
             "Cookie".to_string(),
-            "theme=dark; gw_session=tok_abc123; foo=bar".to_string(),
+            "theme=dark; gw_session=stale_tok; foo=bar; gw_session=valid_tok".to_string(),
         )];
-        assert_eq!(extract_session_token(&headers), Some("tok_abc123"));
+        assert_eq!(extract_session_token(&headers), Some("stale_tok"));
+        assert_eq!(
+            extract_session_tokens(&headers),
+            vec!["stale_tok", "valid_tok"]
+        );
     }
 
     #[test]
@@ -275,14 +305,12 @@ mod tests {
             "Forwarded".to_string(),
             "for=192.0.2.1;proto=https, for=10.0.0.1;proto=http".to_string(),
         )];
-        // Default config ignores untrusted client forwarding headers.
         let default_cfg = Config::default();
         assert!(
             !format_session_cookie_for_config(&default_cfg, &forwarded_headers, "tok", 3600)
                 .contains("; Secure;")
         );
 
-        // Explicit ui_cookie_secure emits Secure even with no forwarding headers.
         let strict_https_cfg = Config {
             ui_cookie_secure: true,
             ..Config::default()
@@ -293,7 +321,6 @@ mod tests {
         );
         assert!(format_clear_cookie_for_config(&strict_https_cfg, &[]).contains("; Secure;"));
 
-        // Trusted proxy mode derives Secure from multi-hop Forwarded / X-Forwarded-Proto.
         let trusted_proxy_cfg = Config {
             ui_trust_proxy_headers: true,
             ..Config::default()
@@ -306,7 +333,6 @@ mod tests {
         )
         .contains("; Secure;"));
 
-        // Quoted RFC 7239 extension containing commas must not truncate proto=https.
         let quoted_ext_headers = vec![(
             "Forwarded".to_string(),
             "for=192.0.2.1;edge=\"west,primary\";proto=https, for=10.0.0.1;proto=http".to_string(),
@@ -329,14 +355,12 @@ mod tests {
             ),
             ("X-Forwarded-For".to_string(), "198.51.100.7".to_string()),
         ];
-        // Direct connection (default): ignore client-supplied forwarding headers.
         let direct_cfg = Config::default();
         assert_eq!(
             resolve_client_ip_key("127.0.0.1", &direct_cfg, &headers),
             "127.0.0.1"
         );
 
-        // Trusted reverse proxy: distinguish clients via Forwarded `for` then X-Forwarded-For.
         let trusted_cfg = Config {
             ui_trust_proxy_headers: true,
             ..Config::default()

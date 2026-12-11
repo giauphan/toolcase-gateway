@@ -1,5 +1,6 @@
 //! Extensible MCP tools and resources contributed by registered platform modules.
 
+use super::tools::McpToolError;
 use crate::api::mcp::protocol::{McpResource, McpTool};
 use crate::config::ConfigStore;
 use crate::gateway::modules::{ModuleDescriptor, ModuleKind, ModuleStatus, PersonalManifest};
@@ -18,37 +19,32 @@ pub(crate) struct ModuleToolTarget {
 /// Discovers and aggregates MCP tools contributed by all currently enabled modules.
 pub fn list_module_tools(store: &ConfigStore) -> Vec<McpTool> {
     let reg = store.module_registry();
-    let guard = match reg.read() {
-        Ok(g) => g,
-        Err(_) => return Vec::new(),
+    let Ok(guard) = reg.read() else {
+        return Vec::new();
     };
-
-    let mut result = Vec::new();
-    for module in guard.list_modules() {
-        if module.status != ModuleStatus::Enabled {
-            continue;
-        }
-        for target in synthesize_targets_for_module(&module) {
-            result.push(target.tool);
-        }
-    }
-    result
+    guard
+        .list_modules()
+        .into_iter()
+        .filter(|m| m.status == ModuleStatus::Enabled)
+        .flat_map(|m| {
+            synthesize_targets_for_module(&m)
+                .into_iter()
+                .map(|t| t.tool)
+        })
+        .collect()
 }
 
 /// Discovers and aggregates MCP resources contributed by all currently enabled modules.
 pub fn list_module_resources(store: &ConfigStore) -> Vec<McpResource> {
     let reg = store.module_registry();
-    let guard = match reg.read() {
-        Ok(g) => g,
-        Err(_) => return Vec::new(),
+    let Ok(guard) = reg.read() else {
+        return Vec::new();
     };
-
-    let mut result = Vec::new();
-    for module in guard.list_modules() {
-        if module.status != ModuleStatus::Enabled {
-            continue;
-        }
-        result.push(McpResource {
+    guard
+        .list_modules()
+        .into_iter()
+        .filter(|m| m.status == ModuleStatus::Enabled)
+        .map(|module| McpResource {
             uri: format!("gateway://modules/{}", module.id),
             name: format!("{} Module Descriptor", module.name),
             description: format!(
@@ -56,16 +52,14 @@ pub fn list_module_resources(store: &ConfigStore) -> Vec<McpResource> {
                 module.id
             ),
             mime_type: Some("application/json".to_string()),
-        });
-    }
-    result
+        })
+        .collect()
 }
 
 /// Synthesizes or converts tools declared on a module descriptor into advertised tool targets.
 fn synthesize_targets_for_module(module: &ModuleDescriptor) -> Vec<ModuleToolTarget> {
     let mut targets = Vec::new();
 
-    // 1. Explicit tools declared directly on the module manifest
     if let Some(ref declared) = module.tools {
         for def in declared {
             push_explicit_target(
@@ -79,7 +73,6 @@ fn synthesize_targets_for_module(module: &ModuleDescriptor) -> Vec<ModuleToolTar
         }
     }
 
-    // 2. Explicit tools declared on enabled sub-providers
     if let Some(ref providers) = module.providers {
         for p in providers {
             if p.status != ModuleStatus::Enabled {
@@ -100,7 +93,6 @@ fn synthesize_targets_for_module(module: &ModuleDescriptor) -> Vec<ModuleToolTar
         }
     }
 
-    // 3. Capability-driven synthesis for Personal modules when no explicit tools are declared
     if targets.is_empty() && module.kind == ModuleKind::Personal {
         let caps = &module.capabilities;
         if caps.iter().any(|c| c == "chat_completions" || c == "chat") {
@@ -110,8 +102,11 @@ fn synthesize_targets_for_module(module: &ModuleDescriptor) -> Vec<ModuleToolTar
                 "Send a prompt or conversation messages to generate completions.",
                 json!({
                     "type": "object",
-                    "properties": { "prompt": { "type": "string" }, "messages": { "type": "array" }, "model": { "type": "string" } },
-                    "required": ["prompt"]
+                    "properties": {
+                        "prompt": { "type": "string" },
+                        "messages": { "type": "array", "minItems": 1 },
+                        "model": { "type": "string" }
+                    }
                 }),
             ));
         }
@@ -197,10 +192,16 @@ fn push_explicit_target(
     });
 }
 
-/// Executes an MCP tool call targeting a platform module.
-pub fn call_module_tool(name: &str, params: &Value, store: &ConfigStore) -> Result<Value, String> {
+/// Executes an MCP tool call targeting a platform module with typed parameter vs execution errors.
+pub(crate) fn call_module_tool_checked(
+    name: &str,
+    params: &Value,
+    store: &ConfigStore,
+) -> Result<Value, McpToolError> {
     let reg = store.module_registry();
-    let guard = reg.read().map_err(|e| e.to_string())?;
+    let guard = reg
+        .read()
+        .map_err(|e| McpToolError::Execution(e.to_string()))?;
 
     let mut found = None;
     for module in guard.list_modules() {
@@ -215,29 +216,46 @@ pub fn call_module_tool(name: &str, params: &Value, store: &ConfigStore) -> Resu
         }
     }
 
-    let (module, target) = found.ok_or_else(|| format!("Unknown or unadvertised tool '{name}'"))?;
+    let (module, target) = found
+        .ok_or_else(|| McpToolError::Execution(format!("Unknown or unadvertised tool '{name}'")))?;
     if module.status != ModuleStatus::Enabled {
-        return Err(format!(
+        return Err(McpToolError::Execution(format!(
             "Module '{}' is currently disabled",
             target.module_id
-        ));
+        )));
     }
+    if target.is_synthesized && target.action == "chat" {
+        let has_prompt = params
+            .get("prompt")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        let has_messages = params
+            .get("messages")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty());
+        if !has_prompt && !has_messages {
+            return Err(McpToolError::InvalidParams(
+                "Missing parameter 'prompt' or 'messages'".to_string(),
+            ));
+        }
+    }
+
     let sp_info = if let Some(ref sp_id) = target.sub_provider_id {
         let sp = module
             .providers
             .as_ref()
             .and_then(|ps| ps.iter().find(|p| &p.id == sp_id))
             .ok_or_else(|| {
-                format!(
+                McpToolError::Execution(format!(
                     "Sub-provider '{sp_id}' not found in module '{}'",
                     target.module_id
-                )
+                ))
             })?;
         if sp.status != ModuleStatus::Enabled {
-            return Err(format!(
+            return Err(McpToolError::Execution(format!(
                 "Sub-provider '{sp_id}' is currently disabled in module '{}'",
                 target.module_id
-            ));
+            )));
         }
         Some((sp.id.clone(), sp.subpath.clone()))
     } else {
@@ -246,13 +264,13 @@ pub fn call_module_tool(name: &str, params: &Value, store: &ConfigStore) -> Resu
     let pm = guard.get_personal_manifest(&target.module_id).cloned();
     drop(guard);
 
-    match module.kind {
+    let res = match module.kind {
         ModuleKind::Personal => {
             let manifest = pm.ok_or_else(|| {
-                format!(
+                McpToolError::Execution(format!(
                     "Personal manifest missing for module '{}'",
                     target.module_id
-                )
+                ))
             })?;
             let sp_ref = sp_info.as_ref().map(|(i, s)| (i.as_str(), s.as_str()));
             execute_personal_tool(
@@ -264,7 +282,13 @@ pub fn call_module_tool(name: &str, params: &Value, store: &ConfigStore) -> Resu
             )
         }
         ModuleKind::BuiltIn => execute_builtin_tool(&target.module_id, &target.action),
-    }
+    };
+    res.map_err(McpToolError::Execution)
+}
+
+/// Executes an MCP tool call targeting a platform module.
+pub fn call_module_tool(name: &str, params: &Value, store: &ConfigStore) -> Result<Value, String> {
+    call_module_tool_checked(name, params, store).map_err(|e| e.to_string())
 }
 
 /// Dispatches tool execution to an out-of-process personal module.
@@ -346,7 +370,6 @@ fn execute_personal_tool(
     normalize_module_output(&raw_resp)
 }
 
-/// Dispatches tool execution for built-in providers (fails closed when unadapted).
 fn execute_builtin_tool(module_id: &str, action: &str) -> Result<Value, String> {
     Err(format!(
         "Built-in module '{module_id}' does not implement MCP tool '{action}'"
@@ -354,21 +377,30 @@ fn execute_builtin_tool(module_id: &str, action: &str) -> Result<Value, String> 
 }
 
 /// Normalizes output from child processes into the standard MCP tool content response.
-fn normalize_module_output(raw_line: &str) -> Result<Value, String> {
+pub(crate) fn normalize_module_output(raw_line: &str) -> Result<Value, String> {
     let parsed: Value = serde_json::from_str(raw_line)
         .map_err(|e| format!("Invalid JSON output from module: {e}"))?;
 
-    // Check if the output already has standard MCP "content" array
-    if let Some(content) = parsed.get("content").and_then(|v| v.as_array()) {
+    if let Some(err) = parsed.get("error").filter(|v| !v.is_null()) {
+        if parsed.get("content").is_none() && parsed.get("result").is_none() {
+            let msg = err
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| err.to_string());
+            return Err(format!("Module returned error: {msg}"));
+        }
+    }
+
+    if let Some(content) = parsed.get("content").and_then(Value::as_array) {
         return Ok(json!({ "content": content }));
     }
 
-    // Check if output is standard HTTP envelope with status and body
-    if let Some(status) = parsed.get("status").and_then(|v| v.as_u64()) {
+    if let Some(status) = parsed.get("status").and_then(Value::as_u64) {
         if status >= 400 {
             let err_text = parsed
                 .get("body")
-                .map(|b| b.to_string())
+                .map(ToString::to_string)
                 .unwrap_or_else(|| format!("HTTP status {status}"));
             return Err(format!("Module returned error status {status}: {err_text}"));
         }
@@ -379,7 +411,7 @@ fn normalize_module_output(raw_line: &str) -> Result<Value, String> {
                 }
                 other => other.clone(),
             };
-            if let Some(content) = inner.get("content").and_then(|c| c.as_array()) {
+            if let Some(content) = inner.get("content").and_then(Value::as_array) {
                 return Ok(json!({ "content": content }));
             }
             let text = extract_chat_completion_text(&inner).unwrap_or_else(|| match inner {
@@ -390,14 +422,15 @@ fn normalize_module_output(raw_line: &str) -> Result<Value, String> {
         }
     }
 
-    // Check if output has "result" envelope
     if let Some(result) = parsed.get("result") {
-        if let Some(content) = result.get("content") {
-            return Ok(json!({ "content": content }));
+        if let Some(arr) = result.get("content").and_then(Value::as_array) {
+            return Ok(json!({ "content": arr }));
+        }
+        if let Some(s) = result.get("content").and_then(Value::as_str) {
+            return Ok(json!({ "content": [{ "type": "text", "text": s }] }));
         }
     }
 
-    // Fallback: format entire JSON response into text content
     Ok(json!({
         "content": [{
             "type": "text",

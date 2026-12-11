@@ -18,6 +18,23 @@ fn write_json(client: &mut TcpStream, value: &serde_json::Value) -> io::Result<(
     client.flush()
 }
 
+fn validate_account_endpoints(acc: &MuseAccount) -> Result<(), String> {
+    if !acc.base_url.starts_with("http://") && !acc.base_url.starts_with("https://") {
+        return Err("base_url must start with http:// or https://".to_string());
+    }
+    if !acc.ws_url.is_empty()
+        && !acc.ws_url.starts_with("ws://")
+        && !acc.ws_url.starts_with("wss://")
+    {
+        return Err("ws_url must start with ws:// or wss://".to_string());
+    }
+    if let Some(ref raw_proxy) = acc.proxy_url {
+        crate::providers::museai::transport::validate_proxy_url(raw_proxy)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 pub fn muse_pool_snapshot_json(store: &ConfigStore) -> serde_json::Value {
     let pool = store.muse_pool();
     let queue = store.muse_queue();
@@ -140,10 +157,8 @@ pub fn handle_upsert_muse_accounts(
     }
 
     for acc in &accounts {
-        if let Some(ref raw_proxy) = acc.proxy_url {
-            if let Err(err) = crate::providers::museai::transport::validate_proxy_url(raw_proxy) {
-                return write_error(client, 400, "Bad Request", &err.to_string());
-            }
+        if let Err(msg) = validate_account_endpoints(acc) {
+            return write_error(client, 400, "Bad Request", &msg);
         }
     }
 
@@ -381,12 +396,12 @@ pub fn handle_update_muse_account(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let duplicate_cookie = store
+        let duplicate = store
             .muse_pool()
             .accounts()
             .iter()
             .any(|acc| acc.id != id && acc.cookie == cookie);
-        if duplicate_cookie {
+        if duplicate {
             return write_error(
                 client,
                 409,
@@ -412,21 +427,22 @@ pub fn handle_update_muse_account(
     {
         existing.notary_token = notary.to_string();
     }
-    if payload.clear_proxy == Some(true) {
-        existing.proxy_url = None;
-    } else if let Some(raw_proxy) = payload
-        .proxy_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    if payload.clear_proxy == Some(true)
+        || payload
+            .proxy_url
+            .as_deref()
+            .is_some_and(|s| s.trim().is_empty())
     {
-        if let Err(err) = crate::providers::museai::transport::validate_proxy_url(raw_proxy) {
-            return write_error(client, 400, "Bad Request", &err.to_string());
-        }
+        existing.proxy_url = None;
+    } else if let Some(raw_proxy) = payload.proxy_url.as_deref().map(str::trim) {
         existing.proxy_url = Some(raw_proxy.to_string());
     }
     if let Some(enabled) = payload.enabled {
         existing.enabled = enabled;
+    }
+
+    if let Err(msg) = validate_account_endpoints(&existing) {
+        return write_error(client, 400, "Bad Request", &msg);
     }
 
     if let Err(err) = store.add_muse_accounts_persisted(vec![existing]) {

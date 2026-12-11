@@ -5,8 +5,8 @@ use super::http_helpers::{
     write_login_html_with_status, write_logout_confirm_html, write_redirect,
 };
 use super::middleware::{
-    client_ip_key, extract_session_token, format_clear_cookie_for_config,
-    format_session_cookie_for_config,
+    client_ip_key, find_valid_session, format_clear_cookie_for_config,
+    format_session_cookie_for_config, revoke_all_request_sessions,
 };
 use super::policy::{
     accept_prefers_json, sanitize_next_path, url_decode_component, url_encode_component,
@@ -30,11 +30,9 @@ pub(super) fn handle_login_route(
             write_redirect(client, &next_path, None)?;
             return Ok(302);
         }
-        if let Some(token) = extract_session_token(&request.headers) {
-            if store.ui_auth().validate_session(token).is_some() {
-                write_redirect(client, &next_path, None)?;
-                return Ok(302);
-            }
+        if find_valid_session(&store.ui_auth(), &request.headers).is_some() {
+            write_redirect(client, &next_path, None)?;
+            return Ok(302);
         }
         let has_invalid_error =
             extract_query_param(&request.path, "error").as_deref() == Some("invalid");
@@ -226,16 +224,14 @@ pub(super) fn handle_logout_page_route(
     if let Some(status) = validate_loopback_origin(client, request)? {
         return Ok(status);
     }
-    if let Some(token) = extract_session_token(&request.headers) {
-        if let Err(err) = store.ui_auth().revoke_session(token) {
-            write_error(
-                client,
-                500,
-                "Internal Server Error",
-                &format!("Failed to persist session revocation: {err}"),
-            )?;
-            return Ok(500);
-        }
+    if let Err(err) = revoke_all_request_sessions(&store.ui_auth(), &request.headers) {
+        write_error(
+            client,
+            500,
+            "Internal Server Error",
+            &format!("Failed to persist session revocation: {err}"),
+        )?;
+        return Ok(500);
     }
     let config = store.snapshot();
     let clear = format_clear_cookie_for_config(&config, &request.headers);

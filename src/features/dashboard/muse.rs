@@ -2,6 +2,7 @@ use std::io::{self, Write};
 use std::net::TcpStream;
 
 use crate::config::{is_valid_muse_approval_mode, parse_muse_approval_mode, Config, ConfigStore};
+use crate::features::har::safe_ws_url;
 use crate::http::write_error;
 
 use super::service::mask_key;
@@ -48,20 +49,27 @@ pub struct UpdateMuseConfigPayload {
     pub proxy_url: Option<String>,
 }
 
-fn validate_muse_config_payload(payload: &UpdateMuseConfigPayload) -> Result<(), &'static str> {
+fn validate_muse_config_payload(payload: &UpdateMuseConfigPayload) -> Result<(), String> {
     if let Some(ref base) = payload.base_url {
         let trimmed = base.trim();
         if !trimmed.is_empty()
             && !trimmed.starts_with("http://")
             && !trimmed.starts_with("https://")
         {
-            return Err("base_url must start with http:// or https://");
+            return Err("base_url must start with http:// or https://".to_string());
         }
     }
     if let Some(ref ws) = payload.ws_url {
         let trimmed = ws.trim();
         if !trimmed.is_empty() && !trimmed.starts_with("ws://") && !trimmed.starts_with("wss://") {
-            return Err("ws_url must start with ws:// or wss://");
+            return Err("ws_url must start with ws:// or wss://".to_string());
+        }
+    }
+    if let Some(ref proxy) = payload.proxy_url {
+        let trimmed = proxy.trim();
+        if !trimmed.is_empty() {
+            crate::providers::museai::transport::validate_proxy_url(trimmed)
+                .map_err(|e| e.to_string())?;
         }
     }
     let mode_candidate = payload
@@ -72,45 +80,36 @@ fn validate_muse_config_payload(payload: &UpdateMuseConfigPayload) -> Result<(),
     if let Some(mode) = mode_candidate {
         let trimmed = mode.trim();
         if !trimmed.is_empty() && !is_valid_muse_approval_mode(trimmed) {
-            return Err("approval_mode must be one of: 'off', 'observe', 'on'");
+            return Err("approval_mode must be one of: 'off', 'observe', 'on'".to_string());
         }
     }
-    if let Some(max_c) = payload.max_concurrent_per_account {
-        if max_c == 0 {
-            return Err("max_concurrent_per_account must be greater than 0");
-        }
+    if payload.max_concurrent_per_account == Some(0) {
+        return Err("max_concurrent_per_account must be greater than 0".to_string());
     }
-    if let Some(cd) = payload.account_cooldown_secs {
-        if cd == 0 {
-            return Err("account_cooldown_secs must be greater than 0");
-        }
+    if payload.account_cooldown_secs == Some(0) {
+        return Err("account_cooldown_secs must be greater than 0".to_string());
     }
-    if let Some(workers) = payload.queue_workers {
-        if workers == 0 {
-            return Err("queue_workers must be greater than 0");
-        }
+    if payload.queue_workers == Some(0) {
+        return Err("queue_workers must be greater than 0".to_string());
     }
-    if let Some(depth) = payload.max_queue_depth {
-        if depth == 0 {
-            return Err("max_queue_depth must be greater than 0");
-        }
+    if payload.max_queue_depth == Some(0) {
+        return Err("max_queue_depth must be greater than 0".to_string());
     }
     if let Some(ref strategy) = payload.rotation_strategy {
         if crate::providers::museai::accounts::RotationStrategy::parse(strategy).is_none() {
             return Err(
-                "rotation_strategy must be one of: 'least_loaded_round_robin', 'round_robin'",
+                "rotation_strategy must be one of: 'least_loaded_round_robin', 'round_robin'"
+                    .to_string(),
             );
         }
     }
-    if let Some(wait_secs) = payload.pool_wait_timeout_secs {
-        if wait_secs == 0 {
-            return Err("pool_wait_timeout_secs must be greater than 0");
-        }
+    if payload.pool_wait_timeout_secs == Some(0) {
+        return Err("pool_wait_timeout_secs must be greater than 0".to_string());
     }
     Ok(())
 }
 
-pub(super) fn is_muse_configured(
+pub(crate) fn is_muse_configured(
     config: &Config,
     pool: &crate::providers::museai::accounts::MuseAccountPool,
 ) -> bool {
@@ -251,15 +250,11 @@ fn apply_muse_payload(conf: &mut Config, payload: UpdateMuseConfigPayload) {
     if let Some(cleanup) = auto_cleanup_threads {
         conf.museai_auto_cleanup_threads = cleanup;
     }
-    if let Some(retention) = thread_retention_secs {
-        if retention > 0 {
-            conf.museai_thread_retention_secs = retention;
-        }
+    if let Some(retention) = thread_retention_secs.filter(|&n| n > 0) {
+        conf.museai_thread_retention_secs = retention;
     }
-    if let Some(interval) = cleanup_interval_secs {
-        if interval > 0 {
-            conf.museai_cleanup_interval_secs = interval;
-        }
+    if let Some(interval) = cleanup_interval_secs.filter(|&n| n > 0) {
+        conf.museai_cleanup_interval_secs = interval;
     }
 
     let mut app = approval.unwrap_or_default();
@@ -287,7 +282,7 @@ pub fn handle_update_muse_config(
     };
 
     if let Err(msg) = validate_muse_config_payload(&payload) {
-        return write_error(client, 400, "Bad Request", msg);
+        return write_error(client, 400, "Bad Request", &msg);
     }
 
     let touched_default_creds = payload.cookie.is_some()
@@ -323,9 +318,10 @@ pub fn handle_update_muse_config(
         "message": "Muse AI configuration updated and saved to persistent storage",
         "museai": {
             "base_url": snapshot.museai_base_url,
-            "ws_url": snapshot.museai_ws_url,
+            "ws_url": safe_ws_url(&snapshot.museai_ws_url),
             "vm_id": snapshot.museai_vm_id,
             "configured": is_muse_configured(&snapshot, &store.muse_pool()),
+            "has_proxy": !snapshot.museai_proxy_url.is_empty(),
             "masked_cookie": mask_key(&snapshot.museai_cookie),
             "masked_access_token": mask_key(&snapshot.museai_access_token),
             "masked_notary_token": mask_key(&snapshot.museai_notary_token),
@@ -373,15 +369,17 @@ pub fn handle_muse_manual_cleanup(
     body: &[u8],
     store: &ConfigStore,
 ) -> io::Result<()> {
-    let req_ttl = if !body.is_empty() {
-        serde_json::from_slice::<serde_json::Value>(body)
-            .ok()
-            .and_then(|v| {
-                v.get("older_than_secs")
-                    .or_else(|| v.get("ttl_secs"))
-                    .or_else(|| v.get("retention_secs"))
-                    .and_then(|n| n.as_u64())
-            })
+    let req_ttl = if !body.iter().all(u8::is_ascii_whitespace) {
+        let v: serde_json::Value = match serde_json::from_slice(body) {
+            Ok(val) => val,
+            Err(err) => {
+                return write_error(client, 400, "Bad Request", &format!("Invalid JSON: {err}"));
+            }
+        };
+        v.get("older_than_secs")
+            .or_else(|| v.get("ttl_secs"))
+            .or_else(|| v.get("retention_secs"))
+            .and_then(|n| n.as_u64())
     } else {
         None
     };

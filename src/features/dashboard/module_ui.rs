@@ -2,6 +2,7 @@
 
 use super::overview::mask_key;
 use crate::config::ConfigStore;
+use crate::features::auth::policy::url_decode_component;
 use crate::gateway::modules::{
     default_module_config_schema, normalize_module_config_schema, ModuleStatus,
 };
@@ -93,8 +94,12 @@ fn extract_query_param(path: &str, key: &str) -> Option<String> {
     let (_, query) = path.split_once('?')?;
     for pair in query.split('&') {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        if k == key && !v.trim().is_empty() {
-            return Some(v.trim().to_string());
+        if url_decode_component(k) == key && !v.trim().is_empty() {
+            let decoded = url_decode_component(v.trim());
+            let trimmed = decoded.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
         }
     }
     None
@@ -219,40 +224,18 @@ fn get_trimmed_config_str<'a>(
         .filter(|s| !s.is_empty())
 }
 
-fn apply_omniroute_builtin_config(
-    conf: &mut crate::config::Config,
+fn validate_builtin_module_config_updates(
+    resolved_id: &str,
     config: &serde_json::Map<String, serde_json::Value>,
-) {
-    if let Some(m) = get_trimmed_config_str(config, "default_model") {
-        conf.default_model = m.to_string();
+) -> Result<(), &'static str> {
+    if matches!(resolved_id, "jev" | "muse") {
+        if let Some(base) = get_trimmed_config_str(config, "base_url") {
+            if !base.starts_with("http://") && !base.starts_with("https://") {
+                return Err("base_url must start with http:// or https://");
+            }
+        }
     }
-}
-
-fn apply_jev_builtin_config(
-    conf: &mut crate::config::Config,
-    config: &serde_json::Map<String, serde_json::Value>,
-) {
-    if let Some(base) = get_trimmed_config_str(config, "base_url") {
-        conf.jev_base_url = base.to_string();
-    }
-    if let Some(m) = get_trimmed_config_str(config, "default_model") {
-        conf.jev_openrouter_model = m.to_string();
-    }
-}
-
-fn apply_muse_builtin_config(
-    conf: &mut crate::config::Config,
-    config: &serde_json::Map<String, serde_json::Value>,
-) {
-    if let Some(base) = get_trimmed_config_str(config, "base_url") {
-        conf.museai_base_url = base.to_string();
-    }
-    if let Some(k) = get_trimmed_config_str(config, "api_key") {
-        conf.museai_access_token = k.to_string();
-    }
-    if let Some(c) = get_trimmed_config_str(config, "cookie") {
-        conf.museai_cookie = c.to_string();
-    }
+    Ok(())
 }
 
 fn apply_builtin_module_config_updates(
@@ -262,16 +245,38 @@ fn apply_builtin_module_config_updates(
 ) {
     match resolved_id {
         "omniroute" => {
-            let mut conf = store.write_guard();
-            apply_omniroute_builtin_config(&mut conf, config);
+            if let Some(m) = get_trimmed_config_str(config, "default_model") {
+                store.write_guard().default_model = m.to_string();
+            }
         }
         "jev" => {
             let mut conf = store.write_guard();
-            apply_jev_builtin_config(&mut conf, config);
+            if let Some(base) = get_trimmed_config_str(config, "base_url") {
+                conf.jev_base_url = base.to_string();
+            }
+            if let Some(m) = get_trimmed_config_str(config, "default_model") {
+                conf.jev_openrouter_model = m.to_string();
+            }
         }
         "muse" => {
-            let mut conf = store.write_guard();
-            apply_muse_builtin_config(&mut conf, config);
+            let mut touched_creds = false;
+            {
+                let mut conf = store.write_guard();
+                if let Some(base) = get_trimmed_config_str(config, "base_url") {
+                    conf.museai_base_url = base.to_string();
+                }
+                if let Some(k) = get_trimmed_config_str(config, "api_key") {
+                    conf.museai_access_token = k.to_string();
+                    touched_creds = true;
+                }
+                if let Some(c) = get_trimmed_config_str(config, "cookie") {
+                    conf.museai_cookie = c.to_string();
+                    touched_creds = true;
+                }
+            }
+            if touched_creds {
+                store.sync_default_muse_account_from_config();
+            }
         }
         _ => {}
     }
@@ -299,43 +304,64 @@ pub fn handle_update_module_config(
     };
 
     let reg = store.module_registry();
-    let mut guard = match reg.write() {
-        Ok(g) => g,
-        Err(e) => return write_error(client, 500, "Internal Error", &e.to_string()),
-    };
+    let (resolved_id, desc, masked, personal_manifest, toggled_enabled) = {
+        let mut guard = match reg.write() {
+            Ok(g) => g,
+            Err(e) => return write_error(client, 500, "Internal Error", &e.to_string()),
+        };
 
-    let resolved_id = guard
-        .resolve_module_id(&payload.id)
-        .unwrap_or_else(|| payload.id.clone());
+        let resolved_id = guard
+            .resolve_module_id(&payload.id)
+            .unwrap_or_else(|| payload.id.clone());
 
-    if payload.menu_position.is_some() || payload.menu_order.is_some() {
-        if let Err(e) =
-            guard.set_module_position(&resolved_id, payload.menu_position, payload.menu_order)
-        {
+        if let Err(msg) = validate_builtin_module_config_updates(&resolved_id, &payload.config) {
+            return write_error(client, 400, "Bad Request", msg);
+        }
+
+        if payload.menu_position.is_some() || payload.menu_order.is_some() {
+            if let Err(e) =
+                guard.set_module_position(&resolved_id, payload.menu_position, payload.menu_order)
+            {
+                return write_error(client, 400, "Bad Request", &e.to_string());
+            }
+        }
+
+        if let Err(e) = guard.update_module_config(&resolved_id, payload.config.clone()) {
             return write_error(client, 400, "Bad Request", &e.to_string());
         }
-    }
 
+        let toggled = payload.config.get("enabled").and_then(|v| v.as_bool());
+        if let Some(enabled) = toggled {
+            let _ = guard.set_module_status(
+                &resolved_id,
+                if enabled {
+                    ModuleStatus::Enabled
+                } else {
+                    ModuleStatus::Disabled
+                },
+            );
+        }
+
+        let desc = guard.get_module(&resolved_id).cloned();
+        let masked = guard.get_masked_module_config(&resolved_id);
+        let pm = guard.get_personal_manifest(&resolved_id).cloned();
+        (resolved_id, desc, masked, pm, toggled)
+    };
+
+    // Apply ConfigStore & SQLite updates outside the ModuleRegistry write lock to prevent lock inversion.
     apply_builtin_module_config_updates(store, &resolved_id, &payload.config);
 
-    if let Err(e) = guard.update_module_config(&resolved_id, payload.config.clone()) {
-        return write_error(client, 400, "Bad Request", &e.to_string());
+    if let Some(enabled) = toggled_enabled {
+        if store
+            .storage
+            .set_module_enabled(&resolved_id, enabled)
+            .is_err()
+        {
+            if let Some(manifest) = personal_manifest {
+                let _ = store.storage.save_module_with_status(&manifest, enabled);
+            }
+        }
     }
-
-    if let Some(enabled) = payload.config.get("enabled").and_then(|v| v.as_bool()) {
-        let _ = guard.set_module_status(
-            &resolved_id,
-            if enabled {
-                ModuleStatus::Enabled
-            } else {
-                ModuleStatus::Disabled
-            },
-        );
-    }
-
-    let desc = guard.get_module(&resolved_id).cloned();
-    let masked = guard.get_masked_module_config(&resolved_id);
-    drop(guard);
 
     if let Err(e) = store.save_to_persistent_file() {
         return write_error(

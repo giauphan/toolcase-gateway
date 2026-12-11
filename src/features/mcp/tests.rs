@@ -1,3 +1,4 @@
+use super::module_tools::normalize_module_output;
 use super::tools::*;
 use crate::config::ConfigStore;
 use serde_json::json;
@@ -23,12 +24,78 @@ fn system_metrics_reports_a_poisoned_registry() {
 }
 
 #[test]
+fn synthesized_chat_accepts_messages_without_prompt_and_normalizes_outputs() {
+    let env_path =
+        std::env::temp_dir().join(format!("mcp_chat_schema_test_{}.env", uuid::Uuid::new_v4()));
+    let store = ConfigStore::new(crate::config::Config::default(), env_path.clone());
+
+    let echo_dir = std::env::temp_dir().join(format!("mcp_echo_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&echo_dir).unwrap();
+    let script_path = echo_dir.join("run.sh");
+    std::fs::write(
+        &script_path,
+        "#!/bin/sh\nread _line\necho '{\"status\":200,\"body\":{\"choices\":[{\"message\":{\"content\":\"ok-from-messages\"}}]}}'\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    call_tool(
+        "gateway_install_personal_module",
+        &json!({
+            "id": "msg-chat-mod",
+            "name": "Messages Chat Mod",
+            "version": "1.0.0",
+            "namespace": "/personal/msg-chat",
+            "entrypoint": script_path.to_string_lossy(),
+            "protocol": "stdio-stream",
+            "capabilities": ["chat"]
+        }),
+        &store,
+    )
+    .unwrap();
+
+    // Passing `messages` without `prompt` succeeds
+    let ok_val = call_tool_checked(
+        "msg-chat-mod__chat",
+        &json!({"messages": [{"role": "user", "content": "hi"}]}),
+        &store,
+    )
+    .expect("messages-only call succeeds");
+    assert_eq!(ok_val["content"][0]["text"], "ok-from-messages");
+
+    // Passing neither `prompt` nor `messages` fails with InvalidParams
+    let empty_err = call_tool_checked("msg-chat-mod__chat", &json!({}), &store).unwrap_err();
+    assert!(matches!(empty_err, McpToolError::InvalidParams(_)));
+
+    // String `result.content` normalizes into an MCP ContentBlock array
+    let norm = normalize_module_output(r#"{"result":{"content":"plain-string"}}"#).unwrap();
+    assert!(norm["content"].is_array());
+    assert_eq!(norm["content"][0]["text"], "plain-string");
+
+    // Module JSON-RPC error envelope surfaces as Err rather than Ok text
+    let err_env = normalize_module_output(r#"{"error":{"code":-32000,"message":"boom"}}"#);
+    assert!(err_env.is_err());
+
+    let _ = call_tool(
+        "gateway_remove_personal_module",
+        &json!({"id": "msg-chat-mod"}),
+        &store,
+    );
+    let _ = std::fs::remove_dir_all(&echo_dir);
+    let _ = std::fs::remove_file(&store.config_file);
+    let _ = std::fs::remove_file(&env_path);
+}
+
+#[test]
 fn test_mcp_tools_and_resources_lifecycle() {
     let env_path =
         std::env::temp_dir().join(format!("mcp_tools_test_{}.env", uuid::Uuid::new_v4()));
     let store = ConfigStore::new(crate::config::Config::default(), env_path.clone());
 
-    // 1. List tools
     let tools = list_tools(&store);
     assert!(tools.iter().any(|t| t.name == "gateway_list_modules"));
     assert!(tools
@@ -37,17 +104,14 @@ fn test_mcp_tools_and_resources_lifecycle() {
     assert!(tools
         .iter()
         .any(|t| t.name == "gateway_upgrade_personal_module"));
-    // Verify unadapted built-in modules do not advertise synthetic tools
     assert!(!tools.iter().any(|t| t.name.starts_with("jev__")));
 
-    // 2. Call gateway_list_modules
     let res = call_tool("gateway_list_modules", &json!({}), &store).unwrap();
     let text = res["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("omniroute"));
     assert!(text.contains("muse"));
     assert!(text.contains("jev"));
 
-    // 3. Install personal module
     let install_params = json!({
         "id": "my-claude-agent",
         "name": "Claude Agent Module",
@@ -64,7 +128,6 @@ fn test_mcp_tools_and_resources_lifecycle() {
         .unwrap()
         .contains("installed"));
 
-    // 4. Verify module info
     let info_res = call_tool(
         "gateway_get_module_info",
         &json!({"id": "my-claude-agent"}),
@@ -76,7 +139,6 @@ fn test_mcp_tools_and_resources_lifecycle() {
         .unwrap()
         .contains("/personal/claude"));
 
-    // 4b. Discover module tool and read module resource
     let updated_tools = list_tools(&store);
     assert!(updated_tools
         .iter()
@@ -87,7 +149,7 @@ fn test_mcp_tools_and_resources_lifecycle() {
         .unwrap()
         .contains("my-claude-agent"));
 
-    // 5. Disable module
+    // Disable module and verify SQLite authoritative table also records enabled=false
     let state_res = call_tool(
         "gateway_set_module_state",
         &json!({"id": "my-claude-agent", "enabled": false}),
@@ -98,18 +160,24 @@ fn test_mcp_tools_and_resources_lifecycle() {
         .as_str()
         .unwrap()
         .contains("Disabled"));
+    let stored_mods = store.storage.get_stored_modules().unwrap();
+    let stored_claude = stored_mods
+        .iter()
+        .find(|m| m.manifest.id == "my-claude-agent")
+        .expect("stored personal module");
+    assert!(
+        !stored_claude.enabled,
+        "SQLite must persist disabled state from MCP"
+    );
 
-    // 5b. Verify calling a tool for a disabled module returns an error
     let disabled_err =
         call_tool("my-claude-agent__chat", &json!({"prompt": "hello"}), &store).unwrap_err();
     assert!(disabled_err.contains("is currently disabled"));
 
-    // 6. Read resource gateway://modules
     let res_mod = read_resource("gateway://modules", &store).unwrap();
     let mod_text = res_mod["contents"][0]["text"].as_str().unwrap();
     assert!(mod_text.contains("my-claude-agent"));
 
-    // 7. Remove personal module
     let remove_res = call_tool(
         "gateway_remove_personal_module",
         &json!({"id": "my-claude-agent"}),
@@ -121,7 +189,6 @@ fn test_mcp_tools_and_resources_lifecycle() {
         .unwrap()
         .contains("removed"));
 
-    // 8. Call gateway_get_system_metrics
     let metrics_res = call_tool("gateway_get_system_metrics", &json!({}), &store).unwrap();
     let metrics_text = metrics_res["content"][0]["text"].as_str().unwrap();
     assert!(metrics_text.contains("toolcase-gateway"));
@@ -138,12 +205,10 @@ fn test_mcp_upgrade_personal_module_tool() {
         std::env::temp_dir().join(format!("mcp_upgrade_test_{}.env", uuid::Uuid::new_v4()));
     let store = ConfigStore::new(crate::config::Config::default(), env_path.clone());
 
-    // 1. Missing parameter 'id'
     let missing_id_err =
         call_tool("gateway_upgrade_personal_module", &json!({}), &store).unwrap_err();
     assert!(missing_id_err.contains("Missing parameter 'id'"));
 
-    // 2. Nonexistent module
     let not_found_err = call_tool(
         "gateway_upgrade_personal_module",
         &json!({"id": "nonexistent-module"}),
@@ -152,7 +217,6 @@ fn test_mcp_upgrade_personal_module_tool() {
     .unwrap_err();
     assert!(not_found_err.contains("is not installed; cannot upgrade"));
 
-    // 3. Built-in module upgrade rejected
     let builtin_err = call_tool(
         "gateway_upgrade_personal_module",
         &json!({"id": "omniroute"}),
@@ -161,7 +225,6 @@ fn test_mcp_upgrade_personal_module_tool() {
     .unwrap_err();
     assert!(builtin_err.contains("Built-in module 'omniroute' cannot be upgraded"));
 
-    // 4. End-to-end upgrade flow
     let v1_dir = std::env::temp_dir().join(format!("v1_mcp_{}", uuid::Uuid::new_v4()));
     let v2_dir = std::env::temp_dir().join(format!("v2_mcp_{}", uuid::Uuid::new_v4()));
     let _ = std::fs::create_dir_all(&v1_dir);
@@ -199,7 +262,6 @@ fn test_mcp_upgrade_personal_module_tool() {
     .unwrap();
     std::fs::write(v2_dir.join("run.sh"), "#!/bin/sh\necho v2").unwrap();
 
-    // Install v1
     let install_res = call_tool(
         "gateway_install_personal_module",
         &json!({
@@ -214,7 +276,6 @@ fn test_mcp_upgrade_personal_module_tool() {
         .unwrap()
         .contains("installed"));
 
-    // Check module info before upgrade
     let info_v1 = call_tool(
         "gateway_get_module_info",
         &json!({"id": "my-upgradable-mod"}),
@@ -224,7 +285,6 @@ fn test_mcp_upgrade_personal_module_tool() {
     let text_v1 = info_v1["content"][0]["text"].as_str().unwrap();
     assert!(text_v1.contains("1.0.0"));
 
-    // Upgrade to v2
     let upgrade_res = call_tool(
         "gateway_upgrade_personal_module",
         &json!({
@@ -237,7 +297,6 @@ fn test_mcp_upgrade_personal_module_tool() {
     let upg_text = upgrade_res["content"][0]["text"].as_str().unwrap();
     assert!(upg_text.contains("upgraded successfully to version 2.1.0"));
 
-    // Verify module info after upgrade reflects 2.1.0
     let info_v2 = call_tool(
         "gateway_get_module_info",
         &json!({"id": "my-upgradable-mod"}),
@@ -248,7 +307,6 @@ fn test_mcp_upgrade_personal_module_tool() {
     assert!(text_v2.contains("2.1.0"));
     assert!(text_v2.contains("decisions"));
 
-    // Verify upgrade with invalid source fails closed and preserves v2
     let invalid_res = call_tool(
         "gateway_upgrade_personal_module",
         &json!({
@@ -268,7 +326,6 @@ fn test_mcp_upgrade_personal_module_tool() {
     let text_post_fail = info_post_fail["content"][0]["text"].as_str().unwrap();
     assert!(text_post_fail.contains("2.1.0"));
 
-    // Clean up
     let _ = call_tool(
         "gateway_remove_personal_module",
         &json!({"id": "my-upgradable-mod"}),

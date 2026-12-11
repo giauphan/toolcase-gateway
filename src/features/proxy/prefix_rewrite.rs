@@ -6,6 +6,7 @@
 //! `url(...)` references that start with a single `/` are touched.
 
 use crate::http::{header_value, read_one_chunk, ResponseHead};
+use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::TcpStream;
 
@@ -38,7 +39,7 @@ pub fn rewrite_root_relative(body: &str, prefix: &str) -> String {
     while i < bytes.len() {
         let c = bytes[i];
         let quoted = matches!(c, b'"' | b'\'' | b'`');
-        let css_url = c == b'(' && i >= 3 && &bytes[i - 3..i] == b"url";
+        let css_url = c == b'(' && i >= 3 && bytes[i - 3..i].eq_ignore_ascii_case(b"url");
         if (quoted || css_url) && is_root_relative(&body[i + 1..], prefix) {
             out.push_str(&body[last..=i]);
             out.push_str(prefix);
@@ -66,6 +67,37 @@ fn is_root_relative(rest: &str, prefix: &str) -> bool {
     !already
 }
 
+fn read_bounded_decoder<R: Read>(decoder: R) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut limited = decoder.take(MAX_REWRITE_BODY as u64 + 1);
+    limited.read_to_end(&mut out)?;
+    if out.len() > MAX_REWRITE_BODY {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "rewritable body too large",
+        ));
+    }
+    Ok(out)
+}
+
+fn maybe_decompress_body(body: Vec<u8>, head: &ResponseHead) -> io::Result<Vec<u8>> {
+    let Some(enc) = header_value(&head.headers, "content-encoding") else {
+        return Ok(body);
+    };
+    let enc_trimmed = enc.trim();
+    if enc_trimmed.is_empty() || enc_trimmed.eq_ignore_ascii_case("identity") {
+        return Ok(body);
+    }
+    if enc_trimmed.eq_ignore_ascii_case("gzip") || enc_trimmed.eq_ignore_ascii_case("x-gzip") {
+        return read_bounded_decoder(GzDecoder::new(&body[..]));
+    }
+    if enc_trimmed.eq_ignore_ascii_case("deflate") {
+        return read_bounded_decoder(ZlibDecoder::new(&body[..]))
+            .or_else(|_| read_bounded_decoder(DeflateDecoder::new(&body[..])));
+    }
+    Ok(body)
+}
+
 /// Reads the complete upstream body (chunked or length-delimited), bounded by [`MAX_REWRITE_BODY`].
 pub fn read_full_body(upstream: &mut TcpStream, head: &ResponseHead) -> io::Result<Vec<u8>> {
     let mut buffered = head.buffered_body.clone();
@@ -78,11 +110,17 @@ pub fn read_full_body(upstream: &mut TcpStream, head: &ResponseHead) -> io::Resu
                 return Err(too_big());
             }
         }
-        return Ok(body);
+        return maybe_decompress_body(body, head);
     }
     let length: Option<usize> =
-        header_value(&head.headers, "content-length").and_then(|v| v.parse().ok());
+        header_value(&head.headers, "content-length").and_then(|v| v.trim().parse().ok());
+    if length.is_some_and(|n| n > MAX_REWRITE_BODY) {
+        return Err(too_big());
+    }
     body.append(&mut buffered);
+    if body.len() > MAX_REWRITE_BODY {
+        return Err(too_big());
+    }
     let mut temp = [0u8; 8192];
     while length.map_or(true, |n| body.len() < n) {
         let count = upstream.read(&mut temp)?;
@@ -97,7 +135,7 @@ pub fn read_full_body(upstream: &mut TcpStream, head: &ResponseHead) -> io::Resu
     if let Some(n) = length {
         body.truncate(n);
     }
-    Ok(body)
+    maybe_decompress_body(body, head)
 }
 
 /// Writes `head` with a rewritten, length-delimited body.
@@ -133,6 +171,15 @@ pub fn write_rewritten(
     client.flush()
 }
 
+fn strip_origin_prefix<'a>(location: &'a str, origin: &str) -> Option<&'a str> {
+    let rest = location.strip_prefix(origin)?;
+    if rest.is_empty() || rest.starts_with(['/', '?', '#']) {
+        Some(rest)
+    } else {
+        None
+    }
+}
+
 /// Rewrites redirect `Location` headers from an upstream service to remain within the mounted module prefix.
 pub fn rewrite_location_header(
     location: &str,
@@ -142,20 +189,42 @@ pub fn rewrite_location_header(
 ) -> String {
     let upstream_prefix_http = format!("http://{upstream_host}:{upstream_port}");
     let upstream_prefix_https = format!("https://{upstream_host}:{upstream_port}");
-    let path = if let Some(stripped) = location.strip_prefix(&upstream_prefix_http) {
+    let default_http = (upstream_port == 80).then(|| format!("http://{upstream_host}"));
+    let default_https = (upstream_port == 443).then(|| format!("https://{upstream_host}"));
+
+    let path = if let Some(stripped) = strip_origin_prefix(location, &upstream_prefix_http) {
         stripped
-    } else if let Some(stripped) = location.strip_prefix(&upstream_prefix_https) {
+    } else if let Some(stripped) = strip_origin_prefix(location, &upstream_prefix_https) {
         stripped
-    } else if location.starts_with('/') {
+    } else if let Some(stripped) = default_http
+        .as_deref()
+        .and_then(|o| strip_origin_prefix(location, o))
+    {
+        stripped
+    } else if let Some(stripped) = default_https
+        .as_deref()
+        .and_then(|o| strip_origin_prefix(location, o))
+    {
+        stripped
+    } else if location.starts_with('/') && !location.starts_with("//") {
         location
     } else {
         return location.to_string();
     };
 
+    let already_prefixed = path == prefix
+        || path
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with(['/', '?', '#']));
+
     if path == "/" || path.is_empty() {
         format!("{prefix}/dashboard")
-    } else if path.starts_with(prefix) {
+    } else if path.starts_with("/?") || path.starts_with("/#") {
+        format!("{prefix}/dashboard{}", &path[1..])
+    } else if already_prefixed {
         path.to_string()
+    } else if path.starts_with(['?', '#']) {
+        format!("{prefix}/dashboard{path}")
     } else {
         format!("{prefix}{path}")
     }
@@ -163,7 +232,13 @@ pub fn rewrite_location_header(
 
 #[cfg(test)]
 mod tests {
-    use super::rewrite_root_relative;
+    use super::{
+        is_rewritable, maybe_decompress_body, rewrite_location_header, rewrite_root_relative,
+    };
+    use crate::http::ResponseHead;
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::io::Write;
 
     #[test]
     fn prefixes_quoted_root_relative_paths() {
@@ -194,6 +269,10 @@ mod tests {
             "a{background:url(/omniroute/img/x.png)}"
         );
         assert_eq!(
+            rewrite_root_relative("a{background:URL(/img/x.png)}", "/omniroute"),
+            "a{background:URL(/omniroute/img/x.png)}"
+        );
+        assert_eq!(
             rewrite_root_relative(r#"router.push("/home")"#, "/omniroute"),
             r#"router.push("/omniroute/home")"#
         );
@@ -207,10 +286,53 @@ mod tests {
     }
 
     #[test]
-    fn is_rewritable_rejects_304_204_and_non_text() {
-        use super::is_rewritable;
-        use crate::http::ResponseHead;
+    fn rewrite_location_header_respects_prefix_boundaries_and_default_ports() {
+        assert_eq!(
+            rewrite_location_header("/app-settings", "/app", "127.0.0.1", 8080),
+            "/app/app-settings"
+        );
+        assert_eq!(
+            rewrite_location_header("/app/settings", "/app", "127.0.0.1", 8080),
+            "/app/settings"
+        );
+        assert_eq!(
+            rewrite_location_header("http://example.local/login", "/app", "example.local", 80),
+            "/app/login"
+        );
+        assert_eq!(
+            rewrite_location_header("https://example.local/login", "/app", "example.local", 443),
+            "/app/login"
+        );
+        assert_eq!(
+            rewrite_location_header("//cdn.example.com/a", "/app", "127.0.0.1", 8080),
+            "//cdn.example.com/a"
+        );
+    }
 
+    #[test]
+    fn decompresses_gzip_upstream_body_before_rewriting() {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(br#"<a href="/login">Sign in</a>"#)
+            .expect("gzip");
+        let compressed = enc.finish().expect("finish gzip");
+        let head = ResponseHead {
+            status: 200,
+            reason: "OK".into(),
+            headers: vec![
+                ("Content-Type".into(), "text/html".into()),
+                ("Content-Encoding".into(), "gzip".into()),
+            ],
+            buffered_body: vec![],
+        };
+        let plain = maybe_decompress_body(compressed, &head).expect("decompress");
+        assert_eq!(
+            rewrite_root_relative(&String::from_utf8_lossy(&plain), "/omniroute"),
+            r#"<a href="/omniroute/login">Sign in</a>"#
+        );
+    }
+
+    #[test]
+    fn is_rewritable_rejects_304_204_and_non_text() {
         let head_304 = ResponseHead {
             status: 304,
             reason: "Not Modified".into(),

@@ -4,7 +4,7 @@ use super::queue::{get_in_flight_upgrades, try_acquire_upgrade};
 use super::source::resolve_upgrade_source_candidate;
 use crate::config::ConfigStore;
 use crate::gateway::installer::{get_state_dir, InstallOptions};
-use crate::gateway::modules::ModuleKind;
+use crate::gateway::modules::{ModuleKind, ModuleStatus};
 use crate::http::write_error;
 use std::io::{self, Write};
 use std::net::TcpStream;
@@ -134,7 +134,10 @@ pub fn handle_upgrade_personal_module(
     };
     drop(write_guard);
 
-    let _ = store.storage.save_module(&new_manifest);
+    let is_enabled = updated_desc.status == ModuleStatus::Enabled;
+    let _ = store
+        .storage
+        .save_module_with_status(&new_manifest, is_enabled);
     if let Err(e) = store.save_to_persistent_file() {
         return write_error(
             client,
@@ -177,6 +180,11 @@ pub fn handle_upgrade_all_modules(
         execute: bool,
     }
 
+    if !body.iter().all(u8::is_ascii_whitespace)
+        && serde_json::from_slice::<UpgradeAllPayload>(body).is_err()
+    {
+        return write_error(client, 400, "Bad Request", "Invalid JSON payload");
+    }
     let payload: UpgradeAllPayload = serde_json::from_slice(body).unwrap_or_default();
 
     let reg = store.module_registry();
@@ -219,7 +227,6 @@ pub fn handle_upgrade_all_modules(
         return client.flush();
     }
 
-    // Execute bulk upgrade sequentially
     let mut upgraded = Vec::new();
     let mut failed = Vec::new();
     let state_dir = get_state_dir();
@@ -287,7 +294,10 @@ pub fn handle_upgrade_all_modules(
         };
         drop(write_guard);
 
-        let _ = store.storage.save_module(&new_manifest);
+        let is_enabled = updated_desc.status == ModuleStatus::Enabled;
+        let _ = store
+            .storage
+            .save_module_with_status(&new_manifest, is_enabled);
         upgraded.push(serde_json::json!({
             "id": mod_id,
             "version": updated_desc.version,

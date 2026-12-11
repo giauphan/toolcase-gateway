@@ -45,17 +45,39 @@ pub fn handle_update_gateway_config(
             return write_error(client, 400, "Bad Request", "target_host cannot be empty");
         }
     }
-    if let Some(port) = payload.target_port {
-        if port == 0 {
+    if payload.target_port == Some(0) {
+        return write_error(
+            client,
+            400,
+            "Bad Request",
+            "target_port must be greater than 0",
+        );
+    }
+    if let Some(ref base) = payload.jev_base_url {
+        let t = base.trim();
+        if !t.is_empty() && !t.starts_with("http://") && !t.starts_with("https://") {
             return write_error(
                 client,
                 400,
                 "Bad Request",
-                "target_port must be greater than 0",
+                "jev_base_url must start with http:// or https://",
+            );
+        }
+    }
+    if let Some(ref base) = payload.jev_openrouter_base_url {
+        let t = base.trim();
+        if !t.is_empty() && !t.starts_with("http://") && !t.starts_with("https://") {
+            return write_error(
+                client,
+                400,
+                "Bad Request",
+                "jev_openrouter_base_url must start with http:// or https://",
             );
         }
     }
 
+    let mut new_or_key = None;
+    let mut new_or_cookie = None;
     {
         let mut conf = store.write_guard();
         if let Some(host) = payload.target_host {
@@ -93,12 +115,14 @@ pub fn handle_update_gateway_config(
             let t = key.trim();
             if !t.is_empty() {
                 conf.jev_openrouter_api_key = t.to_string();
+                new_or_key = Some(t.to_string());
             }
         }
         if let Some(cookie) = payload.jev_openrouter_cookie {
             let t = cookie.trim();
             if !t.is_empty() {
                 conf.jev_openrouter_cookie = t.to_string();
+                new_or_cookie = Some(t.to_string());
             }
         }
         if let Some(model) = payload.jev_openrouter_model {
@@ -115,7 +139,22 @@ pub fn handle_update_gateway_config(
         }
     }
 
-    let _ = store.save_to_persistent_file();
+    if let Some(k) = new_or_key {
+        let _ = store.add_jev_openrouter_typed_accounts(
+            &[(k, Some("openrouter-api-key".into()))],
+            Some(true),
+        );
+    }
+    if let Some(c) = new_or_cookie {
+        let _ = store.add_jev_openrouter_typed_accounts(
+            &[(c, Some("openrouter-cookie".into()))],
+            Some(false),
+        );
+    }
+
+    if let Err(err) = store.save_to_persistent_file() {
+        eprintln!("warning: failed to persist gateway config file: {err}");
+    }
 
     let snapshot = store.snapshot();
     let resp = serde_json::json!({

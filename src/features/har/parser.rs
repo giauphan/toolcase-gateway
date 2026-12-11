@@ -112,7 +112,7 @@ pub fn extract_muse_config_from_har(bytes: &[u8]) -> Result<MuseHarConfig, HarEx
 
 pub(crate) fn parse_ws_muse_entry(url: &str) -> Option<WsEntry> {
     let (scheme, rest) = split_scheme(url)?;
-    if scheme != "wss" {
+    if !scheme.eq_ignore_ascii_case("wss") {
         return None;
     }
     let (authority_path, query) = match rest.find('?') {
@@ -123,7 +123,7 @@ pub(crate) fn parse_ws_muse_entry(url: &str) -> Option<WsEntry> {
         return None;
     }
     let params = parse_query(query);
-    let ws_url = Some(format!("{}://{authority_path}", scheme));
+    let ws_url = Some(format!("wss://{authority_path}"));
     Some(WsEntry {
         ws_url,
         access_token: params
@@ -144,13 +144,15 @@ pub(crate) fn parse_ws_muse_entry(url: &str) -> Option<WsEntry> {
 }
 
 pub(crate) fn is_allowed_muse_ws_authority(authority_path: &str) -> bool {
-    let host = authority_path
-        .split('/')
-        .next()
-        .unwrap_or("")
+    let authority = authority_path.split('/').next().unwrap_or("");
+    if authority.contains('@') {
+        return false;
+    }
+    let host = authority
         .split(':')
         .next()
-        .unwrap_or("");
+        .unwrap_or("")
+        .to_ascii_lowercase();
     host == "metaaivm.com" || host.ends_with(".metaaivm.com")
 }
 
@@ -158,7 +160,7 @@ pub(crate) fn is_allowed_muse_ws_url(url: &str) -> bool {
     let Some((scheme, rest)) = split_scheme(url) else {
         return false;
     };
-    if scheme != "wss" {
+    if !scheme.eq_ignore_ascii_case("wss") {
         return false;
     }
     let authority_path = rest.split('?').next().unwrap_or(rest);
@@ -167,11 +169,19 @@ pub(crate) fn is_allowed_muse_ws_url(url: &str) -> bool {
 
 pub(crate) fn parse_rest_muse_entry(url: &str, entry: &serde_json::Value) -> Option<RestEntry> {
     let (scheme, rest) = split_scheme(url)?;
-    if scheme != "https" {
+    if !scheme.eq_ignore_ascii_case("https") {
         return None;
     }
-    let authority_path = rest.split('?').next().unwrap_or(rest);
-    let host = authority_path.split('/').next().unwrap_or("");
+    let authority_path = rest.split(['?', '#']).next().unwrap_or(rest);
+    let authority = authority_path.split('/').next().unwrap_or("");
+    if authority.contains('@') {
+        return None;
+    }
+    let (host_raw, port_opt) = match authority.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    let host = host_raw.to_ascii_lowercase();
     let is_muse = host == "muse.ai" || host.ends_with(".muse.ai");
     if !is_muse {
         return None;
@@ -249,7 +259,10 @@ pub(crate) fn parse_rest_muse_entry(url: &str, entry: &serde_json::Value) -> Opt
     let vm_id = response_string("vm_id")
         .or_else(|| selected_vm_string("vm_id"))
         .or_else(|| selected_vm_string("id"));
-    let base_url = format!("{scheme}://{host}");
+    let base_url = match port_opt {
+        Some(p) if !p.is_empty() && p != "443" => format!("https://{host}:{p}"),
+        _ => format!("https://{host}"),
+    };
     Some(RestEntry {
         base_url,
         cookie,
@@ -323,7 +336,6 @@ pub(crate) fn percent_decode(s: &str) -> String {
 
 pub(crate) fn sanitize_value(s: &str) -> String {
     // Env-file injection prevention: remove ASCII control characters.
-    // (Do not allow newline, carriage return, or NUL.)
     s.chars().filter(|c| !c.is_ascii_control()).collect()
 }
 
@@ -346,7 +358,11 @@ pub(crate) fn parse_plain_cookie_text(text: &str) -> Option<String> {
         }
     } else {
         let clean = text.trim();
-        let clean = clean.strip_prefix("Cookie:").unwrap_or(clean).trim();
+        let clean = if clean.len() >= 7 && clean[..7].eq_ignore_ascii_case("cookie:") {
+            clean[7..].trim()
+        } else {
+            clean
+        };
         for part in clean.split(';') {
             let part = part.trim();
             if let Some((k, v)) = part.split_once('=') {

@@ -67,22 +67,46 @@ pub fn handle_video_task_submit(
     request_body: &[u8],
     provider: &str,
 ) -> io::Result<()> {
-    let body: serde_json::Value = if request_body.is_empty() {
+    let body: serde_json::Value = if request_body.iter().all(u8::is_ascii_whitespace) {
         serde_json::json!({})
     } else {
-        serde_json::from_slice(request_body).unwrap_or_else(|_| serde_json::json!({}))
+        match serde_json::from_slice::<serde_json::Value>(request_body) {
+            Ok(val) if val.is_object() => val,
+            _ => return write_invalid_input(client, "invalid JSON request body"),
+        }
     };
 
-    let model = body.get("model").and_then(|v| v.as_str()).unwrap_or("");
-    let prompt = body.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
+    let model = body
+        .get("model")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    let prompt = body
+        .get("prompt")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
 
-    if model.is_empty() || prompt.trim().is_empty() || provider.is_empty() {
+    if model.is_empty() || prompt.is_empty() || provider.trim().is_empty() {
         return write_invalid_input(client, "missing required model, prompt, or provider");
     }
 
-    if let Some(images) = body.get("reference_images").and_then(|v| v.as_array()) {
-        for img in images {
-            if let Some(url) = img.get("url").and_then(|v| v.as_str()) {
+    if let Some(raw_images) = body.get("reference_images") {
+        if !raw_images.is_null() {
+            let Some(images) = raw_images.as_array() else {
+                return write_invalid_input(client, "reference_images must be an array");
+            };
+            for img in images {
+                let Some(url) = img
+                    .as_object()
+                    .and_then(|obj| obj.get("url"))
+                    .and_then(|v| v.as_str())
+                else {
+                    return write_invalid_input(
+                        client,
+                        "reference_images entries must be objects with a string url",
+                    );
+                };
                 if !validate_secure_url(url) {
                     return write_invalid_input(
                         client,
@@ -108,7 +132,7 @@ pub fn handle_video_task_status(
     provider: &str,
     task_id: &str,
 ) -> io::Result<()> {
-    if provider.is_empty() || task_id.is_empty() {
+    if provider.trim().is_empty() || task_id.trim().is_empty() {
         return write_invalid_input(client, "missing provider or task id");
     }
 
@@ -127,7 +151,7 @@ pub fn handle_video_task_reconciliation(
     provider: &str,
     idempotency_key: &str,
 ) -> io::Result<()> {
-    if provider.is_empty() || idempotency_key.is_empty() {
+    if provider.trim().is_empty() || idempotency_key.trim().is_empty() {
         return write_invalid_input(client, "missing provider or idempotency key");
     }
 
