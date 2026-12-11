@@ -117,7 +117,7 @@ pub fn handle_query_module_rows(
     };
     let limit = match query_param(path, "limit") {
         Some(raw) => match raw.parse::<usize>() {
-            Ok(n) if n > 0 => n.min(1000),
+            Ok(n) if n > 0 => n.min(500),
             _ => return write_error(client, 400, "Bad Request", "Invalid 'limit' query param"),
         },
         None => 50,

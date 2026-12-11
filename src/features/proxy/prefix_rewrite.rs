@@ -13,10 +13,25 @@ use std::net::TcpStream;
 /// Largest text body that will be buffered for rewriting.
 pub const MAX_REWRITE_BODY: usize = 16 * 1024 * 1024;
 
+fn is_supported_encoding(head: &ResponseHead) -> bool {
+    let Some(enc) = header_value(&head.headers, "content-encoding") else {
+        return true;
+    };
+    let enc_trimmed = enc.trim();
+    enc_trimmed.is_empty()
+        || enc_trimmed.eq_ignore_ascii_case("identity")
+        || enc_trimmed.eq_ignore_ascii_case("gzip")
+        || enc_trimmed.eq_ignore_ascii_case("x-gzip")
+        || enc_trimmed.eq_ignore_ascii_case("deflate")
+}
+
 /// True when the response is HTML, JavaScript or CSS and therefore rewritable.
 pub fn is_rewritable(head: &ResponseHead) -> bool {
     let status = head.status;
     if status == 304 || status == 204 || (100..=199).contains(&status) {
+        return false;
+    }
+    if !is_supported_encoding(head) {
         return false;
     }
     let Some(ct) = header_value(&head.headers, "content-type") else {
@@ -95,7 +110,10 @@ fn maybe_decompress_body(body: Vec<u8>, head: &ResponseHead) -> io::Result<Vec<u
         return read_bounded_decoder(ZlibDecoder::new(&body[..]))
             .or_else(|_| read_bounded_decoder(DeflateDecoder::new(&body[..])));
     }
-    Ok(body)
+    Err(io::Error::new(
+        ErrorKind::InvalidData,
+        format!("unsupported content-encoding for prefix rewrite: {enc_trimmed}"),
+    ))
 }
 
 /// Reads the complete upstream body (chunked or length-delimited), bounded by [`MAX_REWRITE_BODY`].
@@ -375,5 +393,17 @@ mod tests {
             buffered_body: vec![],
         };
         assert!(is_rewritable(&head_manifest));
+
+        let head_br = ResponseHead {
+            status: 200,
+            reason: "OK".into(),
+            headers: vec![
+                ("Content-Type".into(), "text/html".into()),
+                ("Content-Encoding".into(), "br".into()),
+            ],
+            buffered_body: vec![],
+        };
+        assert!(!is_rewritable(&head_br));
+        assert!(maybe_decompress_body(vec![1, 2, 3], &head_br).is_err());
     }
 }

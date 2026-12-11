@@ -49,19 +49,33 @@ pub struct UpdateMuseConfigPayload {
     pub proxy_url: Option<String>,
 }
 
+fn is_masked_ws_url(candidate: &str, current: &str) -> bool {
+    let trimmed = candidate.trim();
+    trimmed.ends_with("?[credentials masked]")
+        || (!current.is_empty() && trimmed == safe_ws_url(current))
+}
+
+fn has_ascii_scheme(url: &str, scheme: &str) -> bool {
+    url.get(..scheme.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
+}
+
 fn validate_muse_config_payload(payload: &UpdateMuseConfigPayload) -> Result<(), String> {
     if let Some(ref base) = payload.base_url {
         let trimmed = base.trim();
         if !trimmed.is_empty()
-            && !trimmed.starts_with("http://")
-            && !trimmed.starts_with("https://")
+            && !has_ascii_scheme(trimmed, "http://")
+            && !has_ascii_scheme(trimmed, "https://")
         {
             return Err("base_url must start with http:// or https://".to_string());
         }
     }
     if let Some(ref ws) = payload.ws_url {
         let trimmed = ws.trim();
-        if !trimmed.is_empty() && !trimmed.starts_with("ws://") && !trimmed.starts_with("wss://") {
+        if !trimmed.is_empty()
+            && !has_ascii_scheme(trimmed, "ws://")
+            && !has_ascii_scheme(trimmed, "wss://")
+        {
             return Err("ws_url must start with ws:// or wss://".to_string());
         }
     }
@@ -210,7 +224,8 @@ fn apply_muse_payload(conf: &mut Config, payload: UpdateMuseConfigPayload) {
     } = payload;
 
     update_non_empty_string(&mut conf.museai_base_url, base_url);
-    update_non_empty_string(&mut conf.museai_ws_url, ws_url);
+    let effective_ws_url = ws_url.filter(|u| !is_masked_ws_url(u, &conf.museai_ws_url));
+    update_non_empty_string(&mut conf.museai_ws_url, effective_ws_url);
     update_muse_vm_id(conf, vm_id);
     update_non_empty_string(&mut conf.museai_access_token, access_token);
     update_non_empty_string(&mut conf.museai_notary_token, notary_token);
@@ -285,10 +300,14 @@ pub fn handle_update_muse_config(
         return write_error(client, 400, "Bad Request", &msg);
     }
 
+    let ws_url_changed = payload
+        .ws_url
+        .as_deref()
+        .is_some_and(|u| !u.trim().is_empty() && !u.trim().ends_with("?[credentials masked]"));
     let touched_default_creds = payload.cookie.is_some()
         || payload.access_token.is_some()
         || payload.notary_token.is_some()
-        || payload.ws_url.is_some()
+        || ws_url_changed
         || payload.vm_id.is_some();
 
     {
@@ -412,4 +431,28 @@ pub fn handle_muse_manual_cleanup(
     )?;
     client.write_all(&resp_bytes)?;
     client.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{apply_muse_payload, UpdateMuseConfigPayload};
+    use crate::config::Config;
+
+    #[test]
+    fn masked_ws_url_submission_preserves_existing_ws_credentials() {
+        let mut conf = Config {
+            museai_ws_url: "wss://vm.metaaivm.com/socket?auth_token=secret123".to_string(),
+            ..Config::default()
+        };
+        let payload: UpdateMuseConfigPayload = serde_json::from_str(
+            r#"{"ws_url":"wss://vm.metaaivm.com/socket?[credentials masked]","max_concurrent_per_account":4}"#,
+        )
+        .expect("valid payload");
+        apply_muse_payload(&mut conf, payload);
+        assert_eq!(
+            conf.museai_ws_url,
+            "wss://vm.metaaivm.com/socket?auth_token=secret123"
+        );
+        assert_eq!(conf.museai_max_concurrent_per_account, 4);
+    }
 }

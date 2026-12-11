@@ -352,13 +352,23 @@ pub fn handle_update_module_config(
     apply_builtin_module_config_updates(store, &resolved_id, &payload.config);
 
     if let Some(enabled) = toggled_enabled {
-        if store
-            .storage
-            .set_module_enabled(&resolved_id, enabled)
-            .is_err()
-        {
+        if let Err(err) = store.storage.set_module_enabled(&resolved_id, enabled) {
             if let Some(manifest) = personal_manifest {
-                let _ = store.storage.save_module_with_status(&manifest, enabled);
+                if let Err(save_err) = store.storage.save_module_with_status(&manifest, enabled) {
+                    return write_error(
+                        client,
+                        500,
+                        "Internal Error",
+                        &format!("Failed to persist module state to SQLite: {save_err}"),
+                    );
+                }
+            } else if !matches!(err, crate::storage::StorageError::NotFound(_)) {
+                return write_error(
+                    client,
+                    500,
+                    "Internal Error",
+                    &format!("Failed to persist module state to SQLite: {err}"),
+                );
             }
         }
     }

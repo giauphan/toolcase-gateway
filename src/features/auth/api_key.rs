@@ -91,7 +91,7 @@ pub fn is_protected_api_route(clean_path: &str) -> bool {
         || has_prefix_segment(clean_path, "/jev-ai")
         || has_prefix_segment(clean_path, "/api/v1/videos")
         || has_prefix_segment(clean_path, "/video/v1")
-        || clean_path.starts_with("/custom/")
+        || has_prefix_segment(clean_path, "/custom")
 }
 
 fn is_personal_module_api_route(request: &Request, store: &ConfigStore, clean_path: &str) -> bool {
@@ -183,6 +183,8 @@ mod tests {
         assert!(is_protected_api_route("/mcp"));
         assert!(is_protected_api_route("/mcp/sse"));
         assert!(is_protected_api_route("/sse"));
+        assert!(is_protected_api_route("/custom"));
+        assert!(is_protected_api_route("/custom/my-mod/v1/chat"));
         assert!(!is_protected_api_route("/dashboard"));
         assert!(!is_protected_api_route("/omniroute/dashboard"));
         assert!(!is_protected_api_route("/login"));

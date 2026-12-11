@@ -2081,7 +2081,11 @@
 
   function populateMuseConfigForm(config, muse, approval) {
     setValue(cfgMuseBase, muse.base_url || config.museai_base_url || "https://muse.ai");
-    setValue(cfgMuseWs, muse.ws_url || config.museai_ws_url || "");
+    const wsVal = muse.ws_url || config.museai_ws_url || "";
+    setValue(cfgMuseWs, wsVal);
+    if (cfgMuseWs) {
+      cfgMuseWs.dataset.maskedWsUrl = wsVal.endsWith("?[credentials masked]") ? wsVal : "";
+    }
     setValue(cfgMuseVmid, muse.vm_id || config.museai_vm_id || "");
     setMaskedHint(hintToken, muse.masked_access_token);
     setMaskedHint(hintNotary, muse.masked_notary_token);
@@ -2308,9 +2312,15 @@
         return numeric;
       }
 
+      const rawWsUrl = cfgMuseWs ? cfgMuseWs.value.trim() : "";
+      const maskedWsUrl = cfgMuseWs?.dataset?.maskedWsUrl || "";
+      const wsUrlToSend = !cfgMuseWs || (maskedWsUrl && rawWsUrl === maskedWsUrl) || rawWsUrl.endsWith("?[credentials masked]")
+        ? undefined
+        : rawWsUrl;
+
       const payload = {
         base_url: cfgMuseBase ? cfgMuseBase.value.trim() : undefined,
-        ws_url: cfgMuseWs ? cfgMuseWs.value.trim() : undefined,
+        ws_url: wsUrlToSend,
         vm_id: cfgMuseVmid ? cfgMuseVmid.value.trim() : undefined,
         access_token: cfgMuseToken?.value || undefined,
         notary_token: cfgMuseNotary?.value || undefined,
@@ -2428,7 +2438,10 @@
             configFields.forEach(function(item) {
               if (!item || item.masked) return;
               if (item.key === "base_url") setValue(cfgMuseBase, item.value || "");
-              if (item.key === "ws_url") setValue(cfgMuseWs, item.value || "");
+              if (item.key === "ws_url") {
+                setValue(cfgMuseWs, item.value || "");
+                if (cfgMuseWs) cfgMuseWs.dataset.maskedWsUrl = "";
+              }
               if (item.key === "vm_id") setValue(cfgMuseVmid, item.value || "");
             });
           } else if (museHarAccountLabel) {
