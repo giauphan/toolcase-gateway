@@ -358,10 +358,9 @@ pub(crate) fn parse_plain_cookie_text(text: &str) -> Option<String> {
         }
     } else {
         let clean = text.trim();
-        let clean = if clean.len() >= 7 && clean[..7].eq_ignore_ascii_case("cookie:") {
-            clean[7..].trim()
-        } else {
-            clean
+        let clean = match clean.get(..7) {
+            Some(prefix) if prefix.eq_ignore_ascii_case("cookie:") => clean[7..].trim(),
+            _ => clean,
         };
         for part in clean.split(';') {
             let part = part.trim();
@@ -378,5 +377,22 @@ pub(crate) fn parse_plain_cookie_text(text: &str) -> Option<String> {
         None
     } else {
         Some(pairs.join("; "))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_plain_cookie_text;
+
+    #[test]
+    fn cookie_prefix_check_handles_utf8_boundaries_safely() {
+        assert_eq!(
+            parse_plain_cookie_text("aaaaaaé=x"),
+            Some("aaaaaaé=x".to_string())
+        );
+        assert_eq!(
+            parse_plain_cookie_text("cookie: sid=abc; theme=dark"),
+            Some("sid=abc; theme=dark".to_string())
+        );
     }
 }

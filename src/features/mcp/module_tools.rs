@@ -303,6 +303,7 @@ fn execute_personal_tool(
         let prompt_str = params.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
         let messages = params
             .get("messages")
+            .filter(|v| v.as_array().is_some_and(|arr| !arr.is_empty()))
             .cloned()
             .unwrap_or_else(|| json!([{"role": "user", "content": prompt_str}]));
         (

@@ -274,18 +274,19 @@ pub fn handle_save_provider_settings(
     client.flush()
 }
 
-fn is_jev_api_keys_env_line(line: &str) -> bool {
+fn parse_jev_api_keys_env_line(line: &str) -> Option<bool> {
     let trimmed = line.trim_start();
     if trimmed.starts_with('#') {
-        return false;
+        return None;
     }
-    let after_export = match trimmed.strip_prefix("export") {
-        Some(rest) if rest.starts_with(char::is_whitespace) => rest.trim_start(),
-        _ => trimmed,
+    let (had_export, after_export) = match trimmed.strip_prefix("export") {
+        Some(rest) if rest.starts_with(char::is_whitespace) => (true, rest.trim_start()),
+        _ => (false, trimmed),
     };
     after_export
         .split_once('=')
         .is_some_and(|(k, _)| k.trim() == "GW_JEV_API_KEYS")
+        .then_some(had_export)
 }
 
 pub fn persist_jev_keys(path: &Path, keys: &[String]) -> io::Result<()> {
@@ -323,9 +324,13 @@ pub fn persist_jev_keys(path: &Path, keys: &[String]) -> io::Result<()> {
     let mut updated_lines = Vec::with_capacity(lines.len() + 1);
 
     for line in lines {
-        if is_jev_api_keys_env_line(&line) {
+        if let Some(had_export) = parse_jev_api_keys_env_line(&line) {
             if !replaced {
-                updated_lines.push(new_line.clone());
+                if had_export {
+                    updated_lines.push(format!("export {new_line}"));
+                } else {
+                    updated_lines.push(new_line.clone());
+                }
                 replaced = true;
             }
         } else {

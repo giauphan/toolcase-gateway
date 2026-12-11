@@ -48,13 +48,16 @@ pub(super) fn find_valid_session(
         .find_map(|token| auth.validate_session(token))
 }
 
-/// Revokes all `gw_session` cookies carried on the request so no secondary cookie survives logout.
+/// Revokes all unique `gw_session` cookies carried on the request so no secondary cookie survives logout.
 pub(super) fn revoke_all_request_sessions(
     auth: &UiAuthState,
     headers: &[(String, String)],
 ) -> Result<(), String> {
+    let mut seen = std::collections::HashSet::new();
     for token in extract_session_tokens(headers) {
-        auth.revoke_session(token)?;
+        if seen.insert(token) {
+            auth.revoke_session(token)?;
+        }
     }
     Ok(())
 }

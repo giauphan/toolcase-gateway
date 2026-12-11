@@ -18,13 +18,18 @@ fn write_json(client: &mut TcpStream, value: &serde_json::Value) -> io::Result<(
     client.flush()
 }
 
+fn has_ascii_scheme(url: &str, scheme: &str) -> bool {
+    url.get(..scheme.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
+}
+
 fn validate_account_endpoints(acc: &MuseAccount) -> Result<(), String> {
-    if !acc.base_url.starts_with("http://") && !acc.base_url.starts_with("https://") {
+    if !has_ascii_scheme(&acc.base_url, "http://") && !has_ascii_scheme(&acc.base_url, "https://") {
         return Err("base_url must start with http:// or https://".to_string());
     }
     if !acc.ws_url.is_empty()
-        && !acc.ws_url.starts_with("ws://")
-        && !acc.ws_url.starts_with("wss://")
+        && !has_ascii_scheme(&acc.ws_url, "ws://")
+        && !has_ascii_scheme(&acc.ws_url, "wss://")
     {
         return Err("ws_url must start with ws:// or wss://".to_string());
     }

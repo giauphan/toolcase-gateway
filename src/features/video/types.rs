@@ -64,10 +64,14 @@ fn validate_optional_port(port_str: &str) -> bool {
 }
 
 fn secure_url_host(url_str: &str) -> Option<String> {
-    if url_str.len() < 9 || !url_str[..8].eq_ignore_ascii_case("https://") {
+    let prefix = url_str.get(..8)?;
+    if !prefix.eq_ignore_ascii_case("https://") {
         return None;
     }
     let rest = &url_str[8..];
+    if rest.is_empty() {
+        return None;
+    }
     let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
     if authority.is_empty() || authority.contains('@') {
         return None;
@@ -123,11 +127,13 @@ fn is_valid_public_hostname(host: &str) -> bool {
             return false;
         }
     }
-    // If the final TLD label is all digits, treat it as a malformed/numeric IPv4 form (e.g. 127.1 or octal/hex IP).
-    !host
-        .rsplit('.')
-        .next()
-        .is_some_and(|tld| tld.bytes().all(|b| b.is_ascii_digit()))
+    // If the final TLD label is all digits or hex (0x...), treat it as a numeric IPv4 form.
+    !host.rsplit('.').next().is_some_and(|tld| {
+        tld.bytes().all(|b| b.is_ascii_digit())
+            || tld
+                .strip_prefix("0x")
+                .is_some_and(|hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+    })
 }
 
 fn is_public_ip(ip: IpAddr) -> bool {
@@ -216,7 +222,9 @@ mod tests {
         assert!(!validate_secure_url("https://100.64.0.1/a.png"));
         assert!(!validate_secure_url("https://0.1.2.3/a.png"));
         assert!(!validate_secure_url("https://127.1/a.png"));
+        assert!(!validate_secure_url("https://127.0.0.0x1/a.png"));
         assert!(!validate_secure_url("https://2130706433/a.png"));
+        assert!(!validate_secure_url("https:/é/a.png"));
         assert!(validate_secure_url("https://cdn.example.com/frame.png"));
         assert!(validate_secure_url(
             "https://cdn.example.com:8443/frame.png?token=1"

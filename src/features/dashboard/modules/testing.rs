@@ -330,9 +330,18 @@ fn probe_builtin_module(
             let conf = store.snapshot();
             let pool = store.jev_pool();
             let direct_count = pool.len().max(conf.jev_api_keys.len());
-            let or_count = pool.openrouter_len()
-                + usize::from(!conf.jev_openrouter_api_key.trim().is_empty())
-                + usize::from(!conf.jev_openrouter_cookie.trim().is_empty());
+            let or_accounts = pool.openrouter_accounts();
+            let cfg_or_key = conf.jev_openrouter_api_key.trim();
+            let cfg_or_cookie = conf.jev_openrouter_cookie.trim();
+            let extra_or_key = usize::from(
+                !cfg_or_key.is_empty() && !or_accounts.iter().any(|a| a.credential() == cfg_or_key),
+            );
+            let extra_or_cookie = usize::from(
+                !cfg_or_cookie.is_empty()
+                    && cfg_or_cookie != cfg_or_key
+                    && !or_accounts.iter().any(|a| a.credential() == cfg_or_cookie),
+            );
+            let or_count = or_accounts.len() + extra_or_key + extra_or_cookie;
             let has_keys = direct_count > 0 || or_count > 0;
             let text = if has_keys {
                 format!(

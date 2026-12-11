@@ -395,8 +395,9 @@ fn handle_empty_body_forward(
     let status = head.status;
     write!(client, "HTTP/1.1 {status} {}\r\n", head.reason)?;
     for (name, val) in &head.headers {
-        if (!preserve_content_length && name.eq_ignore_ascii_case("content-length"))
-            || name.eq_ignore_ascii_case("content-encoding")
+        if (!preserve_content_length
+            && (name.eq_ignore_ascii_case("content-length")
+                || name.eq_ignore_ascii_case("content-encoding")))
             || name.eq_ignore_ascii_case("transfer-encoding")
             || (allowed_scope.is_some() && name.eq_ignore_ascii_case("service-worker-allowed"))
             || crate::http::HOP_BY_HOP
