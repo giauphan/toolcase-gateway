@@ -473,6 +473,63 @@ class TestMuseVmCron(unittest.TestCase):
             "https://custom.example.com",
         )
 
+    def test_sync_gateway_pool_skips_unauthenticated_dashboard_posts_without_401_warning(self) -> None:
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import io
+        import threading
+        from contextlib import redirect_stderr
+
+        seen_paths: list[str] = []
+
+        class AuthEnabledHandler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                seen_paths.append(f"GET {self.path}")
+                payload = json.dumps({"auth_enabled": True, "authenticated": False}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def do_POST(self) -> None:  # noqa: N802
+                seen_paths.append(f"POST {self.path}")
+                self.send_response(401)
+                self.end_headers()
+
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+        srv = HTTPServer(("127.0.0.1", 0), AuthEnabledHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            port = srv.server_address[1]
+            accounts = [{"id": "acc-1", "label": "a1@example.com", "enabled": True}]
+            results = [
+                cron.AccountCheckResult(
+                    account_id="acc-1",
+                    label="a1@example.com",
+                    active=False,
+                    reason="inactive",
+                )
+            ]
+            stderr_buf = io.StringIO()
+            with redirect_stderr(stderr_buf):
+                synced, auto_disabled = cron._sync_gateway_pool(
+                    f"http://127.0.0.1:{port}",
+                    {},
+                    accounts,
+                    results,
+                    set(),
+                )
+            self.assertFalse(synced)
+            self.assertEqual(auto_disabled, set())
+            self.assertEqual(seen_paths, ["GET /api/v1/auth/status"])
+            self.assertEqual(stderr_buf.getvalue(), "")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

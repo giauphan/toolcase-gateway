@@ -162,6 +162,22 @@ class GatewayApiClient:
         if self.password:
             self.post_json("/api/v1/auth/login", {"username": self.username, "password": self.password})
 
+    def get_json(self, path: str) -> dict[str, Any]:
+        req = urllib.request.Request(
+            f"{self.base_url}{path}",
+            headers={"Accept": "application/json"},
+            method="GET",
+        )
+        with self.opener.open(req, timeout=15.0) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def auth_required(self) -> bool:
+        try:
+            status = self.get_json("/api/v1/auth/status")
+            return bool(status.get("auth_enabled"))
+        except Exception:
+            return False
+
     def post_json(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         body = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(
@@ -183,11 +199,13 @@ def _sync_gateway_pool(
 ) -> tuple[bool, set[str]]:
     next_auto_disabled = set(auto_disabled_ids)
     try:
-        client = GatewayApiClient(
-            gateway_url,
-            env.get("GW_UI_USERNAME", "admin"),
-            env.get("GW_UI_PASSWORD", ""),
-        )
+        username = (env.get("GW_UI_USERNAME") or os.environ.get("GW_UI_USERNAME") or "admin").strip()
+        password = (env.get("GW_UI_PASSWORD") or os.environ.get("GW_UI_PASSWORD") or "").strip()
+        client = GatewayApiClient(gateway_url, username, password)
+        if not password and client.auth_required():
+            # Dashboard UI auth is enabled and no UI password is configured in .env/env;
+            # skip unauthenticated dashboard POSTs cleanly and let disk/.env sync handle state.
+            return False, next_auto_disabled
         client.login()
         for acc, res in zip(accounts, results):
             is_enabled_in_cfg = acc.get("enabled", True) is not False
