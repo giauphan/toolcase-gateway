@@ -46,6 +46,14 @@ impl ApiKeyGuard {
         !self.keys.is_empty()
     }
 
+    /// Returns `true` when `GW_API_KEY` / `GW_API_KEYS` is enabled and `headers` present a valid key.
+    pub fn has_valid_api_key_header(&self, headers: &[(String, String)]) -> bool {
+        if !self.is_enabled() {
+            return false;
+        }
+        extract_api_key_candidate(headers).is_some_and(|cand| self.verify_candidate(cand))
+    }
+
     pub fn verify_candidate(&self, candidate: &str) -> bool {
         let trimmed = candidate.trim();
         if trimmed.is_empty() {

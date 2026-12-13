@@ -15,7 +15,7 @@ pub use templates::*;
 use crate::config::{Config, ConfigStore};
 use crate::http::{read_request_with_admission, write_error, write_rate_limited};
 use crate::omniroute::handle_omniroute_proxy;
-use crate::runtime::rate_limit::{classify_route, extract_client_ip, RateLimitDecision};
+use crate::runtime::rate_limit::RateLimitDecision;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::time::Duration;
@@ -120,14 +120,26 @@ pub fn route_request(mut client: TcpStream, store: &ConfigStore) -> io::Result<(
         .next()
         .unwrap_or("")
         .trim_end_matches('/');
-    let tier = classify_route(&request.method, clean_path);
+    let has_valid_api_key = store
+        .api_key_guard()
+        .has_valid_api_key_header(&request.headers);
+    let tier = crate::runtime::rate_limit::classify_route_with_auth(
+        &request.method,
+        clean_path,
+        has_valid_api_key,
+    );
     let trust_proxy = store.snapshot().ui_trust_proxy_headers;
-    let client_ip = extract_client_ip(peer_addr, &request.headers, trust_proxy);
+    let rate_limit_key = crate::runtime::rate_limit::extract_scoped_rate_limit_key(
+        peer_addr,
+        &request.headers,
+        trust_proxy,
+        has_valid_api_key,
+    );
     if let RateLimitDecision::Limited {
         limit,
         retry_after_secs,
         scope,
-    } = store.rate_limiter().check(&client_ip, tier)
+    } = store.rate_limiter().check(&rate_limit_key, tier)
     {
         write_rate_limited(&mut client, limit, retry_after_secs, scope)?;
         client.flush()?;

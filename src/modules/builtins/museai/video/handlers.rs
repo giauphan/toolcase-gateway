@@ -225,6 +225,16 @@ fn handle_create_video_internal(
                             serde_json::Value::String(v_url.to_string());
                     }
                 }
+                if let Some(t_url) = result_json
+                    .get("thumbnail_url")
+                    .and_then(|u| u.as_str())
+                    .map(str::to_string)
+                {
+                    if t_url.starts_with('/') {
+                        result_json["full_thumbnail_url"] =
+                            serde_json::Value::String(format!("{scheme}://{host_str}{t_url}"));
+                    }
+                }
             }
             let response_str = serde_json::to_string(&result_json)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -385,12 +395,25 @@ fn handle_get_video_with_host(
                 "revisions": record.revisions,
                 "last_activity_at": record.last_activity_at,
             });
+            if status == "completed" || status == "artifact_reported" {
+                super::response::enrich_video_json_with_telegram_metadata(&record, &mut response);
+            }
             if let Some(host_str) = host {
                 if video_url.starts_with('/') {
                     let full = format!("{scheme}://{host_str}{video_url}");
                     response["full_video_url"] = serde_json::Value::String(full);
                 } else if !video_url.is_empty() {
                     response["full_video_url"] = serde_json::Value::String(video_url.to_string());
+                }
+                if let Some(t_url) = response
+                    .get("thumbnail_url")
+                    .and_then(|u| u.as_str())
+                    .map(str::to_string)
+                {
+                    if t_url.starts_with('/') {
+                        response["full_thumbnail_url"] =
+                            serde_json::Value::String(format!("{scheme}://{host_str}{t_url}"));
+                    }
                 }
             }
             if let Some(ref err) = error_msg {
@@ -429,6 +452,7 @@ pub fn handle_get_video_content(
     let is_download = clean_req_path.ends_with("/download");
     let is_head = request.method.eq_ignore_ascii_case("head");
 
+    let _ = client.set_write_timeout(Some(std::time::Duration::from_secs(300)));
     if let Ok(path) = crate::providers::museai::video::media::checked_video_media_path(job_id) {
         if path.is_file() {
             let range_header = crate::http::header_value(&request.headers, "range");
@@ -487,4 +511,41 @@ fn write_video_job_lookup_error(client: &mut TcpStream, e: io::Error) -> io::Res
         }
         _ => crate::http::write_error(client, 500, "Internal Server Error", &e.to_string()),
     }
+}
+
+/// Serves or lazily extracts a Telegram-ready JPEG thumbnail (`<= 320px`, `< 200 KB`) for `job_id`.
+pub fn handle_get_video_thumbnail(
+    client: &mut TcpStream,
+    job_id: &str,
+    request: &crate::http::Request,
+) -> io::Result<()> {
+    if !crate::providers::museai::lifecycle::is_valid_job_id(job_id) {
+        return crate::http::write_error(client, 400, "Bad Request", "Invalid job id");
+    }
+    let _ = client.set_write_timeout(Some(std::time::Duration::from_secs(60)));
+    let video_path = crate::providers::museai::video::media::checked_video_media_path(job_id)?;
+    if !video_path.is_file() {
+        return crate::http::write_error(
+            client,
+            404,
+            "Not Found",
+            "Local video file not available for thumbnail extraction",
+        );
+    }
+    let thumb_path = video_path.with_extension("thumb.jpg");
+    let ready_thumb = crate::providers::museai::video::ffmpeg::ensure_video_thumbnail_jpeg(
+        &video_path,
+        &thumb_path,
+    )?;
+    let is_head = request.method.eq_ignore_ascii_case("head");
+    let range_header = crate::http::header_value(&request.headers, "range");
+    let disposition = format!("inline; filename=\"{job_id}-thumb.jpg\"");
+    crate::providers::museai::media::stream_media_file(
+        client,
+        &ready_thumb,
+        "image/jpeg",
+        &disposition,
+        range_header,
+        is_head,
+    )
 }

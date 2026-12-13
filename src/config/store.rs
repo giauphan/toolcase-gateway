@@ -35,6 +35,7 @@ pub struct ConfigStore {
     pub jev_pool: Arc<crate::providers::jev::accounts::JevAccountPool>,
     pub muse_pool: Arc<crate::providers::museai::accounts::MuseAccountPool>,
     pub muse_queue: Arc<crate::providers::museai::queue::MuseJobQueue>,
+    pub muse_image_queue: Arc<crate::providers::museai::queue::MuseJobQueue>,
     muse_sync_lock: Arc<Mutex<()>>,
     pending_muse_removals: Arc<Mutex<HashMap<String, u64>>>,
     next_removal_gen: Arc<AtomicU64>,
@@ -139,6 +140,12 @@ impl ConfigStore {
                 config.museai_max_queue_depth,
             ),
         );
+        let muse_image_queue = Arc::new(
+            crate::providers::museai::queue::MuseJobQueue::new_recoverable(
+                config.museai_queue_workers,
+                config.museai_max_queue_depth,
+            ),
+        );
         let state_dir = crate::gateway::installer::get_state_dir();
         let reg = build_module_registry(storage.as_ref(), &state_dir, persistent.as_ref());
 
@@ -149,6 +156,7 @@ impl ConfigStore {
             jev_pool: pool,
             muse_pool,
             muse_queue,
+            muse_image_queue,
             muse_sync_lock: Arc::new(Mutex::new(())),
             pending_muse_removals: Arc::new(Mutex::new(HashMap::new())),
             next_removal_gen: Arc::new(AtomicU64::new(1)),
@@ -259,6 +267,10 @@ impl ConfigStore {
 
     pub fn muse_queue(&self) -> Arc<crate::providers::museai::queue::MuseJobQueue> {
         self.muse_queue.clone()
+    }
+
+    pub fn muse_image_queue(&self) -> Arc<crate::providers::museai::queue::MuseJobQueue> {
+        self.muse_image_queue.clone()
     }
 
     pub fn add_muse_accounts(
@@ -409,6 +421,8 @@ impl ConfigStore {
                 conf.museai_pool_wait_timeout_secs,
             );
             self.muse_queue
+                .update_limits(conf.museai_queue_workers, conf.museai_max_queue_depth);
+            self.muse_image_queue
                 .update_limits(conf.museai_queue_workers, conf.museai_max_queue_depth);
         }
         let stored: Vec<crate::storage::StoredAccount> = accounts

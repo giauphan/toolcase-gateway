@@ -452,8 +452,16 @@ where
                 continue;
             }
             let media_path = crate::providers::museai::video::video_media_path(&current.job_id);
+            let thumb_path = media_path.with_extension("thumb.jpg");
+            let vmeta_path = media_path.with_extension("vmeta.json");
             if media_path.is_file() {
                 let _ = fs::remove_file(media_path);
+            }
+            if thumb_path.is_file() {
+                let _ = fs::remove_file(thumb_path);
+            }
+            if vmeta_path.is_file() {
+                let _ = fs::remove_file(vmeta_path);
             }
             cleanup_multiscene_artifacts(&current.job_id);
             if fs::remove_file(&path).is_ok() {

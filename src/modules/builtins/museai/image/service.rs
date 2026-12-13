@@ -38,6 +38,59 @@ fn create_init_job_record(req: &ValidatedImageRequest) -> ImageJobRecord {
     }
 }
 
+const MAX_REMOTE_IMAGE_BYTES: u64 = 25 * 1024 * 1024;
+
+fn download_remote_image_bytes(raw_url: &str, proxy: Option<&str>) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let agent = crate::providers::museai::transport::ureq_agent_for_proxy_with_timeout(
+        raw_url,
+        proxy,
+        std::time::Duration::from_secs(45),
+    )
+    .ok()?;
+    let resp = agent.get(raw_url).call().ok()?;
+    let mut reader = resp.into_body().into_reader().take(MAX_REMOTE_IMAGE_BYTES);
+    let mut buf = Vec::new();
+    if reader.read_to_end(&mut buf).is_err() || buf.is_empty() {
+        return None;
+    }
+    crate::providers::museai::video::sniff_image_magic_mime(&buf)?;
+    Some(buf)
+}
+
+fn try_cache_remote_image(raw_url: &str, job_id: &str, config: &Config) -> bool {
+    if !raw_url.starts_with("https://") || !super::url::is_supported_image_url(raw_url) {
+        return false;
+    }
+    let direct_first = !std::env::var("GW_MUSEAI_MEDIA_BYPASS_PROXY")
+        .ok()
+        .is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "no" | "off"
+            )
+        });
+    let mut media_cfg = config.clone();
+    let static_ok = crate::providers::museai::chat::apply_static_media_proxy(
+        &mut media_cfg,
+        ArtifactWait::Image,
+    )
+    .is_ok();
+    let proxy = (static_ok && !media_cfg.museai_proxy_url.trim().is_empty())
+        .then_some(media_cfg.museai_proxy_url.as_str());
+    let bytes = if proxy.is_some() && direct_first {
+        download_remote_image_bytes(raw_url, None)
+            .or_else(|| download_remote_image_bytes(raw_url, proxy))
+    } else {
+        download_remote_image_bytes(raw_url, proxy)
+    };
+    let Some(bytes) = bytes else {
+        return false;
+    };
+    let ext = crate::providers::museai::video::sniff_image_magic_ext(&bytes).unwrap_or("png");
+    super::media::save_image_media(job_id, &bytes, ext).is_ok()
+}
+
 fn validate_existing_image_params_match(
     req: &ValidatedImageRequest,
     existing: &ImageJobRecord,
@@ -294,6 +347,17 @@ where
             };
             let err_msg = e.to_string();
             let _ = update_image_job(&req.allocated_job_id, status, None, Some(&err_msg));
+            crate::providers::museai::webhook::dispatch_webhook_async(
+                req.webhook.as_ref(),
+                "image.failed",
+                &req.allocated_job_id,
+                serde_json::json!({
+                    "id": req.allocated_job_id,
+                    "object": "image.generation",
+                    "status": status,
+                    "error": err_msg
+                }),
+            );
             return Err(e);
         }
     };
@@ -345,11 +409,25 @@ where
             thread_id.as_deref(),
             Some(failure_message),
         );
+        crate::providers::museai::webhook::dispatch_webhook_async(
+            req.webhook.as_ref(),
+            "image.failed",
+            &req.allocated_job_id,
+            serde_json::json!({
+                "id": req.allocated_job_id,
+                "object": "image.generation",
+                "status": "failed",
+                "error": failure_message
+            }),
+        );
         return Err(io::Error::new(io::ErrorKind::Unsupported, failure_message));
     }
 
     let is_vm = crate::providers::museai::media::is_vm_media_url(&raw_image_url);
-    let (image_url, media_validated) = if is_vm {
+    let cached_remote = !is_vm
+        && (super::media::has_image_media(&req.allocated_job_id)
+            || try_cache_remote_image(&raw_image_url, &req.allocated_job_id, config));
+    let (image_url, media_validated) = if is_vm || cached_remote {
         let content_url = format!("/muse-ai/v1/images/{}/content", req.allocated_job_id);
         let validated = super::media::has_image_media(&req.allocated_job_id);
         (content_url, validated)
@@ -385,7 +463,14 @@ where
         error: None,
     });
 
-    Ok(image_job_response(&record))
+    let out = image_job_response(&record);
+    crate::providers::museai::webhook::dispatch_webhook_async(
+        req.webhook.as_ref(),
+        "image.completed",
+        &req.allocated_job_id,
+        out.clone(),
+    );
+    Ok(out)
 }
 
 pub fn image_job_response(record: &ImageJobRecord) -> serde_json::Value {
@@ -448,6 +533,20 @@ pub fn image_job_response(record: &ImageJobRecord) -> serde_json::Value {
         "image_url": image_url,
         "data": data
     });
+    if status == "completed" {
+        if let Some(info) = super::media::probe_local_image_info(&record.job_id) {
+            response["mime_type"] = serde_json::Value::String(info.mime_type);
+            if let Some((w, h)) = info.dimensions {
+                response["width"] = serde_json::Value::from(w);
+                response["height"] = serde_json::Value::from(h);
+            }
+            response["file_size_bytes"] = serde_json::Value::from(info.file_size_bytes);
+            response["jpeg_url"] = serde_json::Value::String(format!(
+                "/muse-ai/v1/images/{}/content?format=jpg",
+                record.job_id
+            ));
+        }
+    }
     if let Some(err) = error_msg {
         response["error"] = serde_json::Value::String(err);
     }

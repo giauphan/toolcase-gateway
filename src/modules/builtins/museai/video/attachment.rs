@@ -324,13 +324,120 @@ fn is_secure_host(host: &str) -> bool {
     }
 }
 
+pub(crate) fn is_secure_external_host(host: &str) -> bool {
+    is_secure_host(host)
+}
+
+/// Sniffs common raster image magic bytes (`PNG`, `JPEG`, `WEBP`, `GIF`) so extensionless
+/// CDN / Telegram file downloads are verified by actual binary headers rather than URL suffixes.
+pub fn sniff_image_magic_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
+        return Some("image/png");
+    }
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return Some("image/jpeg");
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
+        return Some("image/gif");
+    }
+    None
+}
+
+pub fn sniff_image_magic_ext(bytes: &[u8]) -> Option<&'static str> {
+    match sniff_image_magic_mime(bytes)? {
+        "image/png" => Some("png"),
+        "image/jpeg" => Some("jpg"),
+        "image/webp" => Some("webp"),
+        "image/gif" => Some("gif"),
+        _ => None,
+    }
+}
+
+fn redact_telegram_bot_segment(path_part: &str) -> String {
+    let mut out = String::with_capacity(path_part.len());
+    for (idx, seg) in path_part.split('/').enumerate() {
+        if idx > 0 {
+            out.push('/');
+        }
+        let lower = seg.to_ascii_lowercase();
+        if let Some(after_bot) = lower.strip_prefix("bot") {
+            if let Some((digits, secret)) = after_bot.split_once(':') {
+                if !digits.is_empty()
+                    && digits.chars().all(|c| c.is_ascii_digit())
+                    && !secret.is_empty()
+                {
+                    out.push_str("bot[REDACTED]");
+                    continue;
+                }
+            }
+        }
+        out.push_str(seg);
+    }
+    out
+}
+
+fn redact_query_secrets(query: &str) -> String {
+    const SECRET_KEYS: [&str; 8] = [
+        "token",
+        "api_key",
+        "apikey",
+        "access_token",
+        "secret",
+        "sig",
+        "signature",
+        "x-amz-signature",
+    ];
+    query
+        .split('&')
+        .map(|pair| {
+            if let Some((k, _)) = pair.split_once('=') {
+                if SECRET_KEYS.iter().any(|sk| k.eq_ignore_ascii_case(sk)) {
+                    return format!("{k}=[REDACTED]");
+                }
+            }
+            pair.to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+/// Redacts embedded Telegram Bot API tokens (`/file/bot<id>:<secret>/...`) and presigned query
+/// secrets before persisting attachment URLs to disk, logs, prompts, or status JSON responses.
+pub fn redact_sensitive_attachment_url(raw: &str) -> String {
+    let (before_frag, frag_opt) = match raw.split_once('#') {
+        Some((b, f)) => (b, Some(f)),
+        None => (raw, None),
+    };
+    let mut cleaned = match before_frag.split_once('?') {
+        Some((base, q)) => format!(
+            "{}?{}",
+            redact_telegram_bot_segment(base),
+            redact_query_secrets(q)
+        ),
+        None => redact_telegram_bot_segment(before_frag),
+    };
+    if let Some(frag) = frag_opt {
+        cleaned.push('#');
+        cleaned.push_str(frag);
+    }
+    cleaned
+}
+
 fn has_image_extension_or_trusted_host(url_str: &str, host: &str) -> bool {
-    const TRUSTED_DOMAINS: [&str; 6] = [
+    const TRUSTED_DOMAINS: [&str; 11] = [
+        "api.telegram.org",
         "images.unsplash.com",
         "cdn.midjourney.com",
         "muse.ai",
         "oaidalleapiprodscus.blob.core.windows.net",
+        "fbcdn.net",
         "xx.fbcdn.net",
+        "fbsbx.com",
+        "cdninstagram.com",
+        "googleusercontent.com",
         "cdn.meta.com",
     ];
 

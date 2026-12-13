@@ -174,3 +174,61 @@ pub struct RateLimitStats {
     pub tracked_clients: usize,
     pub total_rejected: u64,
 }
+
+fn is_muse_readonly_status_or_media_path(clean_path: &str) -> bool {
+    clean_path.starts_with("/muse-ai/v1/videos/")
+        || clean_path.starts_with("/muse-ai/v1/images/")
+        || clean_path.starts_with("/custom/muse-ai/v1/videos/")
+        || clean_path.starts_with("/custom/muse-ai/v1/images/")
+}
+
+/// Classifies an inbound HTTP request while allowing API-key-authenticated `tg-bot` workers
+/// to poll Muse video/image job status and download media without exhausting a shared IP bucket.
+pub fn classify_route_with_auth(
+    method: &str,
+    clean_path: &str,
+    has_valid_api_key: bool,
+) -> RateLimitTier {
+    if has_valid_api_key
+        && (method.eq_ignore_ascii_case("get") || method.eq_ignore_ascii_case("head"))
+        && is_muse_readonly_status_or_media_path(clean_path)
+    {
+        return RateLimitTier::Bypass;
+    }
+    classify_route(method, clean_path)
+}
+
+fn sanitize_end_user_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return None;
+    }
+    trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':'))
+        .then(|| trimmed.to_string())
+}
+
+/// Scopes rate-limiting buckets per Telegram/end-user (`tguser:<id>`) when the request comes from
+/// an API-key-authenticated bot (or loopback bot) supplying `X-Telegram-User-Id` / `X-End-User-Id`.
+pub fn extract_scoped_rate_limit_key(
+    peer: Option<SocketAddr>,
+    headers: &[(String, String)],
+    trust_proxy_headers: bool,
+    is_trusted_bot_caller: bool,
+) -> String {
+    let base_ip = extract_client_ip(peer, headers, trust_proxy_headers);
+    let peer_is_loopback = peer.is_some_and(|addr| addr.ip().is_loopback());
+    if is_trusted_bot_caller || peer_is_loopback {
+        for (k, v) in headers {
+            if k.eq_ignore_ascii_case("x-telegram-user-id")
+                || k.eq_ignore_ascii_case("x-end-user-id")
+            {
+                if let Some(uid) = sanitize_end_user_id(v) {
+                    return format!("tguser:{uid}");
+                }
+            }
+        }
+    }
+    base_ip
+}

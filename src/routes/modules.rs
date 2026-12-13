@@ -85,7 +85,8 @@ fn dispatch_builtin_muse(
     clean_path: &str,
 ) -> io::Result<Option<u16>> {
     let pool = store.muse_pool();
-    let queue = store.muse_queue();
+    let video_queue = store.muse_queue();
+    let image_queue = store.muse_image_queue();
     if let Some(code) = crate::routes::muse::dispatch_catalog_route(client, request, clean_path)? {
         return Ok(Some(code));
     }
@@ -103,7 +104,7 @@ fn dispatch_builtin_muse(
         request,
         config,
         Some(pool.clone()),
-        Some(queue.as_ref()),
+        Some(image_queue.as_ref()),
         clean_path,
     )? {
         return Ok(Some(code));
@@ -113,7 +114,7 @@ fn dispatch_builtin_muse(
         request,
         config,
         Some(pool),
-        Some(queue.as_ref()),
+        Some(video_queue.as_ref()),
         clean_path,
     )? {
         return Ok(Some(code));

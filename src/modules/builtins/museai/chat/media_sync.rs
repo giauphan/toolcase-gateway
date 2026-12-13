@@ -77,12 +77,12 @@ pub(super) fn cache_vm_media(
     stream_id: u64,
     job_id_hint: Option<&str>,
     is_image: bool,
-) {
+) -> io::Result<()> {
     if !crate::providers::museai::video::is_vm_media_url(raw_url) {
-        return;
+        return Ok(());
     }
     let Some(vm_path) = crate::providers::museai::media::extract_vm_media_path(raw_url) else {
-        return;
+        return Ok(());
     };
     let kind = if is_image { "image" } else { "video" };
     crate::runtime::logger::log_message(
@@ -101,15 +101,26 @@ pub(super) fn cache_vm_media(
     });
 
     if let Some(dest) = dest_path {
-        match crate::providers::museai::video::fetch_vm_media_to_file_over_noise(
+        let transfer = crate::providers::museai::video::fetch_vm_media_to_file_over_noise(
             socket, session, stream_id, &vm_path, &dest,
-        ) {
+        )
+        .or_else(|_| {
+            crate::providers::museai::video::fetch_vm_media_to_file_over_noise(
+                socket,
+                session,
+                stream_id + 100,
+                &vm_path,
+                &dest,
+            )
+        });
+        return match transfer {
             Ok(bytes_written) => {
                 crate::runtime::logger::log_message(
                     "INFO",
                     "museai_chat",
                     &format!("Streamed and cached {bytes_written} bytes of VM {kind} media"),
                 );
+                Ok(())
             }
             Err(e) => {
                 crate::runtime::logger::log_message(
@@ -117,9 +128,9 @@ pub(super) fn cache_vm_media(
                     "museai_chat",
                     &format!("Failed to stream VM {kind} media over Noise: {e}"),
                 );
+                Err(e)
             }
-        }
-        return;
+        };
     }
 
     match crate::providers::museai::video::fetch_vm_media_over_noise(
@@ -134,6 +145,7 @@ pub(super) fn cache_vm_media(
                     media_bytes.len()
                 ),
             );
+            Ok(())
         }
         Err(e) => {
             crate::runtime::logger::log_message(
@@ -141,6 +153,7 @@ pub(super) fn cache_vm_media(
                 "museai_chat",
                 &format!("Failed to fetch VM {kind} media over Noise: {e}"),
             );
+            Err(e)
         }
     }
 }

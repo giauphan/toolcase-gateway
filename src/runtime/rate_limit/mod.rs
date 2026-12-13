@@ -4,9 +4,10 @@ mod bucket;
 mod policy;
 
 pub use policy::{
-    classify_route, extract_client_ip, RateLimitConfig, RateLimitDecision, RateLimitStats,
-    RateLimitTier, DEFAULT_API_RATE_LIMIT_BURST, DEFAULT_API_RATE_LIMIT_RPM,
-    DEFAULT_GENERATION_RATE_LIMIT_BURST, DEFAULT_GENERATION_RATE_LIMIT_RPM,
+    classify_route, classify_route_with_auth, extract_client_ip, extract_scoped_rate_limit_key,
+    RateLimitConfig, RateLimitDecision, RateLimitStats, RateLimitTier,
+    DEFAULT_API_RATE_LIMIT_BURST, DEFAULT_API_RATE_LIMIT_RPM, DEFAULT_GENERATION_RATE_LIMIT_BURST,
+    DEFAULT_GENERATION_RATE_LIMIT_RPM,
 };
 
 use bucket::ClientBuckets;

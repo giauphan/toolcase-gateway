@@ -1,10 +1,13 @@
 //! Video generation request parsing, validation, and initialization.
 
-use super::attachment::{parse_and_validate_attachments, VideoAttachment};
+use super::attachment::{
+    parse_and_validate_attachments, redact_sensitive_attachment_url, VideoAttachment,
+};
 use super::url::{
     build_video_prompt_with_attachments, normalize_video_model, SUPPORTED_ASPECT_RATIOS,
     SUPPORTED_MODELS,
 };
+use crate::providers::museai::webhook::{extract_webhook_config, WebhookConfig};
 use std::io;
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
@@ -25,6 +28,7 @@ pub struct ValidatedVideoRequest {
     pub attachment_urls: Vec<String>,
     pub negative_prompt: Option<String>,
     pub multi_scene: Option<super::scenes::MultiScenePlan>,
+    pub webhook: Option<WebhookConfig>,
     pub request_json: Vec<u8>,
     pub now: u64,
 }
@@ -170,7 +174,7 @@ fn resolve_attachment_urls(
 ) -> Vec<String> {
     let mut urls: Vec<String> = attachments
         .iter()
-        .map(|a| a.as_reference().to_string())
+        .map(|a| redact_sensitive_attachment_url(a.as_reference()))
         .collect();
 
     if urls.is_empty() {
@@ -198,7 +202,7 @@ fn build_full_prompt(
         .enumerate()
         .map(|(i, a)| match a {
             VideoAttachment::DataUri { .. } => format!("<attached image {}>", i + 1),
-            _ => a.as_reference().to_string(),
+            _ => redact_sensitive_attachment_url(a.as_reference()),
         })
         .collect();
 
@@ -404,6 +408,7 @@ pub fn parse_and_validate_video_request(request_body: &[u8]) -> io::Result<Valid
     let attachment_url = attachment_urls.first().cloned();
     let attachment = attachments.first().cloned();
     let negative_prompt = super::url::extract_negative_prompt(&body)?;
+    let webhook = extract_webhook_config(&body)?;
 
     let multi_scene = if existing_job.is_none() {
         super::scenes::parse_multi_scene_plan(&body, &prompt, duration, &attachments)?
@@ -457,6 +462,7 @@ pub fn parse_and_validate_video_request(request_body: &[u8]) -> io::Result<Valid
         attachment_urls,
         negative_prompt,
         multi_scene,
+        webhook,
         request_json,
         now,
     })

@@ -293,6 +293,22 @@ pub fn dispatch_muse_video_route_with_pool(
 
     if clean_path.starts_with("/muse-ai/v1/videos/") {
         let sub = clean_path.strip_prefix("/muse-ai/v1/videos/").unwrap_or("");
+        if let Some(job_id) = sub.strip_suffix("/thumbnail") {
+            let allowed = request.method.eq_ignore_ascii_case("get")
+                || request.method.eq_ignore_ascii_case("head");
+            return if allowed {
+                crate::museai::handle_get_video_thumbnail(client, job_id, request)?;
+                Ok(Some(200))
+            } else {
+                write_error(
+                    client,
+                    405,
+                    "Method Not Allowed",
+                    "video thumbnail only supports GET and HEAD",
+                )?;
+                Ok(Some(405))
+            };
+        }
         if let Some(status) = handle_media_content_request(
             client,
             request,

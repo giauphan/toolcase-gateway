@@ -232,6 +232,16 @@ fn handle_get_image_with_host(
                     serde_json::Value::String(format!("{scheme}://{host_str}{preview}"));
                 response["full_download_url"] =
                     serde_json::Value::String(format!("{scheme}://{host_str}{download}"));
+                if let Some(j_url) = response
+                    .get("jpeg_url")
+                    .and_then(|u| u.as_str())
+                    .map(str::to_string)
+                {
+                    if j_url.starts_with('/') {
+                        response["full_jpeg_url"] =
+                            serde_json::Value::String(format!("{scheme}://{host_str}{j_url}"));
+                    }
+                }
                 if let Some(img_url) = response.get("image_url").and_then(|u| u.as_str()) {
                     if img_url.starts_with('/') {
                         let full = format!("{scheme}://{host_str}{img_url}");
@@ -273,10 +283,41 @@ pub fn handle_get_image_content(
     if !is_valid_job_id(job_id) {
         return write_error(client, 400, "Bad Request", "Invalid job id");
     }
-    let is_download = request.path.ends_with("/download");
+    let _ = client.set_write_timeout(Some(std::time::Duration::from_secs(300)));
+    let (clean_path, query_opt) = match request.path.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (request.path.as_str(), None),
+    };
+    let is_download = clean_path.ends_with("/download");
     let is_head = request.method.eq_ignore_ascii_case("head");
+    let wants_jpeg = query_opt.is_some_and(|q| {
+        q.split('&').any(|pair| {
+            matches!(
+                pair.to_ascii_lowercase().as_str(),
+                "format=jpg" | "format=jpeg"
+            )
+        })
+    });
 
     // 1. If local image media is saved in .gw_state/media/{job_id}.{ext}
+    if wants_jpeg && super::media::has_image_media(job_id) {
+        if let Ok(jpg_path) = super::media::ensure_jpeg_image_variant(job_id) {
+            let disposition = if is_download {
+                format!("attachment; filename=\"{job_id}.jpg\"")
+            } else {
+                format!("inline; filename=\"{job_id}.jpg\"")
+            };
+            let range_header = header_value(&request.headers, "range");
+            return crate::providers::museai::media::stream_media_file(
+                client,
+                &jpg_path,
+                "image/jpeg",
+                &disposition,
+                range_header,
+                is_head,
+            );
+        }
+    }
     if let Some((path, mime)) = super::media::find_image_media(job_id) {
         let ext = super::media::guess_extension(mime);
         let disposition = if is_download {

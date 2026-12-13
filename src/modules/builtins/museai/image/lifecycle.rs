@@ -217,6 +217,10 @@ fn try_remove_expired_image_job(
             break;
         }
     }
+    let converted_jpg = super::media::media_dir().join(format!("{}.converted.jpg", current.job_id));
+    if converted_jpg.is_file() {
+        let _ = fs::remove_file(converted_jpg);
+    }
     if fs::remove_file(&path).is_err() {
         return Ok(None);
     }
@@ -241,8 +245,27 @@ fn is_orphan_media_file(fname: &str, stem: &str, active_ids: &HashSet<String>) -
     if active_ids.contains(stem) {
         return false;
     }
-    if stem.starts_with("img-cont-") || stem.starts_with("img-upload-") {
+    if stem.starts_with("img-cont-")
+        || stem.starts_with("img-upload-")
+        || stem.starts_with("img-datauri-")
+    {
         return true;
+    }
+    if fname.ends_with(".mp4") || fname.ends_with(".thumb.jpg") || fname.ends_with(".vmeta.json") {
+        let v_id = fname
+            .strip_suffix(".thumb.jpg")
+            .or_else(|| fname.strip_suffix(".vmeta.json"))
+            .or_else(|| fname.strip_suffix(".mp4"))
+            .unwrap_or(stem);
+        return !crate::providers::museai::lifecycle::job_file_path(v_id)
+            .ok()
+            .is_some_and(|vp| vp.is_file());
+    }
+    if let Some(base_job) = stem.strip_suffix(".converted") {
+        return !active_ids.contains(base_job)
+            && !image_job_file_path(base_job)
+                .ok()
+                .is_some_and(|jp| jp.is_file());
     }
     !image_job_file_path(stem)
         .ok()

@@ -14,6 +14,16 @@ const MAX_MUSE_WS_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const MAX_MUSE_ASSEMBLED_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
 
 pub const MUSE_WS_OPERATION_DEADLINE_SECS: u64 = 360;
+pub const DEFAULT_MUSE_WS_HEARTBEAT_SECS: u64 = 25;
+
+fn ws_heartbeat_interval() -> Duration {
+    let secs = std::env::var("GW_MUSEAI_WS_HEARTBEAT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|s| s.clamp(1, 120))
+        .unwrap_or(DEFAULT_MUSE_WS_HEARTBEAT_SECS);
+    Duration::from_secs(secs)
+}
 
 /// Applies standard browser headers required for HTTP communication with Muse.ai endpoints.
 pub fn apply_muse_http_headers<B>(
@@ -312,10 +322,44 @@ impl MuseWebSocket {
         self.socket.send(Message::Binary(message.to_vec()))
     }
 
+    fn apply_read_heartbeat_window(&mut self) -> io::Result<()> {
+        let remaining = self
+            .deadline
+            .checked_duration_since(Instant::now())
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::TimedOut, "Muse operation deadline exceeded")
+            })?;
+        self.socket
+            .set_deadlines(remaining.min(ws_heartbeat_interval()))
+    }
+
     pub fn read_binary(&mut self) -> io::Result<Vec<u8>> {
         loop {
-            self.apply_deadline()?;
-            match self.socket.read()? {
+            self.apply_read_heartbeat_window()?;
+            let msg = match self.socket.read() {
+                Ok(m) => m,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    if Instant::now() >= self.deadline {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "Muse operation deadline exceeded",
+                        ));
+                    }
+                    // Send active WebSocket Ping keepalive so Static ISP proxies / NAT tables
+                    // never drop silent 60-180s CVM video render connections, and dead peers fail fast.
+                    self.apply_deadline()?;
+                    self.socket.send(Message::Ping(b"muse-hb".to_vec()))?;
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            match msg {
                 Message::Binary(message) if message.len() <= MAX_MUSE_WS_FRAME_BYTES => {
                     return Ok(message)
                 }
@@ -331,7 +375,10 @@ impl MuseWebSocket {
                         "Muse.ai WebSocket closed",
                     ));
                 }
-                Message::Ping(payload) => self.socket.send(Message::Pong(payload))?,
+                Message::Ping(payload) => {
+                    self.apply_deadline()?;
+                    self.socket.send(Message::Pong(payload))?;
+                }
                 Message::Text(_) | Message::Pong(_) | Message::Frame(_) => {}
             }
         }

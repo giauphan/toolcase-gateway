@@ -7,7 +7,7 @@ use std::net::TcpStream;
 pub use super::video::{
     handle_create_video, handle_create_video_request, handle_create_video_request_with_pool,
     handle_get_video, handle_get_video_content, handle_get_video_request,
-    handle_update_video_prompt, is_sync_requested,
+    handle_get_video_thumbnail, handle_update_video_prompt, is_sync_requested,
 };
 
 pub fn write_chat_completion(client: &mut TcpStream, response: &str) -> io::Result<()> {

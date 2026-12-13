@@ -81,6 +81,7 @@ pub fn video_job_response(
             "revision_id": rev_id,
             "revisions": existing.revisions
         });
+        enrich_video_json_with_telegram_metadata(&existing, &mut resp);
         super::scenes::enrich_video_response_with_scenes(&existing.job_id, &mut resp);
         return Ok(resp);
     }
@@ -212,10 +213,10 @@ pub fn build_video_result_with_job_id(
     }
 
     let is_vm = is_vm_media_url(&raw_video_url);
-    let (video_url, media_validated) = if is_vm {
+    let has_cached = has_video_media(&job_id);
+    let (video_url, media_validated) = if is_vm || has_cached {
         let content_url = format!("/muse-ai/v1/videos/{job_id}/content");
-        let validated = has_video_media(&job_id);
-        (content_url, validated)
+        (content_url, has_cached)
     } else {
         (raw_video_url, false)
     };
@@ -239,6 +240,10 @@ pub fn build_video_result_with_job_id(
     let created_at = super::super::lifecycle::load_video_job(&job_id)
         .map(|existing| existing.created_at)
         .unwrap_or(now);
+
+    if media_validated {
+        let _ = super::ffmpeg::cache_local_video_metadata(&super::media::video_media_path(&job_id));
+    }
 
     let mut record = super::super::lifecycle::VideoJobRecord {
         job_id: job_id.clone(),
@@ -285,7 +290,7 @@ pub fn build_video_result_with_job_id(
         );
     }
 
-    Ok(serde_json::json!({
+    let mut out = serde_json::json!({
         "id": job_id,
         "object": "video.generation",
         "created": created_at,
@@ -302,5 +307,29 @@ pub fn build_video_result_with_job_id(
         "output_verified": output_verified,
         "media_validated": media_validated,
         "video_url": video_url
-    }))
+    });
+    enrich_video_json_with_telegram_metadata(&record, &mut out);
+    Ok(out)
+}
+
+/// Attaches Telegram `sendVideo`-ready dimensions, duration, file size, streaming flag, and thumbnail URL.
+pub fn enrich_video_json_with_telegram_metadata(
+    record: &super::super::lifecycle::VideoJobRecord,
+    resp: &mut serde_json::Value,
+) {
+    let local_path = super::media::video_media_path(&record.job_id);
+    if !local_path.is_file() {
+        return;
+    }
+    if let Some(meta) = super::ffmpeg::load_or_probe_local_video_metadata(&local_path) {
+        resp["width"] = serde_json::Value::from(meta.width);
+        resp["height"] = serde_json::Value::from(meta.height);
+        resp["duration_secs"] =
+            serde_json::Value::from((meta.duration_secs * 100.0).round() / 100.0);
+        resp["file_size_bytes"] = serde_json::Value::from(meta.file_size_bytes);
+        resp["has_audio"] = serde_json::Value::from(meta.has_audio);
+    }
+    resp["supports_streaming"] = serde_json::Value::Bool(true);
+    resp["thumbnail_url"] =
+        serde_json::Value::String(format!("/muse-ai/v1/videos/{}/thumbnail", record.job_id));
 }

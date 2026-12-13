@@ -133,3 +133,153 @@ pub fn load_image_media(job_id: &str) -> io::Result<(Vec<u8>, &'static str)> {
         ))
     }
 }
+
+/// Parses `(width, height)` directly from PNG, JPEG, WebP, or GIF binary headers without spawning a process.
+pub fn probe_image_dimensions_from_bytes(bytes: &[u8]) -> Option<(u32, u32)> {
+    // PNG: 8-byte magic + 4-byte len + "IHDR" + u32be width + u32be height
+    if bytes.len() >= 24 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" && &bytes[12..16] == b"IHDR" {
+        let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        return (w > 0 && h > 0).then_some((w, h));
+    }
+    // GIF: "GIF87a" / "GIF89a" + u16le width + u16le height
+    if bytes.len() >= 10 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
+        let w = u32::from(u16::from_le_bytes([bytes[6], bytes[7]]));
+        let h = u32::from(u16::from_le_bytes([bytes[8], bytes[9]]));
+        return (w > 0 && h > 0).then_some((w, h));
+    }
+    // WebP: RIFF....WEBP + VP8 / VP8L / VP8X
+    if bytes.len() >= 30 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        let chunk = &bytes[12..16];
+        if chunk == b"VP8X" {
+            let w = 1 + u32::from_le_bytes([bytes[24], bytes[25], bytes[26], 0]);
+            let h = 1 + u32::from_le_bytes([bytes[27], bytes[28], bytes[29], 0]);
+            return (w > 0 && h > 0).then_some((w, h));
+        }
+        if chunk == b"VP8 " && bytes.len() >= 30 && bytes[23..26] == [0x9d, 0x01, 0x2a] {
+            let w = u32::from(u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3fff);
+            let h = u32::from(u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3fff);
+            return (w > 0 && h > 0).then_some((w, h));
+        }
+        if chunk == b"VP8L" && bytes.len() >= 25 && bytes[20] == 0x2f {
+            let b0 = u32::from(bytes[21]);
+            let b1 = u32::from(bytes[22]);
+            let b2 = u32::from(bytes[23]);
+            let b3 = u32::from(bytes[24]);
+            let w = 1 + (b0 | ((b1 & 0x3f) << 8));
+            let h = 1 + ((b1 >> 6) | (b2 << 2) | ((b3 & 0x0f) << 10));
+            return (w > 0 && h > 0).then_some((w, h));
+        }
+    }
+    // JPEG: scan SOF0..SOF3/SOF5..SOF7/SOF9..SOF11/SOF13..SOF15 markers
+    if bytes.len() >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        let mut idx = 2usize;
+        while idx + 9 < bytes.len() {
+            if bytes[idx] != 0xFF {
+                idx += 1;
+                continue;
+            }
+            while idx < bytes.len() && bytes[idx] == 0xFF {
+                idx += 1;
+            }
+            if idx >= bytes.len() {
+                break;
+            }
+            let marker = bytes[idx];
+            idx += 1;
+            if marker == 0xD8 || marker == 0xD9 || (0xD0..=0xD7).contains(&marker) {
+                continue;
+            }
+            if idx + 2 > bytes.len() {
+                break;
+            }
+            let seg_len = usize::from(u16::from_be_bytes([bytes[idx], bytes[idx + 1]]));
+            if seg_len < 2 || idx + seg_len > bytes.len() {
+                break;
+            }
+            if matches!(
+                marker,
+                0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+            ) && seg_len >= 7
+            {
+                let h = u32::from(u16::from_be_bytes([bytes[idx + 3], bytes[idx + 4]]));
+                let w = u32::from(u16::from_be_bytes([bytes[idx + 5], bytes[idx + 6]]));
+                return (w > 0 && h > 0).then_some((w, h));
+            }
+            idx += seg_len;
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone)]
+pub struct LocalImageInfo {
+    pub mime_type: String,
+    pub dimensions: Option<(u32, u32)>,
+    pub file_size_bytes: u64,
+}
+
+pub fn probe_local_image_info(job_id: &str) -> Option<LocalImageInfo> {
+    use std::io::Read;
+    let (path, fallback_mime) = find_image_media(job_id)?;
+    let file = fs::File::open(&path).ok()?;
+    let file_size_bytes = file.metadata().ok()?.len();
+    if file_size_bytes == 0 {
+        return None;
+    }
+    let mut header = Vec::with_capacity(65536);
+    file.take(65536).read_to_end(&mut header).ok()?;
+    let real_mime = crate::providers::museai::video::sniff_image_magic_mime(&header)
+        .unwrap_or(fallback_mime)
+        .to_string();
+    let dims = probe_image_dimensions_from_bytes(&header);
+    Some(LocalImageInfo {
+        mime_type: real_mime,
+        dimensions: dims,
+        file_size_bytes,
+    })
+}
+
+/// Converts a stored non-JPEG image (e.g. Muse `.webp`) to a cached JPEG for Telegram `sendPhoto`.
+pub fn ensure_jpeg_image_variant(job_id: &str) -> io::Result<std::path::PathBuf> {
+    if !super::lifecycle::is_valid_job_id(job_id) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid job id",
+        ));
+    }
+    let (src_path, mime) = find_image_media(job_id).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("image media not found for job: {job_id}"),
+        )
+    })?;
+    if mime == "image/jpeg" {
+        return Ok(src_path);
+    }
+    let dir = media_dir();
+    let jpg_path = dir.join(format!("{job_id}.converted.jpg"));
+    if jpg_path.is_file() && fs::metadata(&jpg_path).is_ok_and(|m| m.len() > 0) {
+        return Ok(jpg_path);
+    }
+    let tmp_jpg = dir.join(format!(".tmp-img-{job_id}-{}.jpg", uuid::Uuid::new_v4()));
+    let mut cmd = std::process::Command::new("ffmpeg");
+    cmd.args(["-y", "-loglevel", "error", "-i"])
+        .arg(&src_path)
+        .args(["-frames:v", "1", "-q:v", "2", "-f", "image2"])
+        .arg(&tmp_jpg);
+    let out = cmd.output()?;
+    if !out.status.success() || !fs::metadata(&tmp_jpg).is_ok_and(|m| m.len() > 0) {
+        let _ = fs::remove_file(&tmp_jpg);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(io::Error::other(format!(
+            "ffmpeg failed to convert image to JPEG: {}",
+            stderr.trim()
+        )));
+    }
+    if let Err(e) = fs::rename(&tmp_jpg, &jpg_path) {
+        let _ = fs::remove_file(&tmp_jpg);
+        return Err(e);
+    }
+    Ok(jpg_path)
+}

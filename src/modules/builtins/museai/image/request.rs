@@ -20,6 +20,7 @@ pub struct ValidatedImageRequest {
     pub requested_thread_id: Option<String>,
     pub existing_job: Option<ImageJobRecord>,
     pub submission_key: Option<String>,
+    pub webhook: Option<crate::providers::museai::webhook::WebhookConfig>,
     pub request_json: Vec<u8>,
     pub now: u64,
 }
@@ -136,6 +137,7 @@ pub fn parse_and_validate_image_request(request_body: &[u8]) -> io::Result<Valid
 
     let attachments = crate::providers::museai::video::parse_and_validate_attachments(&body)?;
     let negative_prompt = crate::providers::museai::video::extract_negative_prompt(&body)?;
+    let webhook = crate::providers::museai::webhook::extract_webhook_config(&body)?;
     let mut full_prompt = build_image_prompt(&upstream_model, &prompt, &aspect_ratio);
     if !attachments.is_empty() {
         full_prompt.push_str(
@@ -187,6 +189,7 @@ pub fn parse_and_validate_image_request(request_body: &[u8]) -> io::Result<Valid
         requested_thread_id,
         existing_job,
         submission_key,
+        webhook,
         request_json,
         now,
     })

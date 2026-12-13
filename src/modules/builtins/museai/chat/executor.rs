@@ -317,8 +317,8 @@ pub(super) fn execute_museai_chat_attempt(
                 next_action_stream_id,
                 job_id_hint,
                 is_image,
-            );
-            next_action_stream_id += 1;
+            )?;
+            next_action_stream_id += 2;
         }
     }
 

@@ -253,6 +253,17 @@ where
         Ok(c) => c,
         Err(e) => {
             handle_video_request_error(&e, &req)?;
+            crate::providers::museai::webhook::dispatch_webhook_async(
+                req.webhook.as_ref(),
+                "video.failed",
+                &req.allocated_job_id,
+                serde_json::json!({
+                    "id": req.allocated_job_id,
+                    "object": "video.generation",
+                    "status": "failed",
+                    "error_message": e.to_string()
+                }),
+            );
             return Err(e);
         }
     };
@@ -333,7 +344,14 @@ where
     }
 
     let is_vm = is_vm_media_url(&raw_video_url);
-    let (video_url, media_validated) = if is_vm {
+    let cached_remote = !is_vm
+        && (has_video_media(&req.allocated_job_id)
+            || super::multi_scene::try_cache_remote_clip(
+                &raw_video_url,
+                &req.allocated_job_id,
+                config,
+            ));
+    let (video_url, media_validated) = if is_vm || cached_remote {
         let content_url = format!("/muse-ai/v1/videos/{}/content", req.allocated_job_id);
         let validated = has_video_media(&req.allocated_job_id);
         if validated {
@@ -352,7 +370,7 @@ where
         }
         (content_url, validated)
     } else {
-        (raw_video_url, false)
+        (raw_video_url.clone(), false)
     };
     let rev_status = if media_validated {
         "completed"
@@ -403,7 +421,9 @@ where
         }));
     }
 
-    build_video_result_with_job_id(
+    let webhook_cfg = req.webhook.clone();
+    let job_id_for_hook = req.allocated_job_id.clone();
+    let res = build_video_result_with_job_id(
         req.allocated_job_id,
         &req.upstream_model,
         &req.requested_model,
@@ -414,5 +434,12 @@ where
         "default-owner",
         thread_id,
         req.submission_key,
-    )
+    )?;
+    crate::providers::museai::webhook::dispatch_webhook_async(
+        webhook_cfg.as_ref(),
+        "video.completed",
+        &job_id_for_hook,
+        res.clone(),
+    );
+    Ok(res)
 }

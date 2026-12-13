@@ -49,7 +49,7 @@ fn download_clip_with_proxy(raw_url: &str, proxy: Option<&str>) -> Option<Vec<u8
     Some(bytes)
 }
 
-fn try_cache_remote_clip(raw_url: &str, clip_job_id: &str, config: &Config) -> bool {
+pub(crate) fn try_cache_remote_clip(raw_url: &str, clip_job_id: &str, config: &Config) -> bool {
     if !raw_url.starts_with("https://") || !is_supported_video_url(raw_url) {
         return false;
     }
@@ -282,6 +282,9 @@ fn persist_completed_parent_job(
         attachment_urls: req.attachment_urls.clone(),
         error: None,
     };
+    if media_validated {
+        let _ = super::ffmpeg::cache_local_video_metadata(&video_media_path(&req.allocated_job_id));
+    }
 
     if let Some(prev) = existing {
         record.pinned = prev.pinned;
@@ -302,7 +305,7 @@ fn persist_completed_parent_job(
         );
     }
 
-    serde_json::json!({
+    let mut out = serde_json::json!({
         "id": req.allocated_job_id,
         "object": "video.generation",
         "created": created_at,
@@ -319,7 +322,9 @@ fn persist_completed_parent_job(
         "output_verified": media_validated,
         "media_validated": media_validated,
         "video_url": video_url
-    })
+    });
+    super::response::enrich_video_json_with_telegram_metadata(&record, &mut out);
+    out
 }
 
 fn parse_clip_completion(
@@ -459,8 +464,51 @@ where
             used_continuity.is_some(),
         )?;
 
-        let completion = match request_completion(&clip_payload, config, ArtifactWait::Video) {
-            Ok(c) => c,
+        const MAX_SCENE_ATTEMPTS: usize = 2;
+        let mut scene_outcome: Result<(String, Option<String>), io::Error> =
+            Err(io::Error::other("scene execution did not run"));
+        for attempt in 1..=MAX_SCENE_ATTEMPTS {
+            match request_completion(&clip_payload, config, ArtifactWait::Video) {
+                Ok(c) => match parse_clip_completion(&c, scene.index, total_scenes) {
+                    Ok(parsed) => {
+                        scene_outcome = Ok(parsed);
+                        break;
+                    }
+                    Err((kind, err_msg)) => {
+                        let non_retryable = kind == io::ErrorKind::InvalidInput
+                            || err_msg.to_ascii_lowercase().contains("declined");
+                        scene_outcome = Err(io::Error::new(kind, err_msg));
+                        if non_retryable || attempt == MAX_SCENE_ATTEMPTS {
+                            break;
+                        }
+                        log_warn(&format!(
+                            "Scene {}/{total_scenes} attempt {attempt} returned no usable clip; retrying once",
+                            scene.index
+                        ));
+                    }
+                },
+                Err(e) => {
+                    let is_approval = e
+                        .get_ref()
+                        .and_then(|inner| {
+                            inner.downcast_ref::<crate::providers::museai::MuseApprovalRequired>()
+                        })
+                        .is_some();
+                    let non_retryable = is_approval || e.kind() == io::ErrorKind::InvalidInput;
+                    scene_outcome = Err(e);
+                    if non_retryable || attempt == MAX_SCENE_ATTEMPTS {
+                        break;
+                    }
+                    log_warn(&format!(
+                        "Scene {}/{total_scenes} attempt {attempt} failed transiently; retrying scene once",
+                        scene.index
+                    ));
+                }
+            }
+        }
+
+        let (raw_video_url, tid) = match scene_outcome {
+            Ok(parsed) => parsed,
             Err(e) => {
                 let err_msg = format!("Scene {}/{total_scenes} failed: {e}", scene.index);
                 let (parent_status, approval_status) = classify_scene_error(&e);
@@ -472,25 +520,20 @@ where
                     last_thread_id.as_deref(),
                     &err_msg,
                 );
+                crate::providers::museai::webhook::dispatch_webhook_async(
+                    req.webhook.as_ref(),
+                    "video.failed",
+                    &req.allocated_job_id,
+                    serde_json::json!({
+                        "id": req.allocated_job_id,
+                        "object": "video.generation",
+                        "status": parent_status,
+                        "error_message": err_msg
+                    }),
+                );
                 return Err(e);
             }
         };
-
-        let (raw_video_url, tid) =
-            match parse_clip_completion(&completion, scene.index, total_scenes) {
-                Ok(parsed) => parsed,
-                Err((kind, err_msg)) => {
-                    record_scene_failure(
-                        &mut manifest,
-                        idx,
-                        "failed",
-                        None,
-                        last_thread_id.as_deref(),
-                        &err_msg,
-                    );
-                    return Err(io::Error::new(kind, err_msg));
-                }
-            };
         if tid.is_some() {
             last_thread_id = tid;
         }
@@ -570,5 +613,11 @@ where
         last_thread_id,
     );
     enrich_video_response_with_scenes(&req.allocated_job_id, &mut response);
+    crate::providers::museai::webhook::dispatch_webhook_async(
+        req.webhook.as_ref(),
+        "video.completed",
+        &req.allocated_job_id,
+        response.clone(),
+    );
     Ok(response)
 }

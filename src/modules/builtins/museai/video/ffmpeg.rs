@@ -218,6 +218,120 @@ fn probe_clip_profile(video_path: &Path) -> Option<ClipStreamProfile> {
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct VideoMediaMetadata {
+    pub width: u32,
+    pub height: u32,
+    pub duration_secs: f64,
+    pub file_size_bytes: u64,
+    pub has_audio: bool,
+}
+
+/// Probes dimensions, duration, audio presence, and file size of a local MP4 for Telegram `sendVideo`.
+pub fn probe_local_video_metadata(video_path: &Path) -> Option<VideoMediaMetadata> {
+    let file_size_bytes = fs::metadata(video_path).ok()?.len();
+    if file_size_bytes == 0 {
+        return None;
+    }
+    let profile = probe_clip_profile(video_path)?;
+    let duration_secs = probe_video_duration_secs(video_path).unwrap_or(10.0);
+    Some(VideoMediaMetadata {
+        width: profile.width,
+        height: profile.height,
+        duration_secs,
+        file_size_bytes,
+        has_audio: profile.has_audio,
+    })
+}
+
+pub fn cache_local_video_metadata(video_path: &Path) -> Option<VideoMediaMetadata> {
+    let meta = probe_local_video_metadata(video_path)?;
+    let sidecar = video_path.with_extension("vmeta.json");
+    if let Ok(json) = serde_json::to_vec(&meta) {
+        let _ = fs::write(sidecar, json);
+    }
+    Some(meta)
+}
+
+pub fn load_or_probe_local_video_metadata(video_path: &Path) -> Option<VideoMediaMetadata> {
+    if !video_path.is_file() {
+        return None;
+    }
+    let sidecar = video_path.with_extension("vmeta.json");
+    if let Ok(bytes) = fs::read(&sidecar) {
+        if let Ok(meta) = serde_json::from_slice::<VideoMediaMetadata>(&bytes) {
+            return Some(meta);
+        }
+    }
+    cache_local_video_metadata(video_path)
+}
+
+/// Generates or returns a cached Telegram-compatible JPEG thumbnail (`<= 320px`, `< 200 KB`).
+pub fn ensure_video_thumbnail_jpeg(video_path: &Path, thumb_path: &Path) -> io::Result<PathBuf> {
+    if thumb_path.is_file() && fs::metadata(thumb_path).is_ok_and(|m| m.len() > 0) {
+        return Ok(thumb_path.to_path_buf());
+    }
+    if !video_path.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "source video not found for thumbnail generation",
+        ));
+    }
+    if let Some(parent) = thumb_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp_jpg = thumb_path.with_extension(format!("tmp-{}.jpg", Uuid::new_v4()));
+    let dur = probe_video_duration_secs(video_path).unwrap_or(0.0);
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-y", "-loglevel", "error"]);
+    if dur > 0.6 {
+        cmd.args(["-ss", "0.25"]);
+    }
+    cmd.arg("-i")
+        .arg(video_path)
+        .args([
+            "-frames:v",
+            "1",
+            "-vf",
+            "scale='min(320,iw)':'min(320,ih)':force_original_aspect_ratio=decrease,format=yuvj420p",
+            "-q:v",
+            "5",
+            "-f",
+            "image2",
+        ])
+        .arg(&tmp_jpg);
+
+    let out = run_command_with_timeout(&mut cmd, FFMPEG_TIMEOUT)?;
+    if !out.status.success() || !fs::metadata(&tmp_jpg).is_ok_and(|m| m.len() > 0) {
+        cleanup_temp_file(&tmp_jpg);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(io::Error::other(format!(
+            "ffmpeg failed to generate video thumbnail: {}",
+            stderr.trim()
+        )));
+    }
+    if let Err(e) = fs::rename(&tmp_jpg, thumb_path) {
+        cleanup_temp_file(&tmp_jpg);
+        return Err(e);
+    }
+    Ok(thumb_path.to_path_buf())
+}
+
+fn try_extract_png_with_seek(video_path: &Path, tmp_png: &Path, pre_args: &[&str]) -> bool {
+    cleanup_temp_file(tmp_png);
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-y", "-loglevel", "error"])
+        .args(pre_args)
+        .arg("-i")
+        .arg(video_path)
+        .args(["-update", "1", "-frames:v", "1", "-f", "image2"])
+        .arg(tmp_png);
+    run_command_with_timeout(&mut cmd, FFMPEG_TIMEOUT)
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+        && fs::metadata(tmp_png).is_ok_and(|m| m.len() > 0)
+}
+
 /// Extracts the final frame of a local MP4 video as PNG bytes for visual continuity chaining.
 pub fn extract_last_frame_png(video_path: &Path) -> io::Result<Vec<u8>> {
     if !video_path.is_file() {
@@ -231,21 +345,18 @@ pub fn extract_last_frame_png(video_path: &Path) -> io::Result<Vec<u8>> {
     }
 
     let tmp_png = std::env::temp_dir().join(format!("muse-last-frame-{}.png", Uuid::new_v4()));
+    let mut extracted = try_extract_png_with_seek(video_path, &tmp_png, &["-sseof", "-0.15"])
+        || try_extract_png_with_seek(video_path, &tmp_png, &["-sseof", "-0.75"]);
 
-    // First attempt: seek 0.1s before EOF for fast last-frame extraction.
-    let mut cmd = Command::new("ffmpeg");
-    cmd.args(["-y", "-loglevel", "error", "-sseof", "-0.1", "-i"])
-        .arg(video_path)
-        .args(["-frames:v", "1", "-f", "image2"])
-        .arg(&tmp_png);
+    if !extracted {
+        if let Some(dur) = probe_video_duration_secs(video_path).filter(|d| *d > 0.25) {
+            let seek_ts = format!("{:.3}", (dur - 0.12).max(0.0));
+            extracted = try_extract_png_with_seek(video_path, &tmp_png, &["-ss", &seek_ts]);
+        }
+    }
 
-    let first_ok = run_command_with_timeout(&mut cmd, FFMPEG_TIMEOUT)
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-        && fs::metadata(&tmp_png).map(|m| m.len() > 0).unwrap_or(false);
-
-    if !first_ok {
-        // Fallback for very short clips where -sseof -0.1 overshoots start.
+    if !extracted {
+        // Only ultra-short (<0.25s) single-frame clips fall back to unseeked extraction.
         let mut fallback = Command::new("ffmpeg");
         fallback
             .args(["-y", "-loglevel", "error", "-i"])
@@ -363,10 +474,9 @@ fn run_normalized_reencode_concat(
         })
         .unwrap_or((720, 1280));
 
-    let all_have_audio = !profiles.is_empty()
-        && profiles
-            .iter()
-            .all(|p| p.as_ref().is_some_and(|prof| prof.has_audio));
+    let any_have_audio = profiles
+        .iter()
+        .any(|p| p.as_ref().is_some_and(|prof| prof.has_audio));
 
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-y", "-loglevel", "error"]);
@@ -374,27 +484,39 @@ fn run_normalized_reencode_concat(
         cmd.arg("-i").arg(path);
     }
 
-    let mut filter = String::with_capacity(clip_paths.len() * 128);
-    for idx in 0..clip_paths.len() {
+    let mut filter = String::with_capacity(clip_paths.len() * 160);
+    for (idx, path) in clip_paths.iter().enumerate() {
+        // Preserve Muse's native 24 fps cadence instead of forcing 24->30 fps judder.
         filter.push_str(&format!(
             "[{idx}:v]scale={target_w}:{target_h}:force_original_aspect_ratio=increase,\
-             crop={target_w}:{target_h},setsar=1,fps=30,format=yuv420p[v{idx}];"
+             crop={target_w}:{target_h},setsar=1,fps=24,format=yuv420p[v{idx}];"
         ));
-        if all_have_audio {
-            filter.push_str(&format!(
-                "[{idx}:a]aresample=async=1:first_pts=0,aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo[a{idx}];"
-            ));
+        if any_have_audio {
+            let clip_has_audio = profiles
+                .get(idx)
+                .and_then(|p| p.as_ref())
+                .is_some_and(|prof| prof.has_audio);
+            if clip_has_audio {
+                filter.push_str(&format!(
+                    "[{idx}:a]aresample=async=1:first_pts=0,aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo[a{idx}];"
+                ));
+            } else {
+                let dur = probe_video_duration_secs(path).unwrap_or(10.0).max(0.1);
+                filter.push_str(&format!(
+                    "anullsrc=channel_layout=stereo:sample_rate=44100:d={dur:.3},aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo[a{idx}];"
+                ));
+            }
         }
     }
 
     for idx in 0..clip_paths.len() {
         filter.push_str(&format!("[v{idx}]"));
-        if all_have_audio {
+        if any_have_audio {
             filter.push_str(&format!("[a{idx}]"));
         }
     }
 
-    if all_have_audio {
+    if any_have_audio {
         filter.push_str(&format!(
             "concat=n={}:v=1:a=1[outv][outa]",
             clip_paths.len()
@@ -404,16 +526,23 @@ fn run_normalized_reencode_concat(
     }
 
     cmd.args(["-filter_complex", &filter, "-map", "[outv]"]);
-    if all_have_audio {
-        cmd.args(["-map", "[outa]", "-c:a", "aac", "-b:a", "128k"]);
+    if any_have_audio {
+        cmd.args(["-map", "[outa]", "-c:a", "aac", "-ac", "2", "-b:a", "128k"]);
     }
+    // Cap video bitrate at 4.5 Mbps so 60s stitched videos remain safely under Telegram's 50 MB Bot API limit.
     cmd.args([
         "-c:v",
         "libx264",
         "-preset",
         "veryfast",
         "-crf",
-        "22",
+        "23",
+        "-maxrate",
+        "4500k",
+        "-bufsize",
+        "9000k",
+        "-max_muxing_queue_size",
+        "9999",
         "-pix_fmt",
         "yuv420p",
         "-movflags",

@@ -332,7 +332,10 @@ fn download_attachment_with_proxy(url: &str, proxy_url: Option<&str>) -> Option<
         .take((super::attachment::MAX_ATTACHMENT_BYTES + 1) as u64);
     let mut buf = Vec::new();
     reader.read_to_end(&mut buf).ok()?;
-    if buf.is_empty() || buf.len() > super::attachment::MAX_ATTACHMENT_BYTES {
+    if buf.is_empty()
+        || buf.len() > super::attachment::MAX_ATTACHMENT_BYTES
+        || super::attachment::sniff_image_magic_mime(&buf).is_none()
+    {
         return None;
     }
     Some(buf)

@@ -13,6 +13,7 @@ pub mod session;
 pub mod threads;
 pub mod transport;
 pub mod video;
+pub mod webhook;
 pub mod ws_proxy;
 
 pub use accounts::{MuseAccount, MuseAccountPool, MuseAccountSummary};
@@ -21,10 +22,10 @@ pub use chat::{request_museai_chat_completion, request_museai_chat_completion_wi
 pub use handlers::{
     handle_create_video, handle_create_video_request, handle_create_video_request_with_pool,
     handle_get_video, handle_get_video_content, handle_get_video_request,
-    handle_museai_chat_completions, handle_museai_chat_completions_with_pool,
-    handle_museai_thread_cleanup, handle_museai_thread_cleanup_with_pool,
-    handle_museai_threads_cleanup_run, handle_museai_v1, handle_update_video_prompt,
-    is_sync_requested, write_chat_completion,
+    handle_get_video_thumbnail, handle_museai_chat_completions,
+    handle_museai_chat_completions_with_pool, handle_museai_thread_cleanup,
+    handle_museai_thread_cleanup_with_pool, handle_museai_threads_cleanup_run, handle_museai_v1,
+    handle_update_video_prompt, is_sync_requested, write_chat_completion,
 };
 pub use image::{
     build_image_prompt, cleanup_expired_image_jobs, cleanup_expired_image_jobs_with_callback,
