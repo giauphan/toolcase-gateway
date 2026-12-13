@@ -404,69 +404,18 @@ impl ModuleRegistry {
         let mut longest_len = 0;
 
         for desc in self.modules.values() {
-            let ns_str = desc.namespace.as_str();
-            let tt_prefixes = ["/custom/tiktok", "/tiktok", ns_str];
-            let fb_prefixes = ["/custom/facebook", "/facebook", ns_str];
-            let omni_root_v1_enabled = desc.id == "omniroute"
-                && std::env::var("GW_OMNIROUTE_EXPOSE_ROOT_V1")
-                    .ok()
-                    .is_some_and(|v| {
-                        matches!(
-                            v.trim().to_ascii_lowercase().as_str(),
-                            "1" | "true" | "yes" | "on"
-                        )
-                    });
-            let prefixes: &[&str] = if desc.id == "omniroute" {
-                if omni_root_v1_enabled {
-                    &[
-                        "/ominroute",
-                        "/omniroute",
-                        "/v1/chat/completions",
-                        "/v1/completions",
-                        "/v1/embeddings",
-                        "/v1/responses",
-                        "/v1/models",
-                    ]
-                } else {
-                    &["/ominroute", "/omniroute"]
-                }
-            } else if desc.id == "jev" {
-                &["/jev", "/jev-ai"]
-            } else if desc.id == "muse" {
-                &["/muse-ai", "/v1/images/generations", "/video/v1/providers"]
-            } else if desc.id == "tiktok-studio" || desc.id == "TikTok-Creator-Studio-Adapter" {
-                &tt_prefixes
-            } else if desc.id == "facebook-suite" || desc.id == "Facebook-Suite" {
-                &fb_prefixes
-            } else {
-                std::slice::from_ref(&ns_str)
-            };
-
-            for &ns in prefixes {
-                let is_root_v1_omni_alias = desc.id == "omniroute" && ns.starts_with("/v1/");
-                let (prefix_matched, subpath) = if is_root_v1_omni_alias && trimmed == ns {
-                    (true, trimmed)
-                } else if !is_root_v1_omni_alias && trimmed == ns {
-                    (true, "")
-                } else if !is_root_v1_omni_alias
-                    && trimmed.starts_with(ns)
-                    && trimmed[ns.len()..].starts_with('/')
-                {
-                    (true, &trimmed[ns.len()..])
-                } else {
-                    (false, "")
+            let prefixes = module_match_prefixes(desc);
+            for ns in prefixes {
+                let Some(subpath) = match_module_prefix(&desc.id, ns, trimmed) else {
+                    continue;
                 };
-
-                if prefix_matched && ns.len() > longest_len {
+                if ns.len() > longest_len {
                     longest_len = ns.len();
-
-                    // Check if a sub-provider matches within the module group (including `/v1/*` and built-in route aliases)
                     let sub_prov = desc.providers.as_ref().and_then(|providers| {
                         providers
                             .iter()
                             .find(|p| sub_provider_matches_route(&desc.id, ns, subpath, p))
                     });
-
                     matched = Some((desc, subpath, sub_prov));
                 }
             }
@@ -578,6 +527,53 @@ impl ModuleRegistry {
 fn path_has_segment_prefix(path: &str, prefix: &str) -> bool {
     !prefix.is_empty()
         && (path == prefix || (path.starts_with(prefix) && path[prefix.len()..].starts_with('/')))
+}
+
+fn omniroute_root_v1_enabled() -> bool {
+    std::env::var("GW_OMNIROUTE_EXPOSE_ROOT_V1")
+        .ok()
+        .is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+}
+
+fn module_match_prefixes(desc: &ModuleDescriptor) -> Vec<&str> {
+    let ns_str = desc.namespace.as_str();
+    match desc.id.as_str() {
+        "omniroute" if omniroute_root_v1_enabled() => vec![
+            "/ominroute",
+            "/omniroute",
+            "/v1/chat/completions",
+            "/v1/completions",
+            "/v1/embeddings",
+            "/v1/responses",
+            "/v1/models",
+        ],
+        "omniroute" => vec!["/ominroute", "/omniroute"],
+        "jev" => vec!["/jev", "/jev-ai"],
+        "muse" => vec!["/muse-ai", "/v1/images/generations", "/video/v1/providers"],
+        "tiktok-studio" | "TikTok-Creator-Studio-Adapter" => {
+            vec!["/custom/tiktok", "/tiktok", ns_str]
+        }
+        "facebook-suite" | "Facebook-Suite" => vec!["/custom/facebook", "/facebook", ns_str],
+        _ => vec![ns_str],
+    }
+}
+
+fn match_module_prefix<'a>(module_id: &str, ns: &str, trimmed: &'a str) -> Option<&'a str> {
+    if module_id == "omniroute" && ns.starts_with("/v1/") {
+        return (trimmed == ns).then_some(trimmed);
+    }
+    if trimmed == ns {
+        return Some("");
+    }
+    if trimmed.starts_with(ns) && trimmed[ns.len()..].starts_with('/') {
+        return Some(&trimmed[ns.len()..]);
+    }
+    None
 }
 
 fn sub_provider_matches_route(

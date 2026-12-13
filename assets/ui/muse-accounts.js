@@ -206,7 +206,7 @@
     if (baseUrlInput) baseUrlInput.value = acc.base_url || "https://muse.ai";
     if (wsUrlInput) {
       const rawWs = acc.ws_url || "";
-      if (rawWs.indexOf("[credentials masked]") !== -1) {
+      if (rawWs.includes("[credentials masked]")) {
         wsUrlInput.value = "";
         wsUrlInput.placeholder = rawWs + " (leave blank to keep)";
       } else {
@@ -337,7 +337,7 @@
         proxy_url: proxyInput ? proxyInput.value.trim() : "",
         enabled: enabledInput ? enabledInput.checked : true,
       };
-      if (!isEdit || (wsVal && wsVal.indexOf("[credentials masked]") === -1)) {
+      if (!isEdit || (wsVal.length > 0 && !wsVal.includes("[credentials masked]"))) {
         payload.ws_url = wsVal;
       }
       if (isEdit) {

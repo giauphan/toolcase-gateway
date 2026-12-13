@@ -3,10 +3,11 @@
 # during Muse AI CDN bypass and static-only (`static_ip~~unmetered`) video/image requests.
 set -euo pipefail
 
-GATEWAY_URL="${GATEWAY_URL:-http://127.0.0.1:28130}"
-PROXY_GUARD_URL="${PROXY_GUARD_URL:-http://127.0.0.1:3128}"
+GATEWAY_HOST="${GATEWAY_HOST:-127.0.0.1:28130}"
+PROXY_GUARD_ADDR="${PROXY_GUARD_ADDR:-127.0.0.1:3128}"
 PROXY_PASS="${PROXY_GUARD_PASS:-guard}"
-METRICS_ENDPOINT="${GATEWAY_URL}/custom/proxy-guard/metrics"
+METRICS_ENDPOINT="${METRICS_ENDPOINT:-http://${GATEWAY_HOST}/custom/proxy-guard/metrics}"
+STATIC_PROXY_AUTH="static_ip~~unmetered:${PROXY_PASS}"
 
 get_resi_bytes() {
   curl -fsS "${METRICS_ENDPOINT}" | python3 -c '
@@ -30,19 +31,19 @@ echo "[smoke] initial resi_upstream_bytes=${before_bytes}"
 
 echo "[smoke] testing BypassDirect CDN fetch through proxy-guard (must consume 0 RESI bytes)..."
 curl -fsS -o /dev/null --max-time 15 \
-  -x "http://static_ip~~unmetered:${PROXY_PASS}@${PROXY_GUARD_URL#http://}" \
+  --proxy "${PROXY_GUARD_ADDR}" --proxy-user "${STATIC_PROXY_AUTH}" \
   "https://cdn.jsdelivr.net/npm/jquery@3.7.1/dist/jquery.min.js" || true
 
 echo "[smoke] testing static_ip~~unmetered tunnel check to muse.ai (must consume 0 RESI bytes)..."
 curl -sS -o /dev/null --max-time 15 \
-  -x "http://static_ip~~unmetered:${PROXY_PASS}@${PROXY_GUARD_URL#http://}" \
+  --proxy "${PROXY_GUARD_ADDR}" --proxy-user "${STATIC_PROXY_AUTH}" \
   "https://muse.ai/robots.txt" || true
 
 after_bytes="$(get_resi_bytes)"
 delta=$((after_bytes - before_bytes))
 echo "[smoke] final resi_upstream_bytes=${after_bytes} (delta=${delta})"
 
-if [ "${delta}" -ne 0 ]; then
+if [[ "${delta}" -ne 0 ]]; then
   echo "[smoke] FAIL: detected ${delta} RESI upstream bytes leaked during static/bypass flow!" >&2
   exit 1
 fi

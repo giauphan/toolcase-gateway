@@ -368,6 +368,35 @@ pub fn evaluate_job_retention(record: &VideoJobRecord, now: u64, ttl_secs: u64) 
     age >= ttl_secs
 }
 
+fn remove_image_media_by_id(image_id: &str) {
+    while let Some((frame_path, _)) = crate::providers::museai::image::find_image_media(image_id) {
+        if fs::remove_file(frame_path).is_err() {
+            break;
+        }
+    }
+}
+
+fn sweep_multiscene_clip_prefix(job_id: &str) {
+    let clip_prefix = format!("{job_id}-s");
+    let vdir = crate::providers::museai::video::media_dir();
+    let Ok(entries) = fs::read_dir(&vdir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let Some(stem) = p.file_stem().and_then(std::ffi::OsStr::to_str) else {
+            continue;
+        };
+        let Some(rest) = stem.strip_prefix(&clip_prefix) else {
+            continue;
+        };
+        if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+            let _ = fs::remove_file(&p);
+            remove_image_media_by_id(&format!("img-cont-{stem}"));
+        }
+    }
+}
+
 fn cleanup_multiscene_artifacts(job_id: &str) {
     if let Some(manifest) = crate::providers::museai::video::load_scene_manifest(job_id) {
         for scene in &manifest.scenes {
@@ -376,21 +405,9 @@ fn cleanup_multiscene_artifacts(job_id: &str) {
             {
                 let _ = fs::remove_file(clip_path);
             }
-            let default_frame_id = format!("img-cont-{}", scene.clip_job_id);
-            for fid in [
-                Some(default_frame_id.as_str()),
-                scene.continuity_frame_id.as_deref(),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                while let Some((frame_path, _)) =
-                    crate::providers::museai::image::find_image_media(fid)
-                {
-                    if fs::remove_file(frame_path).is_err() {
-                        break;
-                    }
-                }
+            remove_image_media_by_id(&format!("img-cont-{}", scene.clip_job_id));
+            if let Some(fid) = scene.continuity_frame_id.as_deref() {
+                remove_image_media_by_id(fid);
             }
         }
     }
@@ -399,28 +416,7 @@ fn cleanup_multiscene_artifacts(job_id: &str) {
         let _ = fs::remove_file(manifest_path.with_extension("scenes.tmp"));
         let _ = fs::remove_file(manifest_path.with_extension("scenes.json"));
     }
-    let clip_prefix = format!("{job_id}-s");
-    let vdir = crate::providers::museai::video::media_dir();
-    if let Ok(entries) = fs::read_dir(&vdir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if let Some(stem) = p.file_stem().and_then(std::ffi::OsStr::to_str) {
-                if let Some(rest) = stem.strip_prefix(&clip_prefix) {
-                    if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
-                        let _ = fs::remove_file(&p);
-                        let cont_id = format!("img-cont-{stem}");
-                        while let Some((fp, _)) =
-                            crate::providers::museai::image::find_image_media(&cont_id)
-                        {
-                            if fs::remove_file(fp).is_err() {
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
+    sweep_multiscene_clip_prefix(job_id);
 }
 
 pub fn cleanup_expired_video_jobs(ttl_secs: u64) -> io::Result<usize> {

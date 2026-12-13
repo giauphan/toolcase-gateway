@@ -191,6 +191,100 @@ pub fn cleanup_expired_image_jobs(ttl_secs: u64) -> io::Result<usize> {
     cleanup_expired_image_jobs_with_callback(ttl_secs, |_| {})
 }
 
+fn try_remove_expired_image_job(
+    job_id: &str,
+    ttl_secs: u64,
+    active_ids: &mut HashSet<String>,
+) -> io::Result<Option<ImageJobRecord>> {
+    let path = image_job_file_path(job_id)?;
+    let _guard = image_job_stripe_lock(job_id)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Ok(data) = fs::read_to_string(&path) else {
+        return Ok(None);
+    };
+    let Ok(mut current) = serde_json::from_str::<ImageJobRecord>(&data) else {
+        return Ok(None);
+    };
+    let current_now = now_secs();
+    let _ = recover_stale_submitting_image_job(&mut current, current_now);
+    if !evaluate_image_job_retention(&current, current_now, ttl_secs) {
+        active_ids.insert(current.job_id);
+        return Ok(None);
+    }
+    while let Some((media_path, _)) = super::media::find_image_media(&current.job_id) {
+        if fs::remove_file(&media_path).is_err() {
+            break;
+        }
+    }
+    if fs::remove_file(&path).is_err() {
+        return Ok(None);
+    }
+    if let Some(dir) = path.parent() {
+        image_submission_index().remove_if_job_id(
+            dir,
+            current.submission_key.as_deref(),
+            &current.job_id,
+        );
+    }
+    abandoned_image_reservations()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&current.job_id);
+    Ok(Some(current))
+}
+
+fn is_orphan_media_file(fname: &str, stem: &str, active_ids: &HashSet<String>) -> bool {
+    if fname.starts_with(".tmp-img-") {
+        return true;
+    }
+    if active_ids.contains(stem) {
+        return false;
+    }
+    if stem.starts_with("img-cont-") || stem.starts_with("img-upload-") {
+        return true;
+    }
+    !image_job_file_path(stem)
+        .ok()
+        .is_some_and(|jp| jp.is_file())
+}
+
+fn sweep_orphaned_image_media(ttl_secs: u64, now: u64, active_ids: &HashSet<String>) {
+    let mdir = super::media::media_dir();
+    if !mdir.is_dir() {
+        return;
+    }
+    let orphan_ttl = ttl_secs.max(60);
+    let Ok(entries) = fs::read_dir(&mdir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Some(fname) = p.file_name().and_then(std::ffi::OsStr::to_str) else {
+            continue;
+        };
+        let stem = p
+            .file_stem()
+            .and_then(std::ffi::OsStr::to_str)
+            .unwrap_or("");
+        if !is_orphan_media_file(fname, stem, active_ids) {
+            continue;
+        }
+        let is_expired = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .is_some_and(|mtime| now.saturating_sub(mtime.as_secs()) >= orphan_ttl);
+        if is_expired {
+            let _ = fs::remove_file(&p);
+        }
+    }
+}
+
 pub fn cleanup_expired_image_jobs_with_callback<F>(
     ttl_secs: u64,
     mut on_delete: F,
@@ -209,93 +303,14 @@ where
             active_ids.insert(job.job_id);
             continue;
         }
-        let path = image_job_file_path(&job.job_id)?;
-        let removed_job = {
-            let _guard = image_job_stripe_lock(&job.job_id)
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Ok(data) = fs::read_to_string(&path) else {
-                continue;
-            };
-            let Ok(mut current) = serde_json::from_str::<ImageJobRecord>(&data) else {
-                continue;
-            };
-            let current_now = now_secs();
-            let _ = recover_stale_submitting_image_job(&mut current, current_now);
-            if !evaluate_image_job_retention(&current, current_now, ttl_secs) {
-                active_ids.insert(current.job_id);
-                continue;
-            }
-            while let Some((media_path, _)) = super::media::find_image_media(&current.job_id) {
-                if fs::remove_file(&media_path).is_err() {
-                    break;
-                }
-            }
-            if fs::remove_file(&path).is_ok() {
-                if let Some(dir) = path.parent() {
-                    image_submission_index().remove_if_job_id(
-                        dir,
-                        current.submission_key.as_deref(),
-                        &current.job_id,
-                    );
-                }
-                abandoned_image_reservations()
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(&current.job_id);
-                Some(current)
-            } else {
-                None
-            }
-        };
-        if let Some(removed) = removed_job {
+        if let Some(removed) = try_remove_expired_image_job(&job.job_id, ttl_secs, &mut active_ids)?
+        {
             on_delete(&removed);
             cleaned += 1;
         }
     }
 
-    // Sweep orphaned staged/continuity image files in media_dir() older than ttl_secs
-    let mdir = super::media::media_dir();
-    if mdir.is_dir() {
-        let orphan_ttl = ttl_secs.max(60);
-        if let Ok(entries) = fs::read_dir(&mdir) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if !p.is_file() {
-                    continue;
-                }
-                let Some(fname) = p.file_name().and_then(std::ffi::OsStr::to_str) else {
-                    continue;
-                };
-                let stem = p
-                    .file_stem()
-                    .and_then(std::ffi::OsStr::to_str)
-                    .unwrap_or("");
-                if !fname.starts_with(".tmp-img-") && active_ids.contains(stem) {
-                    continue;
-                }
-                if !fname.starts_with(".tmp-img-")
-                    && !stem.starts_with("img-cont-")
-                    && !stem.starts_with("img-upload-")
-                    && image_job_file_path(stem)
-                        .ok()
-                        .is_some_and(|jp| jp.is_file())
-                {
-                    continue;
-                }
-                let is_expired = entry
-                    .metadata()
-                    .ok()
-                    .and_then(|m| m.modified().ok())
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .is_some_and(|mtime| now.saturating_sub(mtime.as_secs()) >= orphan_ttl);
-                if is_expired {
-                    let _ = fs::remove_file(&p);
-                }
-            }
-        }
-    }
-
+    sweep_orphaned_image_media(ttl_secs, now, &active_ids);
     Ok(cleaned)
 }
 
