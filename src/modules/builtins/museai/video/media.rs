@@ -322,11 +322,8 @@ pub fn write_vm_file_over_noise(
     Ok(())
 }
 
-fn fetch_external_attachment_bytes(url: &str, proxy_url: Option<&str>) -> Option<Vec<u8>> {
+fn download_attachment_with_proxy(url: &str, proxy_url: Option<&str>) -> Option<Vec<u8>> {
     use std::io::Read;
-    if super::attachment::validate_attachment_string(url).is_err() {
-        return None;
-    }
     let agent = crate::providers::museai::transport::ureq_agent_for_proxy(url, proxy_url).ok()?;
     let response = agent.get(url).call().ok()?;
     let mut reader = response
@@ -339,6 +336,26 @@ fn fetch_external_attachment_bytes(url: &str, proxy_url: Option<&str>) -> Option
         return None;
     }
     Some(buf)
+}
+
+fn fetch_external_attachment_bytes(url: &str, proxy_url: Option<&str>) -> Option<Vec<u8>> {
+    if super::attachment::validate_attachment_string(url).is_err() {
+        return None;
+    }
+    let direct_first = !std::env::var("GW_MUSEAI_MEDIA_BYPASS_PROXY")
+        .ok()
+        .is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "no" | "off"
+            )
+        });
+    if proxy_url.is_some() && direct_first {
+        download_attachment_with_proxy(url, None)
+            .or_else(|| download_attachment_with_proxy(url, proxy_url))
+    } else {
+        download_attachment_with_proxy(url, proxy_url)
+    }
 }
 
 pub(crate) fn resolve_attachment_bytes(

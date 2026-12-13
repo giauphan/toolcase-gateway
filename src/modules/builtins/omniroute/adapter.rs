@@ -70,8 +70,27 @@ impl OmniRouteAdapter {
         let target_path = path_override.unwrap_or(&request.path);
         let body = replace_model(&request.body, model);
         write!(upstream, "{} {} HTTP/1.1\r\n", request.method, target_path)?;
+        let mut inbound_proto: Option<&str> = None;
+        let mut prior_xff: Option<&str> = None;
         for (name, value) in &request.headers {
-            if name.eq_ignore_ascii_case("host")
+            if name.eq_ignore_ascii_case("x-forwarded-proto") {
+                let p = value.split(',').next().unwrap_or("").trim();
+                if p.eq_ignore_ascii_case("https") {
+                    inbound_proto = Some("https");
+                } else if p.eq_ignore_ascii_case("http") {
+                    inbound_proto = Some("http");
+                }
+                continue;
+            }
+            if name.eq_ignore_ascii_case("x-forwarded-for") {
+                let trimmed = value.trim();
+                if !trimmed.is_empty() {
+                    prior_xff = Some(trimmed);
+                }
+                continue;
+            }
+            if name.eq_ignore_ascii_case("x-real-ip")
+                || name.eq_ignore_ascii_case("host")
                 || name.eq_ignore_ascii_case("content-length")
                 || name.eq_ignore_ascii_case("accept-encoding")
                 || HOP_BY_HOP.iter().any(|h| name.eq_ignore_ascii_case(h))
@@ -84,9 +103,23 @@ impl OmniRouteAdapter {
             .peer_addr()
             .map(|a| a.ip().to_string())
             .unwrap_or_else(|_| "unknown".to_string());
+        let xff_chain = match prior_xff {
+            Some(existing) if config.ui_trust_proxy_headers => format!("{existing}, {client_ip}"),
+            _ => client_ip.clone(),
+        };
+        let proto = if config.ui_trust_proxy_headers {
+            inbound_proto.unwrap_or("http")
+        } else {
+            "http"
+        };
+        let host_header = if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]:{port}")
+        } else {
+            format!("{host}:{port}")
+        };
         write!(
             upstream,
-            "Host: {host}:{port}\r\nAccept-Encoding: identity\r\nX-Forwarded-For: {client_ip}\r\nX-Real-Ip: {client_ip}\r\nX-Forwarded-Proto: http\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "Host: {host_header}\r\nAccept-Encoding: identity\r\nX-Forwarded-For: {xff_chain}\r\nX-Real-Ip: {client_ip}\r\nX-Forwarded-Proto: {proto}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
         )?;
         upstream.write_all(&body)?;

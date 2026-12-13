@@ -37,6 +37,16 @@ pub fn prepare_openrouter_payload(raw_body: &[u8], default_model: &str) -> Vec<u
     serde_json::to_vec(&val).unwrap_or_else(|_| raw_body.to_vec())
 }
 
+/// Strips any leading case-insensitive `Bearer ` prefix from an API key token so
+/// `Authorization: Bearer <token>` never duplicates into `Bearer Bearer <token>`.
+pub fn strip_bearer_prefix(credential: &str) -> &str {
+    let mut cur = credential.trim();
+    while cur.len() > 7 && cur[..7].eq_ignore_ascii_case("bearer ") {
+        cur = cur[7..].trim();
+    }
+    cur
+}
+
 /// Determines whether a credential token represents an OpenRouter API key (e.g. `sk-or-v1-...`)
 /// or a browser session cookie.
 pub fn is_openrouter_api_key(credential: &str) -> bool {
@@ -44,10 +54,10 @@ pub fn is_openrouter_api_key(credential: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    trimmed.starts_with("sk-or-")
-        || trimmed.starts_with("sk-")
-        || trimmed.starts_with("Bearer ")
-        || trimmed.starts_with("bearer ")
+    if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+        return !strip_bearer_prefix(trimmed).is_empty();
+    }
+    trimmed.starts_with("sk-or-") || trimmed.starts_with("sk-")
 }
 
 /// Dispatches an evaluation request to the OpenRouter Decision API (`/api/alpha/decisions`).
@@ -73,11 +83,7 @@ pub fn send_openrouter_decision_request(
 
     let clean_cred = credential.trim();
     if is_openrouter_api_key(clean_cred) {
-        let raw_token = clean_cred
-            .strip_prefix("Bearer ")
-            .or_else(|| clean_cred.strip_prefix("bearer "))
-            .map(str::trim)
-            .unwrap_or(clean_cred);
+        let raw_token = strip_bearer_prefix(clean_cred);
         req = req.header("Authorization", format!("Bearer {raw_token}"));
         let ref_url = site_url.unwrap_or("https://github.com/giauphan/toolcase-gateway");
         req = req.header("HTTP-Referer", ref_url);

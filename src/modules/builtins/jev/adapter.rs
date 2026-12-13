@@ -6,7 +6,7 @@ use crate::http_provider::{
 use crate::providers::jev::accounts::JevAccountPool;
 use crate::providers::jev::business::is_retryable;
 use crate::providers::jev::openrouter::{
-    prepare_openrouter_payload, send_openrouter_decision_request,
+    prepare_openrouter_payload, send_openrouter_decision_request, strip_bearer_prefix,
 };
 use crate::providers::jev::route::resolve_jev_route;
 use std::io;
@@ -58,7 +58,7 @@ pub fn handle_jev_models_catalog(
     };
     let base_url = config.jev_base_url.trim_end_matches('/');
     let target_url = format!("{base_url}/api/v1/models/");
-    let is_loopback = base_url.contains("127.0.0.1") || base_url.contains("localhost");
+    let is_loopback = crate::http::is_loopback_origin(base_url);
     let agent =
         crate::runtime::http_pool::pooled_http_agent(crate::runtime::http_pool::HttpAgentOptions {
             bypass_proxy: is_loopback,
@@ -106,16 +106,11 @@ pub fn handle_jev_models_catalog(
     let total = active_candidates.len();
     for (idx, account) in active_candidates.into_iter().enumerate() {
         let is_last = idx + 1 == total;
-        let raw_key = account
-            .api_key
-            .trim()
-            .strip_prefix("Bearer ")
-            .or_else(|| account.api_key.trim().strip_prefix("bearer "))
-            .map(str::trim)
-            .unwrap_or_else(|| account.api_key.trim());
-        let req = agent
-            .get(&target_url)
-            .header("Authorization", format!("Bearer {raw_key}"));
+        let raw_key = strip_bearer_prefix(&account.api_key);
+        let mut req = agent.get(&target_url);
+        if !raw_key.is_empty() {
+            req = req.header("Authorization", format!("Bearer {raw_key}"));
+        }
         match req.call() {
             Ok(response) => {
                 let code = response.status().as_u16();
@@ -245,10 +240,8 @@ pub fn handle_jev_ai(
     };
     let idempotency = header_value(&request.headers, "idempotency-key");
 
-    let is_loopback = base_url.contains("127.0.0.1")
-        || base_url.contains("localhost")
-        || or_base_url.contains("127.0.0.1")
-        || or_base_url.contains("localhost");
+    let is_loopback =
+        crate::http::is_loopback_origin(base_url) || crate::http::is_loopback_origin(or_base_url);
     let failover_config = FailoverConfig {
         timeout: config.io_timeout,
         retry_base_delay_ms: config.retry_base_delay_ms,
@@ -271,16 +264,17 @@ pub fn handle_jev_ai(
         },
         |candidate, agent| match candidate.kind {
             CandidateKind::Direct => {
+                let bare = strip_bearer_prefix(&candidate.api_key);
                 if request.method.eq_ignore_ascii_case("get") {
                     let mut req = agent.get(&target_url);
-                    req = req.header("Authorization", format!("Bearer {}", candidate.api_key));
+                    req = req.header("Authorization", format!("Bearer {bare}"));
                     if let Some(idemp) = idempotency {
                         req = req.header("Idempotency-Key", idemp);
                     }
                     req.call()
                 } else {
                     let mut req = agent.post(&target_url);
-                    req = req.header("Authorization", format!("Bearer {}", candidate.api_key));
+                    req = req.header("Authorization", format!("Bearer {bare}"));
                     req = req.header("Content-Type", "application/json");
                     if let Some(idemp) = idempotency {
                         req = req.header("Idempotency-Key", idemp);
