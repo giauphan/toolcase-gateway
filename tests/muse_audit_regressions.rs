@@ -157,6 +157,7 @@ fn pool_specific_account_respects_cooldown_and_acquire_with_wait_fails_fast() {
 
 #[test]
 fn thread_cleanup_hydrates_credentials_from_registered_pool() {
+    let _guard = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let acc = make_account(
         "acc-hydrate",
         "hatch_session=hydrated_cookie_123",

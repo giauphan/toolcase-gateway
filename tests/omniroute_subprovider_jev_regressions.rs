@@ -58,6 +58,7 @@ fn send_http_request(
 
 #[test]
 fn subprovider_disablement_enforced_across_all_v1_and_alias_routes() {
+    let _env_guard = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let temp_env = std::env::temp_dir().join(format!("subprov_env_{}.env", uuid::Uuid::new_v4()));
     let store = ConfigStore::new(Config::default(), temp_env.clone());
 

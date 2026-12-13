@@ -90,17 +90,24 @@ pub(crate) fn should_mark_account_cooldown(err: &io::Error) -> bool {
 
 const DEFAULT_MEDIA_STATIC_POOL: &str = "static_ip";
 
-fn extract_proxy_host(hostport: &str) -> &str {
+fn split_proxy_host_port(hostport: &str) -> (&str, Option<u16>) {
     let authority = hostport.split(['/', '?', '#']).next().unwrap_or(hostport);
     if let Some(after_bracket) = authority.strip_prefix('[') {
-        after_bracket.split(']').next().unwrap_or("")
+        let (host, rest) = after_bracket.split_once(']').unwrap_or((after_bracket, ""));
+        let port = rest.strip_prefix(':').and_then(|p| p.parse::<u16>().ok());
+        (host, port)
+    } else if let Some((host, port_str)) = authority.rsplit_once(':') {
+        if !host.contains(':') {
+            return (host, port_str.parse::<u16>().ok());
+        }
+        (authority, None)
     } else {
-        authority.split(':').next().unwrap_or("")
+        (authority, None)
     }
 }
 
 fn is_proxy_guard_host(hostport: &str) -> bool {
-    let host = extract_proxy_host(hostport);
+    let (host, port) = split_proxy_host_port(hostport);
     let lower = host.to_ascii_lowercase();
     lower == "localhost"
         || lower == "127.0.0.1"
@@ -109,14 +116,17 @@ fn is_proxy_guard_host(hostport: &str) -> bool {
         || lower == "proxy_guard"
         || lower == "proxyguard"
         || lower.starts_with("proxy-guard.")
+        || lower.starts_with("proxy_guard.")
         || lower.ends_with(".proxy-guard")
+        || port == Some(3128)
 }
 
 fn looks_like_direct_residential_upstream(user: &str, hostport: &str) -> bool {
-    if is_proxy_guard_host(hostport) || user.contains('~') {
+    if user.contains('~') {
         return false;
     }
-    let host_lower = extract_proxy_host(hostport).to_ascii_lowercase();
+    let (host, _) = split_proxy_host_port(hostport);
+    let host_lower = host.to_ascii_lowercase();
     let user_lower = user.to_ascii_lowercase();
     let resi_host = [
         "dataimpulse.com",
@@ -137,7 +147,9 @@ fn looks_like_direct_residential_upstream(user: &str, hostport: &str) -> bool {
     let resi_user = user_lower.contains("_cr.")
         || user_lower.contains("__cr.")
         || user_lower.contains("-cc-")
+        || user_lower.contains("-country-")
         || user_lower.contains("sessid")
+        || user_lower.contains("-session-")
         || user_lower.contains("_sid.");
     resi_host || resi_user
 }

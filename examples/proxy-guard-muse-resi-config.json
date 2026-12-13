@@ -9,7 +9,7 @@
   "block_telemetry": true,
   "block_media": true,
   "block_fonts": true,
-  "default_route": "direct",
+  "default_route": "forward_upstream",
   "upstream_proxies": [
     {
       "name": "resi-us-primary",
@@ -87,46 +87,6 @@
       "name": "BypassDirect: Public Static CDN (0 GB RESI)"
     },
     {
-      "domain": "muse.ai",
-      "action": "forward",
-      "name": "Muse AI Auth & Session Bootstrap (honors caller pool: residential for chat, static_ip for video/image)"
-    },
-    {
-      "domain": "api.muse.ai",
-      "action": "forward",
-      "name": "Muse AI API Subdomain (honors caller pool)"
-    },
-    {
-      "domain": "auth.muse.ai",
-      "action": "forward",
-      "name": "Muse AI Auth Subdomain (honors caller pool)"
-    },
-    {
-      "domain": "hatch.metaaivm.com",
-      "action": "forward",
-      "name": "Muse Hatch CVM Noise XX WebSocket Gateway (honors caller pool: residential for chat, static_ip for video/image)"
-    },
-    {
-      "domain": "*.metaaivm.com",
-      "action": "forward",
-      "name": "Muse Dedicated CVM Nodes vm-*.metaaivm.com (honors caller pool)"
-    },
-    {
-      "domain": "auth.meta.com",
-      "action": "forward",
-      "name": "Meta OAuth Handshake (honors caller pool)"
-    },
-    {
-      "domain": "challenges.cloudflare.com",
-      "action": "forward",
-      "name": "Cloudflare Turnstile Challenge (honors caller pool)"
-    },
-    {
-      "domain": "*.challenges.cloudflare.com",
-      "action": "forward",
-      "name": "Cloudflare Turnstile Subdomains (honors caller pool)"
-    },
-    {
       "domain": "*.googletagmanager.com",
       "action": "reject",
       "name": "Reject GTM Telemetry"
@@ -158,6 +118,11 @@
     },
     "auth_whitelisted_domains": []
   },
-  "whitelist_domains": [],
+  "whitelist_domains": [
+    "muse.ai",
+    "metaaivm.com",
+    "auth.meta.com",
+    "challenges.cloudflare.com"
+  ],
   "custom_blocked_domains": []
 }

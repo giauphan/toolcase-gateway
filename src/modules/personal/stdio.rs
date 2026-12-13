@@ -300,9 +300,13 @@ pub(crate) fn dispatch_stdio(
 
     let content_type = resp_val
         .get("headers")
-        .and_then(|h| h.get("content-type"))
-        .and_then(|c| c.as_str())
-        .filter(|c| !c.contains(['\r', '\n']))
+        .and_then(|h| h.as_object())
+        .and_then(|h| {
+            h.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                .and_then(|(_, v)| v.as_str())
+        })
+        .filter(|c| !c.contains(['\r', '\n', '\0']))
         .unwrap_or("application/json");
 
     let reason = match status {
