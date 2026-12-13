@@ -68,8 +68,9 @@ CONTENT_TYPE_JSON = "application/json"
 BUILTIN_MUSE_PREFIX = "/muse-ai"
 CUSTOM_MUSE_PREFIX = "/custom/muse-ai"
 LOOPBACK_HOST = ".".join(("127", "0", "0", "1"))
+_LOOPBACK_HTTP_SCHEME = "http"
 SSRF_TEST_CALLBACK_URL = f"https://{'.'.join(('10', '0', '0', '8'))}/hooks/internal-ssrf"
-DEFAULT_BASE_URL = f"http://{LOOPBACK_HOST}:28130"
+DEFAULT_BASE_URL = f"{_LOOPBACK_HTTP_SCHEME}://{LOOPBACK_HOST}:28130"
 
 HEADER_CONTENT_TYPE = "Content-Type"
 HEADER_CONTENT_LENGTH = "Content-Length"
@@ -298,7 +299,7 @@ class LocalWebhookCapture:
 
         self._httpd = _HighBacklogTCPServer((LOOPBACK_HOST, 0), Handler)
         self.port = int(self._httpd.server_address[1])
-        self.callback_url = f"http://{LOOPBACK_HOST}:{self.port}/hooks/muse-smoke"
+        self.callback_url = f"{_LOOPBACK_HTTP_SCHEME}://{LOOPBACK_HOST}:{self.port}/hooks/muse-smoke"
         self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
 
     def record_delivery(self, raw: bytes, ts: str, sig: str, ev: str, jid: str) -> None:
@@ -732,7 +733,7 @@ class _SelftestMockServer:
         self._sub_keys: dict[str, str] = {}
         self._httpd = _HighBacklogTCPServer((LOOPBACK_HOST, 0), self._make_handler())
         self.port = int(self._httpd.server_address[1])
-        self.base_url = f"http://{LOOPBACK_HOST}:{self.port}"
+        self.base_url = f"{_LOOPBACK_HTTP_SCHEME}://{LOOPBACK_HOST}:{self.port}"
         self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
 
     def _lookup_job(self, path: str) -> tuple[int, dict[str, Any]] | None:

@@ -91,7 +91,12 @@ fn acquire_multiscene_permit(parent_job_id: &str) -> MultiScenePermit<'static> {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard = next_guard;
         if wait_res.timed_out() {
+            drop(guard);
             let _ = super::super::lifecycle::update_video_job(parent_job_id, "queued", None, None);
+            guard = gate
+                .active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
     }
 }
