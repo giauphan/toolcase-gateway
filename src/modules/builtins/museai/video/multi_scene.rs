@@ -384,6 +384,220 @@ where
     execute_multi_scene_with_stitcher(req, plan, config, &FfmpegStitcher, request_completion)
 }
 
+fn init_scene_manifest(parent_job_id: &str, plan: &MultiScenePlan) -> MultiSceneManifest {
+    MultiSceneManifest {
+        parent_job_id: parent_job_id.to_string(),
+        total_scenes: plan.scenes.len(),
+        completed_scenes: 0,
+        current_scene: 1,
+        continuity: plan.continuity,
+        auto_expanded: plan.auto_expanded,
+        stitched: false,
+        actual_duration_secs: None,
+        scenes: plan
+            .scenes
+            .iter()
+            .map(|s| SceneProgressRecord {
+                scene_index: s.index,
+                title: s.title.clone(),
+                clip_job_id: format!("{parent_job_id}-s{}", s.index),
+                prompt: s.prompt.clone(),
+                duration: s.duration,
+                status: "pending".to_string(),
+                video_url: String::new(),
+                continuity_frame_id: None,
+                error: None,
+            })
+            .collect(),
+    }
+}
+
+fn touch_parent_job_processing(job_id: &str, last_thread_id: Option<&str>) {
+    if let Err(e) =
+        super::super::lifecycle::update_video_job(job_id, "processing", None, last_thread_id)
+    {
+        log_warn(&format!(
+            "Failed to touch parent job {job_id} activity: {e}"
+        ));
+    }
+}
+
+fn is_non_retryable_scene_io_error(err: &io::Error) -> bool {
+    let is_approval = err
+        .get_ref()
+        .and_then(
+            <dyn std::error::Error + Send + Sync>::downcast_ref::<
+                crate::providers::museai::MuseApprovalRequired,
+            >,
+        )
+        .is_some();
+    is_approval || err.kind() == io::ErrorKind::InvalidInput
+}
+
+fn execute_single_scene_attempt<F>(
+    clip_payload: &[u8],
+    config: &Config,
+    scene_index: usize,
+    total_scenes: usize,
+    request_completion: &F,
+) -> Result<(String, Option<String>), (io::Error, bool)>
+where
+    F: Fn(&[u8], &Config, ArtifactWait) -> io::Result<String>,
+{
+    let completion =
+        request_completion(clip_payload, config, ArtifactWait::Video).map_err(|e| {
+            let non_retryable = is_non_retryable_scene_io_error(&e);
+            (e, non_retryable)
+        })?;
+    parse_clip_completion(&completion, scene_index, total_scenes).map_err(|(kind, msg)| {
+        let non_retryable =
+            kind == io::ErrorKind::InvalidInput || msg.to_ascii_lowercase().contains("declined");
+        (io::Error::new(kind, msg), non_retryable)
+    })
+}
+
+fn run_scene_with_retry<F>(
+    clip_payload: &[u8],
+    config: &Config,
+    scene_index: usize,
+    total_scenes: usize,
+    request_completion: &F,
+) -> io::Result<(String, Option<String>)>
+where
+    F: Fn(&[u8], &Config, ArtifactWait) -> io::Result<String>,
+{
+    const MAX_SCENE_ATTEMPTS: usize = 2;
+    let mut last_err = io::Error::other("scene execution did not run");
+    for attempt in 1..=MAX_SCENE_ATTEMPTS {
+        match execute_single_scene_attempt(
+            clip_payload,
+            config,
+            scene_index,
+            total_scenes,
+            request_completion,
+        ) {
+            Ok(parsed) => return Ok(parsed),
+            Err((err, non_retryable)) => {
+                last_err = err;
+                if non_retryable || attempt == MAX_SCENE_ATTEMPTS {
+                    break;
+                }
+                log_warn(&format!(
+                    "Scene {scene_index}/{total_scenes} attempt {attempt} failed transiently; retrying scene once"
+                ));
+            }
+        }
+    }
+    Err(last_err)
+}
+
+fn fail_scene_and_notify_webhook(
+    req: &ValidatedVideoRequest,
+    manifest: &mut MultiSceneManifest,
+    idx: usize,
+    scene_index: usize,
+    last_thread_id: Option<&str>,
+    err: &io::Error,
+) {
+    let err_msg = format!(
+        "Scene {scene_index}/{} failed: {err}",
+        manifest.total_scenes
+    );
+    let (parent_status, approval_status) = classify_scene_error(err);
+    record_scene_failure(
+        manifest,
+        idx,
+        parent_status,
+        approval_status,
+        last_thread_id,
+        &err_msg,
+    );
+    crate::providers::museai::webhook::dispatch_webhook_async(
+        req.webhook.as_ref(),
+        "video.failed",
+        &req.allocated_job_id,
+        serde_json::json!({
+            "id": req.allocated_job_id,
+            "object": "video.generation",
+            "status": parent_status,
+            "error_message": err_msg
+        }),
+    );
+}
+
+fn resolve_scene_clip_artifact(
+    raw_video_url: String,
+    clip_job_id: &str,
+    config: &Config,
+    local_clip_paths: &mut Vec<PathBuf>,
+) -> (String, &'static str, bool) {
+    let has_local_clip =
+        has_video_media(clip_job_id) || try_cache_remote_clip(&raw_video_url, clip_job_id, config);
+    if has_local_clip {
+        local_clip_paths.push(video_media_path(clip_job_id));
+        return (
+            format!("/muse-ai/v1/videos/{clip_job_id}/content"),
+            "completed",
+            true,
+        );
+    }
+    let clip_url = if is_vm_media_url(&raw_video_url) {
+        format!("/muse-ai/v1/videos/{clip_job_id}/content")
+    } else {
+        raw_video_url
+    };
+    (clip_url, "artifact_reported", false)
+}
+
+fn finalize_stitched_or_fallback_video<S: VideoStitcherPort>(
+    req: &ValidatedVideoRequest,
+    stitcher: &S,
+    manifest: &mut MultiSceneManifest,
+    local_clip_paths: &[PathBuf],
+    last_thread_id: Option<&str>,
+) -> io::Result<(String, &'static str, bool)> {
+    if local_clip_paths.len() != manifest.total_scenes {
+        let fallback_url = manifest
+            .scenes
+            .first()
+            .map(|s| s.video_url.clone())
+            .unwrap_or_default();
+        return Ok((fallback_url, "artifact_reported", false));
+    }
+
+    let output_path = video_media_path(&req.allocated_job_id);
+    if let Err(stitch_err) =
+        stitcher.stitch_clips(local_clip_paths, &output_path, Some(&req.aspect_ratio))
+    {
+        let err_msg = format!(
+            "Failed to stitch {} scene clips: {stitch_err}",
+            manifest.total_scenes
+        );
+        if let Err(e) = super::super::lifecycle::update_video_job_with_error(
+            &req.allocated_job_id,
+            "failed",
+            None,
+            last_thread_id,
+            Some(&err_msg),
+        ) {
+            log_warn(&format!(
+                "Failed to mark stitched failure for {}: {e}",
+                req.allocated_job_id
+            ));
+        }
+        return Err(io::Error::other(err_msg));
+    }
+
+    manifest.stitched = true;
+    manifest.actual_duration_secs = stitcher.probe_duration_secs(&output_path);
+    save_manifest_best_effort(manifest, "stitched");
+    Ok((
+        format!("/muse-ai/v1/videos/{}/content", req.allocated_job_id),
+        "completed",
+        true,
+    ))
+}
+
 /// Executes a multi-scene video plan sequentially against an injected [`VideoStitcherPort`].
 pub fn execute_multi_scene_with_stitcher<S, F>(
     req: ValidatedVideoRequest,
@@ -397,31 +611,7 @@ where
     F: Fn(&[u8], &Config, ArtifactWait) -> io::Result<String>,
 {
     let total_scenes = plan.scenes.len();
-    let mut manifest = MultiSceneManifest {
-        parent_job_id: req.allocated_job_id.clone(),
-        total_scenes,
-        completed_scenes: 0,
-        current_scene: 1,
-        continuity: plan.continuity,
-        auto_expanded: plan.auto_expanded,
-        stitched: false,
-        actual_duration_secs: None,
-        scenes: plan
-            .scenes
-            .iter()
-            .map(|s| SceneProgressRecord {
-                scene_index: s.index,
-                title: s.title.clone(),
-                clip_job_id: format!("{}-s{}", req.allocated_job_id, s.index),
-                prompt: s.prompt.clone(),
-                duration: s.duration,
-                status: "pending".to_string(),
-                video_url: String::new(),
-                continuity_frame_id: None,
-                error: None,
-            })
-            .collect(),
-    };
+    let mut manifest = init_scene_manifest(&req.allocated_job_id, &plan);
     save_manifest_best_effort(&manifest, "init");
 
     let mut local_clip_paths: Vec<PathBuf> = Vec::with_capacity(total_scenes);
@@ -441,19 +631,7 @@ where
             manifest.scenes[idx].continuity_frame_id = Some(frame_id.to_string());
         }
         save_manifest_best_effort(&manifest, "scene start");
-
-        // Refresh parent job activity with "processing" status for tg-bot & Studio polling.
-        if let Err(e) = super::super::lifecycle::update_video_job(
-            &req.allocated_job_id,
-            "processing",
-            None,
-            last_thread_id.as_deref(),
-        ) {
-            log_warn(&format!(
-                "Failed to touch parent job {} activity: {e}",
-                req.allocated_job_id
-            ));
-        }
+        touch_parent_job_processing(&req.allocated_job_id, last_thread_id.as_deref());
 
         let clip_attachments = build_clip_attachments(scene, used_continuity);
         let clip_payload = build_clip_request_payload(
@@ -464,72 +642,22 @@ where
             used_continuity.is_some(),
         )?;
 
-        const MAX_SCENE_ATTEMPTS: usize = 2;
-        let mut scene_outcome: Result<(String, Option<String>), io::Error> =
-            Err(io::Error::other("scene execution did not run"));
-        for attempt in 1..=MAX_SCENE_ATTEMPTS {
-            match request_completion(&clip_payload, config, ArtifactWait::Video) {
-                Ok(c) => match parse_clip_completion(&c, scene.index, total_scenes) {
-                    Ok(parsed) => {
-                        scene_outcome = Ok(parsed);
-                        break;
-                    }
-                    Err((kind, err_msg)) => {
-                        let non_retryable = kind == io::ErrorKind::InvalidInput
-                            || err_msg.to_ascii_lowercase().contains("declined");
-                        scene_outcome = Err(io::Error::new(kind, err_msg));
-                        if non_retryable || attempt == MAX_SCENE_ATTEMPTS {
-                            break;
-                        }
-                        log_warn(&format!(
-                            "Scene {}/{total_scenes} attempt {attempt} returned no usable clip; retrying once",
-                            scene.index
-                        ));
-                    }
-                },
-                Err(e) => {
-                    let is_approval = e
-                        .get_ref()
-                        .and_then(|inner| {
-                            inner.downcast_ref::<crate::providers::museai::MuseApprovalRequired>()
-                        })
-                        .is_some();
-                    let non_retryable = is_approval || e.kind() == io::ErrorKind::InvalidInput;
-                    scene_outcome = Err(e);
-                    if non_retryable || attempt == MAX_SCENE_ATTEMPTS {
-                        break;
-                    }
-                    log_warn(&format!(
-                        "Scene {}/{total_scenes} attempt {attempt} failed transiently; retrying scene once",
-                        scene.index
-                    ));
-                }
-            }
-        }
-
-        let (raw_video_url, tid) = match scene_outcome {
+        let (raw_video_url, tid) = match run_scene_with_retry(
+            &clip_payload,
+            config,
+            scene.index,
+            total_scenes,
+            &request_completion,
+        ) {
             Ok(parsed) => parsed,
             Err(e) => {
-                let err_msg = format!("Scene {}/{total_scenes} failed: {e}", scene.index);
-                let (parent_status, approval_status) = classify_scene_error(&e);
-                record_scene_failure(
+                fail_scene_and_notify_webhook(
+                    &req,
                     &mut manifest,
                     idx,
-                    parent_status,
-                    approval_status,
+                    scene.index,
                     last_thread_id.as_deref(),
-                    &err_msg,
-                );
-                crate::providers::museai::webhook::dispatch_webhook_async(
-                    req.webhook.as_ref(),
-                    "video.failed",
-                    &req.allocated_job_id,
-                    serde_json::json!({
-                        "id": req.allocated_job_id,
-                        "object": "video.generation",
-                        "status": parent_status,
-                        "error_message": err_msg
-                    }),
+                    &e,
                 );
                 return Err(e);
             }
@@ -538,72 +666,26 @@ where
             last_thread_id = tid;
         }
 
-        let has_local_clip = has_video_media(&clip_job_id)
-            || try_cache_remote_clip(&raw_video_url, &clip_job_id, config);
-        let (clip_url, clip_status) = if has_local_clip {
-            local_clip_paths.push(video_media_path(&clip_job_id));
-            (
-                format!("/muse-ai/v1/videos/{clip_job_id}/content"),
-                "completed",
-            )
-        } else if is_vm_media_url(&raw_video_url) {
-            (
-                format!("/muse-ai/v1/videos/{clip_job_id}/content"),
-                "artifact_reported",
-            )
-        } else {
-            (raw_video_url, "artifact_reported")
-        };
+        let (clip_url, clip_status, has_local_clip) =
+            resolve_scene_clip_artifact(raw_video_url, &clip_job_id, config, &mut local_clip_paths);
 
         manifest.scenes[idx].video_url = clip_url;
         manifest.scenes[idx].status = clip_status.to_string();
         manifest.completed_scenes += 1;
         save_manifest_best_effort(&manifest, "scene complete");
 
-        prev_frame_image_id = if idx + 1 < total_scenes && plan.continuity && has_local_clip {
-            extract_continuity_frame(stitcher, &clip_job_id)
-        } else {
-            None
-        };
+        prev_frame_image_id = (idx + 1 < total_scenes && plan.continuity && has_local_clip)
+            .then(|| extract_continuity_frame(stitcher, &clip_job_id))
+            .flatten();
     }
 
-    let (final_video_url, final_status, media_validated) = if local_clip_paths.len() == total_scenes
-    {
-        let output_path = video_media_path(&req.allocated_job_id);
-        if let Err(stitch_err) =
-            stitcher.stitch_clips(&local_clip_paths, &output_path, Some(&req.aspect_ratio))
-        {
-            let err_msg = format!("Failed to stitch {total_scenes} scene clips: {stitch_err}");
-            if let Err(e) = super::super::lifecycle::update_video_job_with_error(
-                &req.allocated_job_id,
-                "failed",
-                None,
-                last_thread_id.as_deref(),
-                Some(&err_msg),
-            ) {
-                log_warn(&format!(
-                    "Failed to mark stitched failure for {}: {e}",
-                    req.allocated_job_id
-                ));
-            }
-            return Err(io::Error::other(err_msg));
-        }
-        manifest.stitched = true;
-        manifest.actual_duration_secs = stitcher.probe_duration_secs(&output_path);
-        save_manifest_best_effort(&manifest, "stitched");
-        (
-            format!("/muse-ai/v1/videos/{}/content", req.allocated_job_id),
-            "completed",
-            true,
-        )
-    } else {
-        let fallback_url = manifest
-            .scenes
-            .first()
-            .map(|s| s.video_url.clone())
-            .unwrap_or_default();
-        (fallback_url, "artifact_reported", false)
-    };
+    let (final_video_url, final_status, media_validated) = finalize_stitched_or_fallback_video(
+        &req,
+        stitcher,
+        &mut manifest,
+        &local_clip_paths,
+        last_thread_id.as_deref(),
+    )?;
 
     let mut response = persist_completed_parent_job(
         &req,

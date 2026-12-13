@@ -270,6 +270,17 @@ fn test_system_catalog_decoupled_external_sources_and_schema() {
     assert!(fields.iter().any(|f| f["key"] == "csrf_token"));
     assert!(fields.iter().any(|f| f["key"] == "enabled"));
 
+    let muse_entry = catalog
+        .iter()
+        .find(|c| c.id == "muse-ai")
+        .expect("muse-ai must be present in system catalog");
+    assert_eq!(
+        muse_entry.source.as_deref(),
+        Some("https://github.com/giauphan/gateway-modules/tree/main/modules/muse-ai")
+    );
+    assert!(muse_entry.capabilities.iter().any(|c| c == "video"));
+    assert!(muse_entry.capabilities.iter().any(|c| c == "image"));
+
     // Verify in-tree starter kit documentation exists
     let starter_kit_readme = std::path::Path::new("examples/modules/README.md");
     assert!(

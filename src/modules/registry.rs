@@ -66,6 +66,7 @@ fn resolve_personal_icon_and_short_name(
             "tiktok-studio" | "TikTok-Creator-Studio-Adapter" => "♬".to_string(),
             "facebook-suite" => "ⓕ".to_string(),
             "proxy-guard" => "🛡️".to_string(),
+            "muse-ai" => "🎬".to_string(),
             _ => "◫".to_string(),
         });
 
@@ -77,6 +78,7 @@ fn resolve_personal_icon_and_short_name(
             }
             "facebook-suite" => Some("Meta Business Suite".to_string()),
             "proxy-guard" => Some("Proxy Guard".to_string()),
+            "muse-ai" => Some("Muse AI".to_string()),
             _ => None,
         });
 

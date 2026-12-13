@@ -25,6 +25,106 @@ fn schema_field(
     Value::Object(obj)
 }
 
+fn secret_schema_field(key: &str, label: &str, placeholder: &str, desc: &str) -> Value {
+    json!({
+        "key": key,
+        "label": label,
+        "type": "password",
+        "secret": true,
+        "placeholder": placeholder,
+        "description": desc,
+    })
+}
+
+/// Returns the rich UI `config_schema` for standalone `muse-ai` matching `modules/muse-ai/module.json`.
+pub fn muse_ai_config_schema() -> Value {
+    json!({
+        "title": "Muse AI Standalone Module Configuration",
+        "module_id": "muse-ai",
+        "namespace": "/custom/muse-ai",
+        "har_endpoint": "/custom/muse-ai/har/import",
+        "har_hint": "Drop muse.ai.har here or select file (.har, .json) to auto-extract session cookies, WebSocket auth/notary tokens, and VM ID into the multi-account pool",
+        "fields": [
+            schema_field(
+                "base_url",
+                "Muse Base URL",
+                "text",
+                Some("https://muse.ai"),
+                Some(json!("https://muse.ai")),
+                "Upstream Muse AI web origin",
+            ),
+            secret_schema_field(
+                "cookie",
+                "Default Session Cookie",
+                "hatch_sess=...",
+                "Primary Muse AI browser session cookie (or use HAR import / /accounts API for multi-account pooling)",
+            ),
+            secret_schema_field(
+                "proxy_url",
+                "Upstream HTTP/HTTPS Proxy URL",
+                "http://user:pass@127.0.0.1:3128",
+                "Optional HTTP CONNECT proxy for both REST bootstrap/cleanup and Noise XX WebSockets",
+            ),
+            schema_field(
+                "max_concurrent_per_account",
+                "Max Concurrent Requests / Account",
+                "number",
+                None,
+                Some(json!(2)),
+                "Per-account lease concurrency cap",
+            ),
+            schema_field(
+                "account_cooldown_secs",
+                "Account Cooldown (seconds)",
+                "number",
+                None,
+                Some(json!(120)),
+                "Cooldown duration applied only on auth/quota/proxy-auth errors",
+            ),
+            schema_field(
+                "round_robin_enabled",
+                "Enable Multi-Account Round-Robin",
+                "boolean",
+                None,
+                Some(json!(true)),
+                "Rotate across healthy pooled accounts",
+            ),
+            schema_field(
+                "rotation_strategy",
+                "Pool Rotation Strategy",
+                "text",
+                Some("least_loaded_round_robin | round_robin"),
+                Some(json!("least_loaded_round_robin")),
+                "Account selection policy across idle slots",
+            ),
+            schema_field(
+                "auto_cleanup_threads",
+                "Auto-Cleanup Remote & Local Threads",
+                "boolean",
+                None,
+                Some(json!(true)),
+                "Automatically purge expired CVM sessions, image_jobs, video_jobs, and multi-scene clips",
+            ),
+            schema_field(
+                "thread_retention_secs",
+                "Thread & Media Retention TTL (seconds)",
+                "number",
+                None,
+                Some(json!(7200)),
+                "Retention window in seconds (0 = ephemeral immediate CVM thread deletion)",
+            ),
+            schema_field(
+                "approval_mode",
+                "Scoped Sentinel Approval Mode",
+                "text",
+                Some("off | observe | on"),
+                Some(json!("off")),
+                "Automatic scoped approval mode for Muse Sentinel prompts",
+            ),
+        ]
+    })
+}
+
 /// Returns the rich UI `config_schema` for `proxy-guard` matching `modules/proxy-guard/module.json`.
 pub fn proxy_guard_config_schema() -> Value {
     json!({

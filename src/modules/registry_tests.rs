@@ -264,3 +264,65 @@ fn test_empty_or_fieldless_config_schema_falls_back_to_catalog_schema() {
         .iter()
         .any(|f| f["key"].as_str() == Some("upstream_proxy_pool")));
 }
+
+#[test]
+fn test_muse_ai_catalog_and_generic_schema_upgrade() {
+    let catalog = crate::gateway::modules::get_system_module_catalog();
+    let muse_cat = catalog
+        .iter()
+        .find(|c| c.id == "muse-ai")
+        .expect("muse-ai must be present in system catalog");
+    assert_eq!(muse_cat.namespace, "/custom/muse-ai");
+    assert_eq!(muse_cat.short_name.as_deref(), Some("Muse AI"));
+    assert_eq!(muse_cat.icon.as_deref(), Some("🎬"));
+    assert_eq!(
+        muse_cat.source.as_deref(),
+        Some("https://github.com/giauphan/gateway-modules/tree/main/modules/muse-ai")
+    );
+    assert_eq!(
+        muse_cat.doc_url.as_deref(),
+        Some("https://github.com/giauphan/gateway-modules/tree/main/modules/muse-ai#readme")
+    );
+    let schema = muse_cat
+        .config_schema
+        .as_ref()
+        .expect("muse-ai catalog config_schema");
+    assert_eq!(
+        schema.get("har_endpoint").and_then(|v| v.as_str()),
+        Some("/custom/muse-ai/har/import")
+    );
+    let cat_fields = schema["fields"].as_array().expect("muse-ai schema fields");
+    assert!(cat_fields
+        .iter()
+        .any(|f| f["key"] == "cookie" && f["secret"] == true));
+    assert!(cat_fields
+        .iter()
+        .any(|f| f["key"] == "proxy_url" && f["secret"] == true));
+    assert!(cat_fields.iter().any(|f| f["key"] == "round_robin_enabled"));
+
+    let mut reg = ModuleRegistry::new();
+    let mut legacy_muse =
+        sample_manifest("muse-ai", "Muse AI Standalone Module", "/custom/muse-ai");
+    legacy_muse.config_schema = Some(crate::gateway::modules::default_module_config_schema(
+        "muse-ai",
+        "Muse AI Standalone Module",
+        "/custom/muse-ai",
+    ));
+    reg.register_personal_module(legacy_muse).unwrap();
+    reg.backfill_all_module_documentation();
+
+    let desc = reg.get_module("muse-ai").unwrap();
+    assert_eq!(desc.icon.as_deref(), Some("🎬"));
+    assert_eq!(desc.short_name.as_deref(), Some("Muse AI"));
+    let upgraded = desc
+        .config_schema
+        .as_ref()
+        .expect("upgraded muse-ai schema");
+    assert!(!crate::gateway::modules::is_default_module_config_schema(
+        upgraded
+    ));
+    assert_eq!(
+        upgraded["har_endpoint"].as_str(),
+        Some("/custom/muse-ai/har/import")
+    );
+}

@@ -49,6 +49,10 @@ fn derive_catalog_docs(
             "https://github.com/giauphan/gateway-modules/tree/main/modules/proxy-guard#readme"
                 .to_string(),
         ),
+        "muse-ai" => Some(
+            "https://github.com/giauphan/gateway-modules/tree/main/modules/muse-ai#readme"
+                .to_string(),
+        ),
         "cohere-provider" => Some("https://docs.cohere.com".to_string()),
         "claude-adapter" => Some("https://docs.anthropic.com".to_string()),
         "groq-fast" => Some("https://console.groq.com/docs".to_string()),
@@ -461,6 +465,27 @@ pub fn get_system_module_catalog() -> Vec<SystemCatalogModule> {
             Some("🛡️"),
             Some("https://github.com/giauphan/gateway-modules/tree/main/modules/proxy-guard"),
             Some(super::catalog_schemas::proxy_guard_config_schema()),
+        ),
+        rich_catalog_item(
+            "muse-ai",
+            "Muse AI Standalone Module",
+            Some("Muse AI"),
+            "Standalone Noise XX CVM chat, image & 60s multi-scene video generator with multi-account pool, HAR import, tg-bot metadata/webhooks, and MCP tools",
+            "/custom/muse-ai",
+            &[
+                "chat_completions",
+                "chat",
+                "models",
+                "image",
+                "video",
+                "threads",
+                "cron",
+                "mcp",
+                "persistent_stdio",
+            ],
+            Some("🎬"),
+            Some("https://github.com/giauphan/gateway-modules/tree/main/modules/muse-ai"),
+            Some(super::catalog_schemas::muse_ai_config_schema()),
         ),
     ]
 }
