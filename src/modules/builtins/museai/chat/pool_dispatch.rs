@@ -88,6 +88,95 @@ pub(crate) fn should_mark_account_cooldown(err: &io::Error) -> bool {
         || lower.contains("vm offline")
 }
 
+const DEFAULT_MEDIA_STATIC_POOL: &str = "static_ip";
+
+fn is_loopback_proxy_host(hostport: &str) -> bool {
+    let authority = hostport.split(['/', '?', '#']).next().unwrap_or(hostport);
+    let host = if let Some(after_bracket) = authority.strip_prefix('[') {
+        after_bracket.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+}
+
+/// Rewrites a proxy URL for Muse video/image generation so it routes strictly through a static
+/// proxy pool (e.g. `static_ip~`) instead of `residential~<COUNTRY>~<session_id>~...` or `~clean`
+/// (which can overflow to metered residential bandwidth in `proxy-guard`).
+pub fn rewrite_proxy_url_for_static_media(raw_proxy_url: &str, static_pool: &str) -> String {
+    let trimmed = raw_proxy_url.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let pool = static_pool.trim().trim_matches('~');
+    let target_pool = if pool.is_empty() {
+        DEFAULT_MEDIA_STATIC_POOL
+    } else {
+        pool
+    };
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return trimmed.to_string();
+    };
+    let (authority, suffix) = match rest.find(['/', '?', '#']) {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    if let Some((userinfo, hostport)) = authority.rsplit_once('@') {
+        let (user, pass_opt) = match userinfo.split_once(':') {
+            Some((u, p)) => (u, Some(p)),
+            None => (userinfo, None),
+        };
+        let lower_user = user.to_ascii_lowercase();
+        let needs_static_rewrite = user.contains('~')
+            || lower_user.starts_with("residential")
+            || lower_user.starts_with("resi")
+            || lower_user.starts_with("clean")
+            || is_loopback_proxy_host(hostport);
+        if needs_static_rewrite {
+            // Trailing `~` ensures proxy-guard's `parse_tilde_routing` parses `[pool, ""]`
+            // as `pool = Some(target_pool)` with `country = None`, `session_id = None`,
+            // and `dynamic_clean = false` (never falling back to residential).
+            let new_userinfo = match pass_opt {
+                Some(pass) => format!("{target_pool}~:{pass}"),
+                None => format!("{target_pool}~"),
+            };
+            return format!("{scheme}://{new_userinfo}@{hostport}{suffix}");
+        }
+        return trimmed.to_string();
+    }
+    if is_loopback_proxy_host(authority) {
+        return format!("{scheme}://{target_pool}~@{authority}{suffix}");
+    }
+    trimmed.to_string()
+}
+
+/// Applies static-only proxy routing for Muse video and image generation flows.
+/// Chat requests (`ArtifactWait::None`) keep their configured proxy unchanged.
+pub(crate) fn apply_static_media_proxy(config: &mut Config, artifact_wait: ArtifactWait) {
+    if !matches!(artifact_wait, ArtifactWait::Video | ArtifactWait::Image) {
+        return;
+    }
+    if let Some(explicit_static) = std::env::var("GW_MUSEAI_MEDIA_PROXY_URL")
+        .ok()
+        .or_else(|| std::env::var("GW_MUSEAI_STATIC_PROXY_URL").ok())
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+    {
+        config.museai_proxy_url = explicit_static;
+        return;
+    }
+    if config.museai_proxy_url.trim().is_empty() {
+        return;
+    }
+    let static_pool = std::env::var("GW_MUSEAI_MEDIA_STATIC_POOL")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| DEFAULT_MEDIA_STATIC_POOL.to_string());
+    config.museai_proxy_url =
+        rewrite_proxy_url_for_static_media(&config.museai_proxy_url, &static_pool);
+}
+
 fn acquire_account_with_wait(
     pool: &MuseAccountPool,
     exclude_ids: &[String],
@@ -115,7 +204,9 @@ pub fn request_museai_chat_completion_with_pool(
         .and_then(|v| v.get("job_id").and_then(|j| j.as_str()).map(str::to_string));
 
     let Some(pool) = pool.filter(|p| p.has_enabled_accounts()) else {
-        let bootstrapped = bootstrap_museai_config(config)?;
+        let mut effective_cfg = config.clone();
+        apply_static_media_proxy(&mut effective_cfg, artifact_wait);
+        let bootstrapped = bootstrap_museai_config(&effective_cfg)?;
         return execute_museai_chat_attempt(
             request_body,
             &prompt,
@@ -207,7 +298,8 @@ fn run_leased_attempt(
     artifact_wait: ArtifactWait,
 ) -> io::Result<String> {
     let acc_id = lease.account_id();
-    let (acc_cfg, _) = lease.effective_config(base_config);
+    let (mut acc_cfg, _) = lease.effective_config(base_config);
+    apply_static_media_proxy(&mut acc_cfg, artifact_wait);
     let (bootstrapped, used_cache) =
         bootstrap_museai_config_for_lease(&acc_cfg, pool, lease, false)?;
 
@@ -261,5 +353,50 @@ mod tests {
 
         let err_invalid = io::Error::new(io::ErrorKind::InvalidInput, "bad prompt");
         assert!(!is_retryable_account_error(&err_invalid));
+    }
+
+    #[test]
+    fn video_and_image_flows_rewrite_residential_proxy_to_static_only() {
+        let resi_url = "http://residential~US~muse-acc-01~muse~clean:guard@127.0.0.1:3128";
+        assert_eq!(
+            rewrite_proxy_url_for_static_media(resi_url, "static_ip"),
+            "http://static_ip~:guard@127.0.0.1:3128"
+        );
+        assert_eq!(
+            rewrite_proxy_url_for_static_media("http://127.0.0.1:3128", "static_ip"),
+            "http://static_ip~@127.0.0.1:3128"
+        );
+        assert_eq!(
+            rewrite_proxy_url_for_static_media(
+                "http://static_isp_us~US~acc-1~muse~clean:guard@127.0.0.1:3128",
+                "static_ip"
+            ),
+            "http://static_ip~:guard@127.0.0.1:3128"
+        );
+
+        // Chat keeps residential sticky session unchanged
+        let mut chat_cfg = Config {
+            museai_proxy_url: resi_url.to_string(),
+            ..Config::default()
+        };
+        apply_static_media_proxy(&mut chat_cfg, ArtifactWait::None);
+        assert_eq!(chat_cfg.museai_proxy_url, resi_url);
+
+        // Video and Image both enforce static-only proxy without residential/country/session_id/clean
+        for wait in [ArtifactWait::Video, ArtifactWait::Image] {
+            let mut media_cfg = Config {
+                museai_proxy_url: resi_url.to_string(),
+                ..Config::default()
+            };
+            apply_static_media_proxy(&mut media_cfg, wait);
+            assert_eq!(
+                media_cfg.museai_proxy_url,
+                "http://static_ip~:guard@127.0.0.1:3128"
+            );
+            assert!(!media_cfg.museai_proxy_url.contains("residential"));
+            assert!(!media_cfg.museai_proxy_url.contains("US"));
+            assert!(!media_cfg.museai_proxy_url.contains("muse-acc-01"));
+            assert!(!media_cfg.museai_proxy_url.contains("clean"));
+        }
     }
 }

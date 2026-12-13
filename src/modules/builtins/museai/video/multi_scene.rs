@@ -53,8 +53,10 @@ fn try_cache_remote_clip(raw_url: &str, clip_job_id: &str, config: &Config) -> b
     if !raw_url.starts_with("https://") || !is_supported_video_url(raw_url) {
         return false;
     }
-    let proxy =
-        (!config.museai_proxy_url.trim().is_empty()).then_some(config.museai_proxy_url.as_str());
+    let mut media_cfg = config.clone();
+    crate::providers::museai::chat::apply_static_media_proxy(&mut media_cfg, ArtifactWait::Video);
+    let proxy = (!media_cfg.museai_proxy_url.trim().is_empty())
+        .then_some(media_cfg.museai_proxy_url.as_str());
     let bytes = if proxy.is_some() && media_direct_bypass_enabled() {
         download_clip_with_proxy(raw_url, None).or_else(|| download_clip_with_proxy(raw_url, proxy))
     } else {

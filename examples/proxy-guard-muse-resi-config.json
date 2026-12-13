@@ -25,10 +25,10 @@
     },
     {
       "name": "static-isp-us-unmetered",
-      "pool_name": "static_isp_us",
+      "pool_name": "static_ip",
       "url": "http://YOUR_ISP_USER:YOUR_ISP_PASS@us-isp.provider.example.com:8080",
       "country": "US",
-      "tags": ["static_isp_us", "muse", "unmetered"],
+      "tags": ["static_ip", "static_isp_us", "muse", "unmetered"],
       "sticky_session": {
         "enabled": false,
         "ttl_secs": 900

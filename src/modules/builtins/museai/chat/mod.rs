@@ -12,7 +12,10 @@ pub use parser::{
     explicit_video_refusal, extract_video_url_from_stream, find_image_url_in_json,
     find_video_url_in_json, parse_assistant_content_from_json,
 };
-pub use pool_dispatch::request_museai_chat_completion_with_pool;
+pub(crate) use pool_dispatch::apply_static_media_proxy;
+pub use pool_dispatch::{
+    request_museai_chat_completion_with_pool, rewrite_proxy_url_for_static_media,
+};
 pub use prompt::{
     build_muse_chat_request, build_muse_chat_request_with_items,
     build_muse_chat_request_with_session, extract_attachment_items, extract_continuation_prompt,
