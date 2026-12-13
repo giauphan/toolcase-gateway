@@ -3,7 +3,11 @@ use std::io;
 
 pub fn spawn_muse_thread(base_url: &str, config: &Config) -> io::Result<String> {
     let create_thread_url = format!("{base_url}/thread/new");
-    let mut req = crate::providers::museai::transport::ureq_agent_for(&create_thread_url)
+    let proxy_opt =
+        (!config.museai_proxy_url.trim().is_empty()).then_some(config.museai_proxy_url.as_str());
+    let agent =
+        crate::providers::museai::transport::ureq_agent_for_proxy(&create_thread_url, proxy_opt)?;
+    let mut req = agent
         .post(&create_thread_url)
         .header("Content-Type", "text/plain;charset=UTF-8")
         .header("Accept", "text/x-component")

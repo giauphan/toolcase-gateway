@@ -132,6 +132,7 @@ impl ConfigStore {
         let persistent = load_persistent_config(&config_file);
         let pool = build_jev_account_pool(&config, persistent.as_ref());
         let muse_pool = build_muse_account_pool(&config, persistent.as_ref(), storage.as_ref());
+        crate::providers::museai::threads::register_cleanup_account_pool(&muse_pool);
         let muse_queue = Arc::new(
             crate::providers::museai::queue::MuseJobQueue::new_recoverable(
                 config.museai_queue_workers,

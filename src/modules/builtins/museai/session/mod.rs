@@ -32,6 +32,32 @@ pub fn append_query_component(url: &mut String, key: &str, value: &str) {
     }
 }
 
+fn percent_decode_query_val(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    let hex = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 pub fn is_allowed_muse_ws_authority(authority_path: &str) -> bool {
     let host = authority_path
         .split('/')
@@ -39,7 +65,8 @@ pub fn is_allowed_muse_ws_authority(authority_path: &str) -> bool {
         .unwrap_or("")
         .split(':')
         .next()
-        .unwrap_or("");
+        .unwrap_or("")
+        .to_ascii_lowercase();
     host == "metaaivm.com" || host.ends_with(".metaaivm.com")
 }
 
@@ -56,7 +83,7 @@ pub fn build_museai_ws_url(config: &Config, request_id: &str) -> io::Result<Stri
         let (scheme, rest) = base_url.split_once("://").ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "Invalid WebSocket URL scheme")
         })?;
-        if scheme != "wss" || !is_allowed_muse_ws_authority(rest) {
+        if !scheme.eq_ignore_ascii_case("wss") || !is_allowed_muse_ws_authority(rest) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "Untrusted Muse WebSocket URL host",
@@ -68,11 +95,12 @@ pub fn build_museai_ws_url(config: &Config, request_id: &str) -> io::Result<Stri
     for pair in query_str.split('&').filter(|s| !s.is_empty()) {
         let mut parts = pair.splitn(2, '=');
         if let (Some(k), Some(v)) = (parts.next(), parts.next()) {
-            parsed_query.insert(k.to_string(), v.to_string());
+            parsed_query.insert(k.to_string(), percent_decode_query_val(v));
         }
     }
 
-    let shared = base_url.contains("metaaivm.com") && !base_url.contains("hatch.metaaivm.com");
+    let base_lower = base_url.to_ascii_lowercase();
+    let shared = base_lower.contains("metaaivm.com") && !base_lower.contains("hatch.metaaivm.com");
     let mut url = if shared || base_url.is_empty() {
         "wss://hatch.metaaivm.com/v1/noise".to_string()
     } else {

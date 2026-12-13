@@ -1,7 +1,90 @@
 use crate::config::Config;
+use crate::providers::museai::accounts::MuseAccountPool;
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+fn global_cleanup_pool() -> &'static RwLock<Weak<MuseAccountPool>> {
+    static POOL: OnceLock<RwLock<Weak<MuseAccountPool>>> = OnceLock::new();
+    POOL.get_or_init(|| RwLock::new(Weak::new()))
+}
+
+/// Registers the active `MuseAccountPool` so background and post-restart thread cleanup
+/// can hydrate per-account cookies, tokens, and proxy settings for persisted thread records.
+pub fn register_cleanup_account_pool(pool: &Arc<MuseAccountPool>) {
+    if let Ok(mut guard) = global_cleanup_pool().write() {
+        *guard = Arc::downgrade(pool);
+    }
+}
+
+pub fn active_cleanup_account_pool() -> Option<Arc<MuseAccountPool>> {
+    global_cleanup_pool().read().ok().and_then(|w| w.upgrade())
+}
+
+fn config_has_muse_credentials(cfg: &Config) -> bool {
+    !cfg.museai_cookie.trim().is_empty()
+        || !cfg.museai_access_token.trim().is_empty()
+        || !cfg.museai_notary_token.trim().is_empty()
+}
+
+/// Resolves `(base_url, effective_config)` for deleting `thread_id`, hydrating credentials
+/// and `museai_proxy_url` from the owning pooled account even after a process restart.
+pub fn resolve_thread_cleanup_config(
+    thread_id: &str,
+    tracked_base_url: Option<&str>,
+    tracked_cfg: Option<&Config>,
+    account_id: Option<&str>,
+    fallback_cfg: &Config,
+    pool: Option<&MuseAccountPool>,
+) -> (String, Config) {
+    let global_pool = active_cleanup_account_pool();
+    let effective_pool = pool.or(global_pool.as_deref());
+
+    let resolved_acc_id = account_id
+        .map(str::to_string)
+        .or_else(|| lookup_thread_account(thread_id));
+
+    let mut cfg = if let (Some(p), Some(ref acc_id)) = (effective_pool, resolved_acc_id) {
+        p.effective_config_for_account(acc_id, fallback_cfg)
+            .unwrap_or_else(|| tracked_cfg.cloned().unwrap_or_else(|| fallback_cfg.clone()))
+    } else if let Some(tc) = tracked_cfg.filter(|c| config_has_muse_credentials(c)) {
+        let mut merged = tc.clone();
+        if merged.museai_proxy_url.trim().is_empty()
+            && !fallback_cfg.museai_proxy_url.trim().is_empty()
+        {
+            merged.museai_proxy_url = fallback_cfg.museai_proxy_url.clone();
+        }
+        merged
+    } else if config_has_muse_credentials(fallback_cfg) {
+        fallback_cfg.clone()
+    } else if let Some(p) = effective_pool {
+        p.enabled_account_configs(fallback_cfg)
+            .into_iter()
+            .next()
+            .map(|(_, c)| c)
+            .unwrap_or_else(|| fallback_cfg.clone())
+    } else {
+        tracked_cfg.cloned().unwrap_or_else(|| fallback_cfg.clone())
+    };
+
+    if let Some(tc) = tracked_cfg {
+        if tc.museai_thread_retention_secs > 0 {
+            cfg.museai_thread_retention_secs = tc.museai_thread_retention_secs;
+        }
+    }
+
+    let base_url = tracked_base_url
+        .filter(|u| !u.trim().is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            if cfg.museai_base_url.trim().is_empty() {
+                "https://muse.ai".to_string()
+            } else {
+                cfg.museai_base_url.clone()
+            }
+        });
+    (base_url, cfg)
+}
 
 fn debug_log(msg: &str) {
     if std::env::var("MUSEAI_DEBUG").is_ok() {

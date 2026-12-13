@@ -43,7 +43,7 @@ fn init_remote_cvm_session(
     let mut socket = match crate::providers::museai::transport::MuseWebSocket::connect_with_proxy(
         &ws_url,
         base_origin,
-        "",
+        &bootstrapped.museai_cookie,
         proxy_opt,
     ) {
         Ok(s) => s,

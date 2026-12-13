@@ -389,8 +389,10 @@ pub fn handle_update_muse_account(
     {
         existing.base_url = base_url.trim_end_matches('/').to_string();
     }
-    if let Some(ws_url) = payload.ws_url.as_deref() {
-        existing.ws_url = ws_url.trim().to_string();
+    if let Some(ws_url) = payload.ws_url.as_deref().map(str::trim) {
+        if !ws_url.is_empty() && !ws_url.contains("[credentials masked]") {
+            existing.ws_url = ws_url.to_string();
+        }
     }
     if let Some(vm_id) = payload.vm_id.as_deref() {
         existing.vm_id = vm_id.trim().to_string();

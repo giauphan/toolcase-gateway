@@ -21,28 +21,57 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_REMOTE_CLIP_BYTES: u64 = 150 * 1024 * 1024;
 
-fn try_cache_remote_clip(raw_url: &str, clip_job_id: &str, config: &Config) -> bool {
+fn media_direct_bypass_enabled() -> bool {
+    !std::env::var("GW_MUSEAI_MEDIA_BYPASS_PROXY")
+        .ok()
+        .is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "no" | "off"
+            )
+        })
+}
+
+fn download_clip_with_proxy(raw_url: &str, proxy: Option<&str>) -> Option<Vec<u8>> {
     use std::io::Read;
-    if !raw_url.starts_with("https://") || !is_supported_video_url(raw_url) {
-        return false;
-    }
-    let proxy =
-        (!config.museai_proxy_url.trim().is_empty()).then_some(config.museai_proxy_url.as_str());
-    let Ok(agent) = crate::providers::museai::transport::ureq_agent_for_proxy_with_timeout(
+    let agent = crate::providers::museai::transport::ureq_agent_for_proxy_with_timeout(
         raw_url,
         proxy,
         std::time::Duration::from_secs(90),
-    ) else {
-        return false;
-    };
-    let Ok(resp) = agent.get(raw_url).call() else {
-        return false;
-    };
+    )
+    .ok()?;
+    let resp = agent.get(raw_url).call().ok()?;
     let mut reader = resp.into_body().into_reader().take(MAX_REMOTE_CLIP_BYTES);
     let mut bytes = Vec::new();
     if reader.read_to_end(&mut bytes).is_err() || bytes.len() < 1024 {
+        return None;
+    }
+    Some(bytes)
+}
+
+fn try_cache_remote_clip(raw_url: &str, clip_job_id: &str, config: &Config) -> bool {
+    if !raw_url.starts_with("https://") || !is_supported_video_url(raw_url) {
         return false;
     }
+    let mut media_cfg = config.clone();
+    let static_proxy_ok = crate::providers::museai::chat::apply_static_media_proxy(
+        &mut media_cfg,
+        ArtifactWait::Video,
+    )
+    .is_ok();
+    let proxy = if static_proxy_ok && !media_cfg.museai_proxy_url.trim().is_empty() {
+        Some(media_cfg.museai_proxy_url.as_str())
+    } else {
+        None
+    };
+    let bytes = if proxy.is_some() && media_direct_bypass_enabled() {
+        download_clip_with_proxy(raw_url, None).or_else(|| download_clip_with_proxy(raw_url, proxy))
+    } else {
+        download_clip_with_proxy(raw_url, proxy)
+    };
+    let Some(bytes) = bytes else {
+        return false;
+    };
     super::media::save_video_media(clip_job_id, &bytes).is_ok()
 }
 

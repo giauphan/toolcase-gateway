@@ -11,6 +11,7 @@ use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{client_tls_with_config, connect, HandshakeError, Message, WebSocket};
 
 const MAX_MUSE_WS_FRAME_BYTES: usize = 16 * 1024 * 1024;
+const MAX_MUSE_ASSEMBLED_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
 
 pub const MUSE_WS_OPERATION_DEADLINE_SECS: u64 = 360;
 
@@ -386,6 +387,7 @@ impl MuseWebSocket {
         let mut assembled_payload: Vec<u8> = Vec::new();
         let mut expected_total: u32 = 0;
         let mut expected_id: i64 = 0;
+        let mut expected_index: u32 = 0;
 
         loop {
             let cipher = self.read_binary()?;
@@ -394,17 +396,40 @@ impl MuseWebSocket {
                 .decrypt(&cipher, &mut plain)
                 .map_err(io::Error::other)?;
             let frame = crate::providers::museai::protocol::decode_transport_frame(&plain[..len])?;
-            if assembled_payload.is_empty() {
+            if expected_index == 0 {
+                if frame.chunk_index != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Muse transport stream did not start at chunk_index 0",
+                    ));
+                }
                 expected_id = frame.chunk_id;
                 expected_total = frame.total_chunks;
-            } else if frame.chunk_id != expected_id {
+            } else {
+                if frame.chunk_id != expected_id || frame.total_chunks != expected_total {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Mismatched transport chunk ID or total_chunks",
+                    ));
+                }
+                if frame.chunk_index != expected_index {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Out-of-order Muse transport chunk index",
+                    ));
+                }
+            }
+            if assembled_payload.len().saturating_add(frame.payload.len())
+                > MAX_MUSE_ASSEMBLED_PAYLOAD_BYTES
+            {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "Mismatched transport chunk ID",
+                    "Muse assembled service payload exceeded size limit",
                 ));
             }
             assembled_payload.extend_from_slice(&frame.payload);
-            if frame.chunk_index + 1 >= expected_total {
+            expected_index += 1;
+            if expected_index >= expected_total {
                 break;
             }
         }
@@ -462,6 +487,31 @@ pub fn send_museai_request(
             b = b.header("Cookie", &config.museai_cookie);
         }
         b.call()
+    } else if method.eq_ignore_ascii_case("put") {
+        let mut b = agent
+            .put(url)
+            .header("Accept", "application/json")
+            .header("Origin", base)
+            .header("Referer", &format!("{base}/"))
+            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36")
+            .header("sec-ch-ua", r#""Chromium";v="154", "Brave";v="154", "Not A(Brand";v="99""#)
+            .header("sec-ch-ua-mobile", "?0")
+            .header("sec-ch-ua-platform", r#""Windows""#)
+            .header("sec-fetch-dest", "empty")
+            .header("sec-fetch-mode", "cors")
+            .header("sec-fetch-site", "same-origin")
+            .header("sec-gpc", "1")
+            .header("cache-control", "no-cache")
+            .header("pragma", "no-cache");
+        if !config.museai_cookie.is_empty() {
+            b = b.header("Cookie", &config.museai_cookie);
+        }
+        if is_json {
+            b = b.header("Content-Type", "application/json");
+            b.send(body_json)
+        } else {
+            b.send_empty()
+        }
     } else {
         let mut b = agent
             .post(url)

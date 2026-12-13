@@ -404,44 +404,18 @@ impl ModuleRegistry {
         let mut longest_len = 0;
 
         for desc in self.modules.values() {
-            let ns_str = desc.namespace.as_str();
-            let tt_prefixes = ["/custom/tiktok", "/tiktok", ns_str];
-            let fb_prefixes = ["/custom/facebook", "/facebook", ns_str];
-            let prefixes: &[&str] = if desc.id == "omniroute" {
-                &["/ominroute", "/omniroute"]
-            } else if desc.id == "jev" {
-                &["/jev", "/jev-ai"]
-            } else if desc.id == "muse" {
-                &["/muse-ai", "/v1/images/generations", "/video/v1/providers"]
-            } else if desc.id == "tiktok-studio" || desc.id == "TikTok-Creator-Studio-Adapter" {
-                &tt_prefixes
-            } else if desc.id == "facebook-suite" || desc.id == "Facebook-Suite" {
-                &fb_prefixes
-            } else {
-                std::slice::from_ref(&ns_str)
-            };
-
-            for &ns in prefixes {
-                let (prefix_matched, subpath) = if trimmed == ns {
-                    (true, "")
-                } else if trimmed.starts_with(ns) && trimmed[ns.len()..].starts_with('/') {
-                    (true, &trimmed[ns.len()..])
-                } else {
-                    (false, "")
+            let prefixes = module_match_prefixes(desc);
+            for ns in prefixes {
+                let Some(subpath) = match_module_prefix(&desc.id, ns, trimmed) else {
+                    continue;
                 };
-
-                if prefix_matched && ns.len() > longest_len {
+                if ns.len() > longest_len {
                     longest_len = ns.len();
-
-                    // Check if a sub-provider matches within the module group
                     let sub_prov = desc.providers.as_ref().and_then(|providers| {
-                        providers.iter().find(|p| {
-                            subpath == p.subpath.as_str()
-                                || (subpath.starts_with(&p.subpath)
-                                    && subpath[p.subpath.len()..].starts_with('/'))
-                        })
+                        providers
+                            .iter()
+                            .find(|p| sub_provider_matches_route(&desc.id, ns, subpath, p))
                     });
-
                     matched = Some((desc, subpath, sub_prov));
                 }
             }
@@ -547,5 +521,110 @@ impl ModuleRegistry {
                 }
             }
         }
+    }
+}
+
+fn path_has_segment_prefix(path: &str, prefix: &str) -> bool {
+    !prefix.is_empty()
+        && (path == prefix || (path.starts_with(prefix) && path[prefix.len()..].starts_with('/')))
+}
+
+fn omniroute_root_v1_enabled() -> bool {
+    std::env::var("GW_OMNIROUTE_EXPOSE_ROOT_V1")
+        .ok()
+        .is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+}
+
+fn module_match_prefixes(desc: &ModuleDescriptor) -> Vec<&str> {
+    let ns_str = desc.namespace.as_str();
+    match desc.id.as_str() {
+        "omniroute" if omniroute_root_v1_enabled() => vec![
+            "/ominroute",
+            "/omniroute",
+            "/v1/chat/completions",
+            "/v1/completions",
+            "/v1/embeddings",
+            "/v1/responses",
+            "/v1/models",
+        ],
+        "omniroute" => vec!["/ominroute", "/omniroute"],
+        "jev" => vec!["/jev", "/jev-ai"],
+        "muse" => vec!["/muse-ai", "/v1/images/generations", "/video/v1/providers"],
+        "tiktok-studio" | "TikTok-Creator-Studio-Adapter" => {
+            vec!["/custom/tiktok", "/tiktok", ns_str]
+        }
+        "facebook-suite" | "Facebook-Suite" => vec!["/custom/facebook", "/facebook", ns_str],
+        _ => vec![ns_str],
+    }
+}
+
+fn match_module_prefix<'a>(module_id: &str, ns: &str, trimmed: &'a str) -> Option<&'a str> {
+    if module_id == "omniroute" && ns.starts_with("/v1/") {
+        return (trimmed == ns).then_some(trimmed);
+    }
+    if trimmed == ns {
+        return Some("");
+    }
+    if trimmed.starts_with(ns) && trimmed[ns.len()..].starts_with('/') {
+        return Some(&trimmed[ns.len()..]);
+    }
+    None
+}
+
+fn sub_provider_matches_route(
+    module_id: &str,
+    matched_ns: &str,
+    subpath: &str,
+    provider: &SubProviderDescriptor,
+) -> bool {
+    if path_has_segment_prefix(subpath, &provider.subpath) {
+        return true;
+    }
+    let v1_subpath = format!("/v1{}", provider.subpath);
+    if path_has_segment_prefix(subpath, &v1_subpath) {
+        return true;
+    }
+
+    match (module_id, provider.id.as_str()) {
+        ("muse", "chat") => {
+            subpath == "/v1"
+                || path_has_segment_prefix(subpath, "/models")
+                || path_has_segment_prefix(subpath, "/v1/models")
+        }
+        ("muse", "image") => {
+            matched_ns == "/v1/images/generations"
+                || path_has_segment_prefix(subpath, "/create-image")
+                || path_has_segment_prefix(subpath, "/v1/create-image")
+                || path_has_segment_prefix(subpath, "/images")
+                || path_has_segment_prefix(subpath, "/v1/images")
+        }
+        ("muse", "video") => {
+            matched_ns == "/video/v1/providers"
+                || path_has_segment_prefix(subpath, "/create-video")
+                || path_has_segment_prefix(subpath, "/v1/create-video")
+                || path_has_segment_prefix(subpath, "/videos")
+                || path_has_segment_prefix(subpath, "/v1/videos")
+        }
+        ("jev", "models") => {
+            path_has_segment_prefix(subpath, "/models")
+                || path_has_segment_prefix(subpath, "/v1/models")
+        }
+        ("jev", "decisions") => {
+            subpath == "/v1"
+                || path_has_segment_prefix(subpath, "/decision")
+                || path_has_segment_prefix(subpath, "/v1/decision")
+                || path_has_segment_prefix(subpath, "/decisions")
+                || path_has_segment_prefix(subpath, "/v1/decisions")
+                || path_has_segment_prefix(subpath, "/systemone")
+                || path_has_segment_prefix(subpath, "/v1/systemone")
+                || path_has_segment_prefix(subpath, "/requests")
+                || path_has_segment_prefix(subpath, "/v1/requests")
+        }
+        _ => false,
     }
 }

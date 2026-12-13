@@ -13,19 +13,51 @@ pub fn media_dir() -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from(DEFAULT_MEDIA_DIR))
 }
 
+pub fn checked_video_media_path(job_id: &str) -> io::Result<PathBuf> {
+    if !crate::providers::museai::lifecycle::is_valid_job_id(job_id) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid job id",
+        ));
+    }
+    Ok(media_dir().join(format!("{job_id}.mp4")))
+}
+
 pub fn video_media_path(job_id: &str) -> PathBuf {
-    media_dir().join(format!("{job_id}.mp4"))
+    let safe_id: String = if crate::providers::museai::lifecycle::is_valid_job_id(job_id) {
+        job_id.to_string()
+    } else {
+        job_id
+            .chars()
+            .take(128)
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect()
+    };
+    let final_id = if safe_id.is_empty() {
+        "_invalid"
+    } else {
+        &safe_id
+    };
+    media_dir().join(format!("{final_id}.mp4"))
 }
 
 pub fn has_video_media(job_id: &str) -> bool {
-    let p = video_media_path(job_id);
+    let Ok(p) = checked_video_media_path(job_id) else {
+        return false;
+    };
     p.is_file()
 }
 
 pub fn save_video_media(job_id: &str, bytes: &[u8]) -> io::Result<PathBuf> {
+    let final_path = checked_video_media_path(job_id)?;
     let dir = media_dir();
     fs::create_dir_all(&dir)?;
-    let final_path = video_media_path(job_id);
     let tmp_path = dir.join(format!(".tmp-{}-{}", job_id, uuid::Uuid::new_v4()));
     fs::write(&tmp_path, bytes)?;
     if let Err(e) = fs::rename(&tmp_path, &final_path) {
@@ -36,7 +68,7 @@ pub fn save_video_media(job_id: &str, bytes: &[u8]) -> io::Result<PathBuf> {
 }
 
 pub fn load_video_media(job_id: &str) -> io::Result<Vec<u8>> {
-    fs::read(video_media_path(job_id))
+    fs::read(checked_video_media_path(job_id)?)
 }
 
 pub fn stream_vm_media_over_noise(
@@ -290,11 +322,8 @@ pub fn write_vm_file_over_noise(
     Ok(())
 }
 
-fn fetch_external_attachment_bytes(url: &str, proxy_url: Option<&str>) -> Option<Vec<u8>> {
+fn download_attachment_with_proxy(url: &str, proxy_url: Option<&str>) -> Option<Vec<u8>> {
     use std::io::Read;
-    if super::attachment::validate_attachment_string(url).is_err() {
-        return None;
-    }
     let agent = crate::providers::museai::transport::ureq_agent_for_proxy(url, proxy_url).ok()?;
     let response = agent.get(url).call().ok()?;
     let mut reader = response
@@ -307,6 +336,26 @@ fn fetch_external_attachment_bytes(url: &str, proxy_url: Option<&str>) -> Option
         return None;
     }
     Some(buf)
+}
+
+fn fetch_external_attachment_bytes(url: &str, proxy_url: Option<&str>) -> Option<Vec<u8>> {
+    if super::attachment::validate_attachment_string(url).is_err() {
+        return None;
+    }
+    let direct_first = !std::env::var("GW_MUSEAI_MEDIA_BYPASS_PROXY")
+        .ok()
+        .is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "no" | "off"
+            )
+        });
+    if proxy_url.is_some() && direct_first {
+        download_attachment_with_proxy(url, None)
+            .or_else(|| download_attachment_with_proxy(url, proxy_url))
+    } else {
+        download_attachment_with_proxy(url, proxy_url)
+    }
 }
 
 pub(crate) fn resolve_attachment_bytes(

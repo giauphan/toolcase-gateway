@@ -1,0 +1,128 @@
+{
+  "proxy_listener_port": 3128,
+  "default_country": "US",
+  "rotation_strategy": "sticky_session",
+  "cost_per_gb_usd": 3.5,
+  "resi_allowed_providers": ["muse", "metaaivm"],
+  "block_analytics": true,
+  "block_ads": true,
+  "block_telemetry": true,
+  "block_media": true,
+  "block_fonts": true,
+  "default_route": "forward_upstream",
+  "upstream_proxies": [
+    {
+      "name": "resi-us-primary",
+      "pool_name": "residential",
+      "url": "http://YOUR_RESI_USER:YOUR_RESI_PASS@gw.dataimpulse.com:823",
+      "country": "US",
+      "tags": ["residential", "muse"],
+      "sticky_session": {
+        "enabled": true,
+        "ttl_secs": 900,
+        "username_template": "{base_user}_cr.{country}_sid.{session_id}_ttl.{ttl_mins}m"
+      }
+    },
+    {
+      "name": "static-isp-us-unmetered",
+      "pool_name": "static_ip",
+      "url": "http://YOUR_ISP_USER:YOUR_ISP_PASS@us-isp.provider.example.com:8080",
+      "country": "US",
+      "tags": ["static_ip", "static_isp_us", "muse", "unmetered"],
+      "sticky_session": {
+        "enabled": false,
+        "ttl_secs": 900
+      }
+    }
+  ],
+  "routing_rules": [
+    {
+      "domain": "static.xx.fbcdn.net",
+      "action": "direct",
+      "name": "BypassDirect: Meta Static Assets (0 GB RESI)"
+    },
+    {
+      "domain": "*.fbcdn.net",
+      "action": "direct",
+      "name": "BypassDirect: Meta Video/Image CDN Downloads (0 GB RESI)"
+    },
+    {
+      "domain": "fbcdn.net",
+      "action": "direct",
+      "name": "BypassDirect: Meta CDN Apex (0 GB RESI)"
+    },
+    {
+      "domain": "*.fbsbx.com",
+      "action": "direct",
+      "name": "BypassDirect: Meta Lookaside/Sandbox Media CDN (0 GB RESI)"
+    },
+    {
+      "domain": "fbsbx.com",
+      "action": "direct",
+      "name": "BypassDirect: Meta Sandbox CDN Apex (0 GB RESI)"
+    },
+    {
+      "domain": "*.cdninstagram.com",
+      "action": "direct",
+      "name": "BypassDirect: Instagram Media CDN (0 GB RESI)"
+    },
+    {
+      "domain": "cdninstagram.com",
+      "action": "direct",
+      "name": "BypassDirect: Instagram Media CDN Apex (0 GB RESI)"
+    },
+    {
+      "domain": "drive.google.com",
+      "action": "direct",
+      "name": "BypassDirect: Google Drive Artifact Export Links (0 GB RESI)"
+    },
+    {
+      "domain": "*.googleusercontent.com",
+      "action": "direct",
+      "name": "BypassDirect: Google User Content Signed Downloads (0 GB RESI)"
+    },
+    {
+      "domain": "cdn.jsdelivr.net",
+      "action": "direct",
+      "name": "BypassDirect: Public Static CDN (0 GB RESI)"
+    },
+    {
+      "domain": "*.googletagmanager.com",
+      "action": "reject",
+      "name": "Reject GTM Telemetry"
+    },
+    {
+      "domain": "*.google-analytics.com",
+      "action": "reject",
+      "name": "Reject GA Telemetry"
+    },
+    {
+      "domain": "bam.nr-data.net",
+      "action": "reject",
+      "name": "Reject New Relic Telemetry"
+    },
+    {
+      "domain": "app.launchdarkly.com",
+      "action": "reject",
+      "name": "Reject LaunchDarkly Flag Polls"
+    }
+  ],
+  "cache": {
+    "enabled": true,
+    "max_entries": 1024,
+    "max_body_bytes": 4194304,
+    "default_ttl_secs": 900,
+    "domain_ttl_overrides": {
+      "static.xx.fbcdn.net": 86400,
+      "cdn.jsdelivr.net": 86400
+    },
+    "auth_whitelisted_domains": []
+  },
+  "whitelist_domains": [
+    "muse.ai",
+    "metaaivm.com",
+    "auth.meta.com",
+    "challenges.cloudflare.com"
+  ],
+  "custom_blocked_domains": []
+}

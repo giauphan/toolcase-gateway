@@ -31,3 +31,7 @@ pub use url::{
     map_size_to_aspect_ratio, normalize_image_model, DEFAULT_IMAGE_ASPECT_RATIO,
     SUPPORTED_IMAGE_ASPECT_RATIOS, SUPPORTED_IMAGE_MODELS,
 };
+
+pub use lifecycle::{
+    cleanup_expired_image_jobs, cleanup_expired_image_jobs_with_callback, list_image_jobs,
+};

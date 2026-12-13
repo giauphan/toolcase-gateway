@@ -77,7 +77,7 @@ fn drive_chat_stream(
     initial_stream_id: u64,
 ) -> io::Result<(String, String, u64)> {
     let mut active_stream_id: u64 = initial_stream_id;
-    for _ in 0..1000 {
+    for _ in 0..10_000 {
         let frame = socket.read_encrypted_service_frame(session)?;
         if frame.stream_id != active_stream_id {
             if frame.stream_id < active_stream_id {

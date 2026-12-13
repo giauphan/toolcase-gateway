@@ -256,3 +256,55 @@ pub fn parse_labeled_cookie_line(
     };
     (fallback_label, line.to_string())
 }
+
+impl MuseAccountSummary {
+    pub(super) fn from_state(
+        account: &MuseAccount,
+        cached_session: Option<&CachedMuseSession>,
+        ttl: u64,
+        in_flight: usize,
+        cooldown_until: Option<std::time::Instant>,
+        last_error: Option<&String>,
+        now: std::time::Instant,
+    ) -> Self {
+        let on_cooldown = cooldown_until.is_some_and(|until| until > now);
+        let remaining = if on_cooldown {
+            cooldown_until
+                .and_then(|until| until.checked_duration_since(now))
+                .map(|d| d.as_secs())
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let fresh_cached = cached_session.filter(|c| c.is_fresh(ttl));
+        let effective_vm_id = if !account.vm_id.is_empty() {
+            account.vm_id.clone()
+        } else {
+            fresh_cached.map(|c| c.vm_id.clone()).unwrap_or_default()
+        };
+        let effective_ws_url = if !account.ws_url.is_empty() {
+            account.ws_url.clone()
+        } else {
+            fresh_cached.map(|c| c.ws_url.clone()).unwrap_or_default()
+        };
+        Self {
+            id: account.id.clone(),
+            label: account.label.clone(),
+            base_url: account.base_url.clone(),
+            ws_url: crate::features::har::safe_ws_url(&effective_ws_url),
+            vm_id: effective_vm_id,
+            enabled: account.enabled,
+            has_cookie: !account.cookie.is_empty(),
+            has_access_token: !account.access_token.is_empty()
+                || fresh_cached.is_some_and(|c| !c.access_token.is_empty()),
+            has_notary_token: !account.notary_token.is_empty()
+                || fresh_cached.is_some_and(|c| !c.notary_token.is_empty()),
+            has_proxy: account.proxy_url.is_some(),
+            has_cached_session: fresh_cached.is_some(),
+            in_flight,
+            on_cooldown,
+            cooldown_remaining_secs: remaining,
+            last_error: last_error.cloned(),
+        }
+    }
+}

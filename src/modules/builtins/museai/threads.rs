@@ -63,6 +63,15 @@ pub fn cleanup_tracked_threads_once() -> usize {
 }
 
 pub fn cleanup_tracked_threads_with_ttl(global_ttl: u64) -> usize {
+    let fallback_cfg = config_from_env();
+    cleanup_tracked_threads_with_ttl_and_config(global_ttl, &fallback_cfg, None)
+}
+
+pub fn cleanup_tracked_threads_with_ttl_and_config(
+    global_ttl: u64,
+    fallback_cfg: &Config,
+    pool: Option<&crate::providers::museai::accounts::MuseAccountPool>,
+) -> usize {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -89,8 +98,16 @@ pub fn cleanup_tracked_threads_with_ttl(global_ttl: u64) -> usize {
 
     let deleted_count = to_delete.len();
     for thread in to_delete {
+        let (base_url, effective_cfg) = resolve_thread_cleanup_config(
+            &thread.id,
+            Some(&thread.base_url),
+            Some(&thread.config),
+            thread.account_id.as_deref(),
+            fallback_cfg,
+            pool,
+        );
         remove_thread_from_disk(&thread.id);
-        let _ = delete_muse_thread(&thread.base_url, &thread.id, &thread.config);
+        let _ = delete_muse_thread(&base_url, &thread.id, &effective_cfg);
     }
     deleted_count
 }
@@ -112,6 +129,7 @@ pub fn config_from_env() -> Config {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(7200),
+        museai_proxy_url: std::env::var("GW_MUSEAI_PROXY_URL").unwrap_or_default(),
         museai_cleanup_interval_secs: std::env::var("GW_MUSEAI_CLEANUP_INTERVAL_SECS")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -155,23 +173,74 @@ pub fn cleanup_cycle_with_config(ttl_secs: u64, config: &Config) -> (usize, usiz
     }
     let _guard = RunGuard;
 
-    let remote_purged = purge_remote_cvm_threads_older_than(ttl_secs, config).unwrap_or(0);
-    let threads_cleaned = cleanup_tracked_threads_with_ttl(ttl_secs);
+    let global_pool = active_cleanup_account_pool();
+    let mut remote_purged = 0usize;
+    let mut seen_identities = std::collections::HashSet::new();
+    let mut candidate_configs = Vec::new();
+    if let Some(ref pool) = global_pool {
+        for (_acc_id, acc_cfg) in pool.enabled_account_configs(config) {
+            candidate_configs.push(acc_cfg);
+        }
+    }
+    candidate_configs.push(config.clone());
+    for cand in candidate_configs {
+        if cand.museai_cookie.trim().is_empty()
+            && cand.museai_access_token.trim().is_empty()
+            && cand.museai_notary_token.trim().is_empty()
+        {
+            continue;
+        }
+        let key = format!(
+            "{}|{}|{}",
+            cand.museai_base_url, cand.museai_cookie, cand.museai_access_token
+        );
+        if seen_identities.insert(key) {
+            remote_purged += purge_remote_cvm_threads_older_than(ttl_secs, &cand).unwrap_or(0);
+        }
+    }
 
-    let base_url = if config.museai_base_url.is_empty() {
-        "https://muse.ai".to_string()
-    } else {
-        config.museai_base_url.clone()
-    };
-    let cfg_clone = config.clone();
+    let threads_cleaned =
+        cleanup_tracked_threads_with_ttl_and_config(ttl_secs, config, global_pool.as_deref());
 
-    let jobs_cleaned =
+    let cfg_for_video = config.clone();
+    let pool_for_video = global_pool.clone();
+    let video_jobs_cleaned =
         super::lifecycle::cleanup_expired_video_jobs_with_callback(ttl_secs, move |job| {
             if let Some(ref tid) = job.thread_id {
-                let _ = delete_muse_thread(&base_url, tid, &cfg_clone);
+                let (base_url, eff_cfg) = resolve_thread_cleanup_config(
+                    tid,
+                    None,
+                    None,
+                    None,
+                    &cfg_for_video,
+                    pool_for_video.as_deref(),
+                );
+                unregister_thread(tid);
+                let _ = delete_muse_thread(&base_url, tid, &eff_cfg);
             }
         })
         .unwrap_or(0);
+
+    let cfg_for_image = config.clone();
+    let pool_for_image = global_pool;
+    let image_jobs_cleaned =
+        super::image::lifecycle::cleanup_expired_image_jobs_with_callback(ttl_secs, move |job| {
+            if let Some(ref tid) = job.thread_id {
+                let (base_url, eff_cfg) = resolve_thread_cleanup_config(
+                    tid,
+                    None,
+                    None,
+                    None,
+                    &cfg_for_image,
+                    pool_for_image.as_deref(),
+                );
+                unregister_thread(tid);
+                let _ = delete_muse_thread(&base_url, tid, &eff_cfg);
+            }
+        })
+        .unwrap_or(0);
+
+    let jobs_cleaned = video_jobs_cleaned + image_jobs_cleaned;
 
     let logs_cleaned = crate::runtime::logger::cleanup_expired_logs_default().unwrap_or(0);
     let total_threads_cleaned = threads_cleaned + remote_purged;
