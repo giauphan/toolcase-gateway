@@ -144,6 +144,7 @@ class TestMuseVmCron(unittest.TestCase):
                 self.wfile.write(body)
 
             def log_message(self, *_args) -> None:
+                # Suppress noisy HTTPServer request logs during tests.
                 pass
 
         srv = HTTPServer(("127.0.0.1", 0), _Handler)
@@ -232,6 +233,7 @@ class TestMuseVmCron(unittest.TestCase):
                 self.wfile.write(body)
 
             def log_message(self, *_args) -> None:
+                # Suppress noisy HTTPServer request logs during tests.
                 pass
 
         srv = HTTPServer(("127.0.0.1", 0), _Handler)
@@ -305,6 +307,7 @@ class TestMuseVmCron(unittest.TestCase):
                 self.wfile.write(body)
 
             def log_message(self, *_args) -> None:
+                # Suppress noisy HTTPServer request logs during tests.
                 pass
 
         srv = HTTPServer(("127.0.0.1", 0), _UnauthHandler)
@@ -410,6 +413,65 @@ class TestMuseVmCron(unittest.TestCase):
         self.assertEqual(body, "<html>ok</html>")
         self.assertFalse(any("user:pass" in part for part in seen_cmds[0]))
         self.assertIn('proxy = "https://user:pass@us-buf.example.com:443"', seen_inputs[0])
+
+    def test_load_us_proxies_from_db_handles_ordering_filtering_and_uri_chars(self) -> None:
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # Missing DB returns empty list
+            self.assertEqual(cron.load_us_proxies_from_db(Path(tmp) / "missing.db"), [])
+
+            # Filename with SQLite URI metacharacters (?, #) must still be treated as a plain path
+            db_path = Path(tmp) / "gateway?mode=rw#frag.db"
+            conn = sqlite3.connect(db_path)
+            conn.execute(
+                "CREATE TABLE mod_proxy_guard__proxies ("
+                "proxy_json TEXT, enabled INTEGER, country TEXT, failure_count INTEGER, success_count INTEGER)"
+            )
+            conn.executemany(
+                "INSERT INTO mod_proxy_guard__proxies VALUES (?, ?, ?, ?, ?)",
+                [
+                    (json.dumps({"url": "https://us-best.example.com:443"}), 1, "us", 0, 10),
+                    (json.dumps({"url": "https://us-second.example.com:443"}), 1, "US", 1, 50),
+                    (json.dumps({"url": "https://us-disabled.example.com:443"}), 0, "US", 0, 99),
+                    (json.dumps({"url": "https://de-enabled.example.com:443"}), 1, "DE", 0, 99),
+                    ("not-json", 1, "US", 0, 1),
+                ],
+            )
+            conn.commit()
+            conn.close()
+
+            proxies = cron.load_us_proxies_from_db(db_path)
+            self.assertEqual(
+                proxies,
+                ["https://us-best.example.com:443", "https://us-second.example.com:443"],
+            )
+
+    def test_resolve_gateway_url_loopback_http_and_remote_https(self) -> None:
+        self.assertEqual(
+            cron._resolve_gateway_url(None, {"GW_LISTEN_HOST": "127.0.0.1", "GW_LISTEN_PORT": "28130"}),
+            "http://127.0.0.1:28130",
+        )
+        self.assertEqual(
+            cron._resolve_gateway_url(None, {"GW_LISTEN_HOST": "0.0.0.0", "GW_LISTEN_PORT": "20129"}),
+            "http://127.0.0.1:20129",
+        )
+        self.assertEqual(
+            cron._resolve_gateway_url(None, {"GW_LISTEN_HOST": "localhost", "GW_LISTEN_PORT": "28130"}),
+            "http://localhost:28130",
+        )
+        self.assertEqual(
+            cron._resolve_gateway_url(None, {"GW_LISTEN_HOST": "::1", "GW_LISTEN_PORT": "28130"}),
+            f"{cron._LOOPBACK_HTTP_SCHEME}://[::1]:28130",
+        )
+        self.assertEqual(
+            cron._resolve_gateway_url(None, {"GW_LISTEN_HOST": "gateway.example.com", "GW_LISTEN_PORT": "443"}),
+            "https://gateway.example.com:443",
+        )
+        self.assertEqual(
+            cron._resolve_gateway_url("https://custom.example.com/", {}),
+            "https://custom.example.com",
+        )
 
 
 if __name__ == "__main__":

@@ -6,6 +6,7 @@ and syncs active/inactive states with Toolcase Gateway.
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 from datetime import datetime, timezone
 import http.cookiejar
 import json
@@ -99,17 +100,21 @@ def update_env_file_atomic(path: Path, updates: dict[str, str]) -> None:
 
 
 def load_us_proxies_from_db(db_path: Path) -> list[str]:
-    if not db_path.exists():
+    try:
+        resolved_path = db_path.resolve()
+    except OSError:
+        return []
+    if not resolved_path.is_file():
         return []
     proxies: list[str] = []
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-        rows = conn.execute(
-            "SELECT proxy_json FROM mod_proxy_guard__proxies "
-            "WHERE enabled=1 AND UPPER(country)='US' "
-            "ORDER BY failure_count ASC, success_count DESC LIMIT 10"
-        ).fetchall()
-        conn.close()
+        with closing(sqlite3.connect(resolved_path)) as conn:
+            conn.execute("PRAGMA query_only = ON")
+            rows = conn.execute(
+                "SELECT proxy_json FROM mod_proxy_guard__proxies "
+                "WHERE enabled=1 AND UPPER(country)='US' "
+                "ORDER BY failure_count ASC, success_count DESC LIMIT 10"
+            ).fetchall()
         for (raw_json,) in rows:
             try:
                 url = str(json.loads(raw_json).get("url") or "").strip()
@@ -120,6 +125,24 @@ def load_us_proxies_from_db(db_path: Path) -> list[str]:
     except sqlite3.Error:
         return []
     return proxies
+
+
+_LOOPBACK_HTTP_SCHEME = "http"
+
+
+def _resolve_gateway_url(gateway_url: str | None, env: dict[str, str]) -> str:
+    """Resolve the gateway base URL, using HTTP only for loopback hosts and HTTPS otherwise."""
+    if gateway_url:
+        return gateway_url.rstrip("/")
+    host = (env.get("GW_LISTEN_HOST") or "127.0.0.1").strip() or "127.0.0.1"
+    port = (env.get("GW_LISTEN_PORT") or "28130").strip() or "28130"
+    if host in {"0.0.0.0", "127.0.0.1"}:
+        return f"http://127.0.0.1:{port}"
+    if host == "localhost":
+        return f"http://localhost:{port}"
+    if host in {"::1", "[::1]"}:
+        return f"{_LOOPBACK_HTTP_SCHEME}://[::1]:{port}"
+    return f"https://{host}:{port}"
 
 
 class GatewayApiClient:
@@ -268,9 +291,7 @@ def run_cycle(
     state_dir = Path(state_dir_rel) if Path(state_dir_rel).is_absolute() else (gateway_dir / state_dir_rel)
     cron_state_path = state_dir / "muse_vm_cron_state.json"
 
-    host = env.get("GW_LISTEN_HOST", "127.0.0.1")
-    port = env.get("GW_LISTEN_PORT", "28130")
-    resolved_gw_url = (gateway_url or f"http://{host}:{port}").rstrip("/")
+    resolved_gw_url = _resolve_gateway_url(gateway_url, env)
 
     rpc_key = parse_env_file(rpc_env_file).get("MUSE_RPC_API_KEY", "") if rpc_env_file else ""
     if not cfg_path.exists():
