@@ -15,20 +15,39 @@ use super::service::{
     create_image, create_image_with_pool, image_job_response, submit_image, submit_image_with_pool,
 };
 
-fn sanitize_host_header(host: Option<&str>) -> Option<&str> {
+pub(crate) fn sanitize_host_header(host: Option<&str>) -> Option<&str> {
     host.and_then(|h| {
         let trimmed = h.trim();
-        if !trimmed.is_empty()
-            && trimmed.len() <= 253
-            && trimmed
+        if trimmed.is_empty() || trimmed.len() > 253 {
+            return None;
+        }
+        let valid = if let Some(after_bracket) = trimmed.strip_prefix('[') {
+            after_bracket.split_once(']').is_some_and(|(ip, rest)| {
+                !ip.is_empty()
+                    && ip.chars().all(|c| c.is_ascii_hexdigit() || c == ':')
+                    && (rest.is_empty()
+                        || rest.strip_prefix(':').is_some_and(|p| {
+                            !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())
+                        }))
+            })
+        } else {
+            trimmed
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == ':' || c == '-')
-        {
-            Some(trimmed)
-        } else {
-            None
-        }
+        };
+        valid.then_some(trimmed)
     })
+}
+
+pub(crate) fn detect_external_scheme(headers: &[(String, String)]) -> &'static str {
+    if header_value(headers, "x-forwarded-proto")
+        .and_then(|v| v.split(',').next())
+        .is_some_and(|p| p.trim().eq_ignore_ascii_case("https"))
+    {
+        "https"
+    } else {
+        "http"
+    }
 }
 
 pub fn handle_create_image(
@@ -37,7 +56,7 @@ pub fn handle_create_image(
     config: &Config,
 ) -> io::Result<()> {
     let wait = is_sync_requested("", &[], request_body);
-    handle_create_image_internal(client, request_body, config, wait, None, None, None)
+    handle_create_image_internal(client, request_body, config, wait, "http", None, None, None)
 }
 
 pub fn handle_create_image_request(
@@ -46,8 +65,18 @@ pub fn handle_create_image_request(
     config: &Config,
 ) -> io::Result<()> {
     let host = sanitize_host_header(header_value(&request.headers, "host"));
+    let scheme = detect_external_scheme(&request.headers);
     let wait = is_sync_requested(&request.path, &request.headers, &request.body);
-    handle_create_image_internal(client, &request.body, config, wait, host, None, None)
+    handle_create_image_internal(
+        client,
+        &request.body,
+        config,
+        wait,
+        scheme,
+        host,
+        None,
+        None,
+    )
 }
 
 pub fn handle_create_image_request_with_pool(
@@ -58,15 +87,27 @@ pub fn handle_create_image_request_with_pool(
     queue: Option<&MuseJobQueue>,
 ) -> io::Result<()> {
     let host = sanitize_host_header(header_value(&request.headers, "host"));
+    let scheme = detect_external_scheme(&request.headers);
     let wait = is_sync_requested(&request.path, &request.headers, &request.body);
-    handle_create_image_internal(client, &request.body, config, wait, host, pool, queue)
+    handle_create_image_internal(
+        client,
+        &request.body,
+        config,
+        wait,
+        scheme,
+        host,
+        pool,
+        queue,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_create_image_internal(
     client: &mut TcpStream,
     request_body: &[u8],
     config: &Config,
     wait: bool,
+    scheme: &str,
     host: Option<&str>,
     pool: Option<Arc<MuseAccountPool>>,
     queue: Option<&MuseJobQueue>,
@@ -102,16 +143,16 @@ fn handle_create_image_internal(
 
                 if let Some(host_str) = host {
                     result_json["full_preview_url"] =
-                        serde_json::Value::String(format!("http://{host_str}{preview}"));
+                        serde_json::Value::String(format!("{scheme}://{host_str}{preview}"));
                     result_json["full_download_url"] =
-                        serde_json::Value::String(format!("http://{host_str}{download}"));
+                        serde_json::Value::String(format!("{scheme}://{host_str}{download}"));
                 }
             }
 
             if let Some(host_str) = host {
                 if let Some(img_url) = result_json.get("image_url").and_then(|u| u.as_str()) {
                     if img_url.starts_with('/') {
-                        let full = format!("http://{host_str}{img_url}");
+                        let full = format!("{scheme}://{host_str}{img_url}");
                         result_json["full_image_url"] = serde_json::Value::String(full);
                     } else if !img_url.is_empty() {
                         result_json["full_image_url"] =
@@ -154,7 +195,7 @@ pub fn handle_get_image(client: &mut TcpStream, job_id: &str) -> io::Result<()> 
     if !is_valid_job_id(job_id) {
         return write_error(client, 400, "Bad Request", "Invalid job id");
     }
-    handle_get_image_with_host(client, job_id, None, false)
+    handle_get_image_with_host(client, job_id, "http", None, false)
 }
 
 pub fn handle_get_image_request(
@@ -166,13 +207,15 @@ pub fn handle_get_image_request(
         return write_error(client, 400, "Bad Request", "Invalid job id");
     }
     let host = sanitize_host_header(header_value(&request.headers, "host"));
+    let scheme = detect_external_scheme(&request.headers);
     let is_head = request.method.eq_ignore_ascii_case("head");
-    handle_get_image_with_host(client, job_id, host, is_head)
+    handle_get_image_with_host(client, job_id, scheme, host, is_head)
 }
 
 fn handle_get_image_with_host(
     client: &mut TcpStream,
     job_id: &str,
+    scheme: &str,
     host: Option<&str>,
     is_head: bool,
 ) -> io::Result<()> {
@@ -186,12 +229,12 @@ fn handle_get_image_with_host(
 
             if let Some(host_str) = host {
                 response["full_preview_url"] =
-                    serde_json::Value::String(format!("http://{host_str}{preview}"));
+                    serde_json::Value::String(format!("{scheme}://{host_str}{preview}"));
                 response["full_download_url"] =
-                    serde_json::Value::String(format!("http://{host_str}{download}"));
+                    serde_json::Value::String(format!("{scheme}://{host_str}{download}"));
                 if let Some(img_url) = response.get("image_url").and_then(|u| u.as_str()) {
                     if img_url.starts_with('/') {
-                        let full = format!("http://{host_str}{img_url}");
+                        let full = format!("{scheme}://{host_str}{img_url}");
                         response["full_image_url"] = serde_json::Value::String(full);
                     } else if !img_url.is_empty() {
                         response["full_image_url"] = serde_json::Value::String(img_url.to_string());

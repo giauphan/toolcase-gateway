@@ -361,8 +361,10 @@ pub(crate) fn parse_entry_label(raw: &str, custom: Option<String>) -> (Option<St
 }
 
 fn auto_label(prefix: &str, num: usize, val: &str) -> String {
-    if val.len() > 8 {
-        format!("{prefix}-{num} (..{})", &val[val.len() - 4..])
+    let char_count = val.chars().count();
+    if char_count > 8 {
+        let suffix: String = val.chars().skip(char_count - 4).collect();
+        format!("{prefix}-{num} (..{suffix})")
     } else {
         format!("{prefix}-{num}")
     }

@@ -20,18 +20,55 @@ struct UpstreamAttempt<'a> {
 pub struct ProxyService;
 
 impl ProxyService {
+    #[allow(clippy::too_many_arguments)]
     fn forward_muse(
         client: &mut TcpStream,
         request: &Request,
         req_path: &str,
         config: &Config,
+        store: Option<&crate::config::ConfigStore>,
         index: usize,
         last: bool,
     ) -> io::Result<Option<u16>> {
-        match crate::museai::request_museai_chat_completion(
+        if let Some(st) = store {
+            let muse_disabled = st
+                .module_registry()
+                .read()
+                .ok()
+                .and_then(|reg| {
+                    reg.get_module("muse").map(|m| {
+                        m.status == crate::gateway::modules::ModuleStatus::Disabled
+                            || m.providers.as_ref().is_some_and(|ps| {
+                                ps.iter().any(|p| {
+                                    p.id == "chat"
+                                        && p.status
+                                            == crate::gateway::modules::ModuleStatus::Disabled
+                                })
+                            })
+                    })
+                })
+                .unwrap_or(false);
+            if muse_disabled {
+                if !last {
+                    return Ok(None);
+                }
+                crate::http::write_error(
+                    client,
+                    503,
+                    "Service Unavailable",
+                    "Module 'muse' is currently disabled",
+                )?;
+                return Ok(Some(503));
+            }
+        }
+        let pool = store
+            .map(crate::config::ConfigStore::muse_pool)
+            .or_else(crate::providers::museai::threads::active_cleanup_account_pool);
+        match crate::museai::request_museai_chat_completion_with_pool(
             &request.body,
             config,
             crate::museai::chat::ArtifactWait::None,
+            pool.as_deref(),
         ) {
             Ok(response) => {
                 crate::runtime::logger::log_message(
@@ -188,6 +225,24 @@ impl ProxyService {
         config: &Config,
         prefix: Option<&str>,
     ) -> io::Result<u16> {
+        Self::forward_with_prefix_path_and_store(
+            client,
+            request,
+            path_override,
+            config,
+            prefix,
+            None,
+        )
+    }
+
+    pub fn forward_with_prefix_path_and_store(
+        client: &mut TcpStream,
+        request: &Request,
+        path_override: Option<&str>,
+        config: &Config,
+        prefix: Option<&str>,
+        store: Option<&crate::config::ConfigStore>,
+    ) -> io::Result<u16> {
         let req_path = path_override.unwrap_or(&request.path);
         let rotation = RR_COUNTER.fetch_add(1, Ordering::Relaxed);
         let candidates = crate::gateway::candidates::plan_candidates(
@@ -234,7 +289,7 @@ impl ProxyService {
 
             if model == "muse" {
                 if let Some(status) =
-                    Self::forward_muse(client, request, req_path, config, index, last)?
+                    Self::forward_muse(client, request, req_path, config, store, index, last)?
                 {
                     return Ok(status);
                 }

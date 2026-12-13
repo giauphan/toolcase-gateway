@@ -77,26 +77,73 @@ pub fn handle_jev_models_catalog(
             }
             ureq::Agent::new_with_config(agent_builder.build())
         });
-    let mut req = agent.get(&target_url);
-    if let Some(account) = pool.next_account() {
-        req = req.header("Authorization", format!("Bearer {}", account.api_key));
+    let candidates = pool.candidate_accounts();
+    let active_candidates: Vec<_> = candidates
+        .into_iter()
+        .filter(|acc| !pool.is_credit_exhausted(&acc.api_key))
+        .collect();
+
+    if active_candidates.is_empty() {
+        return match agent.get(&target_url).call() {
+            Ok(response) => {
+                let code = response.status().as_u16();
+                write_ureq_response(client, response)?;
+                Ok(code)
+            }
+            Err(error) => {
+                write_error(
+                    client,
+                    502,
+                    "Bad Gateway",
+                    &format!("toolcase-gateway: Jev models upstream transport error: {error}"),
+                )?;
+                Ok(502)
+            }
+        };
     }
 
-    match req.call() {
-        Ok(response) => {
-            write_ureq_response(client, response)?;
-            Ok(200)
-        }
-        Err(error) => {
-            write_error(
-                client,
-                502,
-                "Bad Gateway",
-                &format!("toolcase-gateway: Jev models upstream transport error: {error}"),
-            )?;
-            Ok(502)
+    let mut last_error: Option<String> = None;
+    let total = active_candidates.len();
+    for (idx, account) in active_candidates.into_iter().enumerate() {
+        let is_last = idx + 1 == total;
+        let raw_key = account
+            .api_key
+            .trim()
+            .strip_prefix("Bearer ")
+            .or_else(|| account.api_key.trim().strip_prefix("bearer "))
+            .map(str::trim)
+            .unwrap_or_else(|| account.api_key.trim());
+        let req = agent
+            .get(&target_url)
+            .header("Authorization", format!("Bearer {raw_key}"));
+        match req.call() {
+            Ok(response) => {
+                let code = response.status().as_u16();
+                if matches!(code, 401 | 402 | 403 | 429 | 500..=599) && !is_last {
+                    continue;
+                }
+                write_ureq_response(client, response)?;
+                return Ok(code);
+            }
+            Err(error) => {
+                last_error = Some(error.to_string());
+                if !is_last {
+                    continue;
+                }
+            }
         }
     }
+
+    write_error(
+        client,
+        502,
+        "Bad Gateway",
+        &format!(
+            "toolcase-gateway: Jev models upstream transport error: {}",
+            last_error.unwrap_or_else(|| "unknown error".to_string())
+        ),
+    )?;
+    Ok(502)
 }
 
 fn extract_inbound_openrouter_key(headers: &[(String, String)]) -> Option<String> {

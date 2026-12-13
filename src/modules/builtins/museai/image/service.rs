@@ -326,13 +326,16 @@ where
         } else {
             "Muse image generation completed without a supported public HTTPS artifact"
         };
+        let safe_snippet = content
+            .char_indices()
+            .nth(500)
+            .map_or(content.as_str(), |(idx, _)| &content[..idx]);
         crate::runtime::logger::log_message(
             "WARN",
             "museai_image",
             &format!(
                 "Image generation returned no URL for job {}. Raw response snippet: {}",
-                req.allocated_job_id,
-                &content[..content.len().min(500)]
+                req.allocated_job_id, safe_snippet
             ),
         );
         let _ = update_image_job_with_thread(
@@ -354,10 +357,11 @@ where
         (raw_image_url.clone(), true)
     };
 
-    let _ = update_image_job_with_thread(
+    let _ = super::lifecycle::update_image_job_full(
         &req.allocated_job_id,
         "completed",
         Some(&image_url),
+        Some(media_validated),
         thread_id.as_deref(),
         None,
     );

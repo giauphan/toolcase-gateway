@@ -228,7 +228,7 @@ fn validate_builtin_module_config_updates(
     resolved_id: &str,
     config: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<(), &'static str> {
-    if matches!(resolved_id, "jev" | "muse") {
+    if matches!(resolved_id, "omniroute" | "jev" | "muse") {
         if let Some(base) = get_trimmed_config_str(config, "base_url") {
             if !base.starts_with("http://") && !base.starts_with("https://") {
                 return Err("base_url must start with http:// or https://");
@@ -238,6 +238,34 @@ fn validate_builtin_module_config_updates(
     Ok(())
 }
 
+fn parse_host_port_from_base_url(base_url: &str) -> Option<(String, u16)> {
+    let (is_https, rest) = if let Some(r) = base_url.strip_prefix("https://") {
+        (true, r)
+    } else {
+        let r = base_url.strip_prefix("http://")?;
+        (false, r)
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("").trim();
+    if authority.is_empty() {
+        return None;
+    }
+    let default_port = if is_https { 443 } else { 80 };
+    if let Some(after_bracket) = authority.strip_prefix('[') {
+        let (host, rest) = after_bracket.split_once(']')?;
+        let port = rest
+            .strip_prefix(':')
+            .and_then(|p| p.parse::<u16>().ok())
+            .unwrap_or(default_port);
+        return (!host.is_empty()).then_some((host.to_string(), port));
+    }
+    if let Some((host, port_str)) = authority.rsplit_once(':') {
+        if let Ok(port) = port_str.parse::<u16>() {
+            return (!host.is_empty()).then_some((host.to_string(), port));
+        }
+    }
+    Some((authority.to_string(), default_port))
+}
+
 fn apply_builtin_module_config_updates(
     store: &ConfigStore,
     resolved_id: &str,
@@ -245,8 +273,15 @@ fn apply_builtin_module_config_updates(
 ) {
     match resolved_id {
         "omniroute" => {
+            let mut conf = store.write_guard();
+            if let Some(base) = get_trimmed_config_str(config, "base_url") {
+                if let Some((host, port)) = parse_host_port_from_base_url(base) {
+                    conf.target_host = host;
+                    conf.target_port = port;
+                }
+            }
             if let Some(m) = get_trimmed_config_str(config, "default_model") {
-                store.write_guard().default_model = m.to_string();
+                conf.default_model = m.to_string();
             }
         }
         "jev" => {
@@ -259,22 +294,23 @@ fn apply_builtin_module_config_updates(
             }
         }
         "muse" => {
-            let mut touched_creds = false;
+            let mut touched_default_account = false;
             {
                 let mut conf = store.write_guard();
                 if let Some(base) = get_trimmed_config_str(config, "base_url") {
                     conf.museai_base_url = base.to_string();
+                    touched_default_account = true;
                 }
                 if let Some(k) = get_trimmed_config_str(config, "api_key") {
                     conf.museai_access_token = k.to_string();
-                    touched_creds = true;
+                    touched_default_account = true;
                 }
                 if let Some(c) = get_trimmed_config_str(config, "cookie") {
                     conf.museai_cookie = c.to_string();
-                    touched_creds = true;
+                    touched_default_account = true;
                 }
             }
-            if touched_creds {
+            if touched_default_account {
                 store.sync_default_muse_account_from_config();
             }
         }

@@ -57,6 +57,9 @@ pub(super) fn await_media_artifact(
                     debug_log("Deferred media artifact URL received");
                     return Ok(Some(extracted));
                 }
+                if ended || presentation_stream.completed {
+                    break;
+                }
             }
             Err(e) => {
                 debug_log(&format!("Deferred media URL read error: {e}"));
@@ -93,7 +96,7 @@ pub(super) fn cache_vm_media(
             let ext = crate::providers::museai::image::guess_extension(&vm_path);
             crate::providers::museai::image::media::image_media_path(jid, ext).ok()
         } else {
-            Some(crate::providers::museai::video::video_media_path(jid))
+            crate::providers::museai::video::media::checked_video_media_path(jid).ok()
         }
     });
 

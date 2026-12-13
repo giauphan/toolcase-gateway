@@ -204,7 +204,15 @@
     if (clearProxyInput) clearProxyInput.checked = false;
     if (labelInput) labelInput.value = acc.label || "";
     if (baseUrlInput) baseUrlInput.value = acc.base_url || "https://muse.ai";
-    if (wsUrlInput) wsUrlInput.value = acc.ws_url || "";
+    if (wsUrlInput) {
+      const rawWs = acc.ws_url || "";
+      if (rawWs.indexOf("[credentials masked]") !== -1) {
+        wsUrlInput.value = "";
+        wsUrlInput.placeholder = rawWs + " (leave blank to keep)";
+      } else {
+        wsUrlInput.value = rawWs;
+      }
+    }
     if (vmIdInput) vmIdInput.value = acc.vm_id || "";
     if (cookieInput) cookieInput.value = "";
     if (tokenInput) tokenInput.value = "";
@@ -318,10 +326,10 @@
       showBox(editorErr, "");
       const editingId = editIdInput ? editIdInput.value.trim() : "";
       const isEdit = Boolean(editingId);
+      const wsVal = wsUrlInput ? wsUrlInput.value.trim() : "";
       const payload = {
         label: labelInput ? labelInput.value.trim() : "",
         base_url: baseUrlInput ? baseUrlInput.value.trim() : "https://muse.ai",
-        ws_url: wsUrlInput ? wsUrlInput.value.trim() : "",
         vm_id: vmIdInput ? vmIdInput.value.trim() : "",
         cookie: cookieInput ? cookieInput.value.trim() : "",
         access_token: tokenInput ? tokenInput.value.trim() : "",
@@ -329,6 +337,9 @@
         proxy_url: proxyInput ? proxyInput.value.trim() : "",
         enabled: enabledInput ? enabledInput.checked : true,
       };
+      if (!isEdit || (wsVal && wsVal.indexOf("[credentials masked]") === -1)) {
+        payload.ws_url = wsVal;
+      }
       if (isEdit) {
         payload.id = editingId;
         if (clearProxyInput && clearProxyInput.checked) {

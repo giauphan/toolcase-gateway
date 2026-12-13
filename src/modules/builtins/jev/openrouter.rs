@@ -73,7 +73,12 @@ pub fn send_openrouter_decision_request(
 
     let clean_cred = credential.trim();
     if is_openrouter_api_key(clean_cred) {
-        req = req.header("Authorization", format!("Bearer {clean_cred}"));
+        let raw_token = clean_cred
+            .strip_prefix("Bearer ")
+            .or_else(|| clean_cred.strip_prefix("bearer "))
+            .map(str::trim)
+            .unwrap_or(clean_cred);
+        req = req.header("Authorization", format!("Bearer {raw_token}"));
         let ref_url = site_url.unwrap_or("https://github.com/giauphan/toolcase-gateway");
         req = req.header("HTTP-Referer", ref_url);
         let title = site_name.unwrap_or("toolcase-gateway");

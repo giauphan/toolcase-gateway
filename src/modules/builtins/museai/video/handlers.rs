@@ -135,7 +135,7 @@ pub fn handle_create_video(
     config: &Config,
 ) -> io::Result<()> {
     let wait = is_sync_requested("", &[], request_body);
-    handle_create_video_internal(client, request_body, config, wait, None, None, None)
+    handle_create_video_internal(client, request_body, config, wait, "http", None, None, None)
 }
 
 pub fn handle_create_video_request(
@@ -143,9 +143,22 @@ pub fn handle_create_video_request(
     request: &crate::http::Request,
     config: &Config,
 ) -> io::Result<()> {
-    let host = crate::http::header_value(&request.headers, "host");
+    let host = crate::providers::museai::image::handlers::sanitize_host_header(
+        crate::http::header_value(&request.headers, "host"),
+    );
+    let scheme =
+        crate::providers::museai::image::handlers::detect_external_scheme(&request.headers);
     let wait = is_sync_requested(&request.path, &request.headers, &request.body);
-    handle_create_video_internal(client, &request.body, config, wait, host, None, None)
+    handle_create_video_internal(
+        client,
+        &request.body,
+        config,
+        wait,
+        scheme,
+        host,
+        None,
+        None,
+    )
 }
 
 pub fn handle_create_video_request_with_pool(
@@ -155,16 +168,31 @@ pub fn handle_create_video_request_with_pool(
     pool: Option<Arc<MuseAccountPool>>,
     queue: Option<&MuseJobQueue>,
 ) -> io::Result<()> {
-    let host = crate::http::header_value(&request.headers, "host");
+    let host = crate::providers::museai::image::handlers::sanitize_host_header(
+        crate::http::header_value(&request.headers, "host"),
+    );
+    let scheme =
+        crate::providers::museai::image::handlers::detect_external_scheme(&request.headers);
     let wait = is_sync_requested(&request.path, &request.headers, &request.body);
-    handle_create_video_internal(client, &request.body, config, wait, host, pool, queue)
+    handle_create_video_internal(
+        client,
+        &request.body,
+        config,
+        wait,
+        scheme,
+        host,
+        pool,
+        queue,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_create_video_internal(
     client: &mut TcpStream,
     request_body: &[u8],
     config: &Config,
     wait: bool,
+    scheme: &str,
     host: Option<&str>,
     pool: Option<Arc<MuseAccountPool>>,
     queue: Option<&MuseJobQueue>,
@@ -190,7 +218,7 @@ fn handle_create_video_internal(
             if let Some(host_str) = host {
                 if let Some(v_url) = result_json.get("video_url").and_then(|u| u.as_str()) {
                     if v_url.starts_with('/') {
-                        let full = format!("http://{}{}", host_str, v_url);
+                        let full = format!("{scheme}://{host_str}{v_url}");
                         result_json["full_video_url"] = serde_json::Value::String(full);
                     } else if !v_url.is_empty() {
                         result_json["full_video_url"] =
@@ -277,7 +305,7 @@ pub fn handle_update_video_prompt(
 }
 
 pub fn handle_get_video(client: &mut TcpStream, job_id: &str) -> io::Result<()> {
-    handle_get_video_with_host(client, job_id, None)
+    handle_get_video_with_host(client, job_id, "http", None, false)
 }
 
 pub fn handle_get_video_request(
@@ -285,14 +313,21 @@ pub fn handle_get_video_request(
     job_id: &str,
     request: &crate::http::Request,
 ) -> io::Result<()> {
-    let host = crate::http::header_value(&request.headers, "host");
-    handle_get_video_with_host(client, job_id, host)
+    let host = crate::providers::museai::image::handlers::sanitize_host_header(
+        crate::http::header_value(&request.headers, "host"),
+    );
+    let scheme =
+        crate::providers::museai::image::handlers::detect_external_scheme(&request.headers);
+    let is_head = request.method.eq_ignore_ascii_case("head");
+    handle_get_video_with_host(client, job_id, scheme, host, is_head)
 }
 
 fn handle_get_video_with_host(
     client: &mut TcpStream,
     job_id: &str,
+    scheme: &str,
     host: Option<&str>,
+    is_head: bool,
 ) -> io::Result<()> {
     match crate::providers::museai::lifecycle::load_video_job(job_id) {
         Ok(record) => {
@@ -352,7 +387,7 @@ fn handle_get_video_with_host(
             });
             if let Some(host_str) = host {
                 if video_url.starts_with('/') {
-                    let full = format!("http://{host_str}{video_url}");
+                    let full = format!("{scheme}://{host_str}{video_url}");
                     response["full_video_url"] = serde_json::Value::String(full);
                 } else if !video_url.is_empty() {
                     response["full_video_url"] = serde_json::Value::String(video_url.to_string());
@@ -368,7 +403,14 @@ fn handle_get_video_with_host(
             super::scenes::enrich_video_response_with_scenes(&record.job_id, &mut response);
             let response_str = serde_json::to_string(&response)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            crate::http::write_json_ok(client, &response_str)?;
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                response_str.len()
+            );
+            client.write_all(header.as_bytes())?;
+            if !is_head {
+                client.write_all(response_str.as_bytes())?;
+            }
             client.flush()
         }
         Err(e) => write_video_job_lookup_error(client, e),
@@ -380,39 +422,56 @@ pub fn handle_get_video_content(
     job_id: &str,
     request: &crate::http::Request,
 ) -> io::Result<()> {
-    if !crate::providers::museai::video::has_video_media(job_id) {
-        return crate::http::write_error(
-            client,
-            404,
-            "Not Found",
-            &format!("video content not found for job: {job_id}"),
-        );
+    if !crate::providers::museai::lifecycle::is_valid_job_id(job_id) {
+        return crate::http::write_error(client, 400, "Bad Request", "Invalid job id");
     }
-
-    let path = crate::providers::museai::video::video_media_path(job_id);
+    let clean_req_path = request.path.split('?').next().unwrap_or(&request.path);
+    let is_download = clean_req_path.ends_with("/download");
     let is_head = request.method.eq_ignore_ascii_case("head");
-    let range_header = crate::http::header_value(&request.headers, "range");
-    let disposition = format!("inline; filename=\"{job_id}.mp4\"");
 
-    if let Err(e) = crate::providers::museai::media::stream_media_file(
-        client,
-        &path,
-        "video/mp4",
-        &disposition,
-        range_header,
-        is_head,
-    ) {
-        if e.kind() == io::ErrorKind::NotFound {
-            return crate::http::write_error(
+    if let Ok(path) = crate::providers::museai::video::media::checked_video_media_path(job_id) {
+        if path.is_file() {
+            let range_header = crate::http::header_value(&request.headers, "range");
+            let disposition = if is_download {
+                format!("attachment; filename=\"{job_id}.mp4\"")
+            } else {
+                format!("inline; filename=\"{job_id}.mp4\"")
+            };
+            match crate::providers::museai::media::stream_media_file(
                 client,
-                404,
-                "Not Found",
-                &format!("video content not found for job: {job_id}"),
-            );
+                &path,
+                "video/mp4",
+                &disposition,
+                range_header,
+                is_head,
+            ) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
         }
-        return Err(e);
     }
-    Ok(())
+
+    if let Ok(record) = crate::providers::museai::lifecycle::load_video_job(job_id) {
+        if !record.video_url.is_empty()
+            && (record.video_url.starts_with("https://") || record.video_url.starts_with("http://"))
+            && !record.video_url.contains(['\r', '\n'])
+        {
+            let header = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {}\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                record.video_url
+            );
+            client.write_all(header.as_bytes())?;
+            return client.flush();
+        }
+    }
+
+    crate::http::write_error(
+        client,
+        404,
+        "Not Found",
+        &format!("video content not found for job: {job_id}"),
+    )
 }
 
 fn write_video_job_lookup_error(client: &mut TcpStream, e: io::Error) -> io::Result<()> {

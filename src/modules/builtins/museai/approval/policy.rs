@@ -117,9 +117,11 @@ impl<'a> ApprovalPolicyEvaluator<'a> {
         }
 
         let target_dest = record.target_destination().unwrap_or("");
+        let target_lower = target_dest.to_ascii_lowercase();
         let dest_allowed = self.config.allowed_destinations.iter().any(|d| {
             !d.is_empty()
-                && (d.eq_ignore_ascii_case(target_dest) || target_dest.ends_with(&format!(".{d}")))
+                && (d.eq_ignore_ascii_case(target_dest)
+                    || target_lower.ends_with(&format!(".{}", d.to_ascii_lowercase())))
         });
         if !dest_allowed {
             return PolicyVerdict::Ineligible {

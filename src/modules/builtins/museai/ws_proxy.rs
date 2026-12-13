@@ -186,6 +186,7 @@ fn shared_proxy_tls_config() -> io::Result<Arc<rustls::ClientConfig>> {
     let cached = TLS_CONFIG.get_or_init(|| {
         let mut root_store = rustls::RootCertStore::empty();
         root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let tls_config = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()

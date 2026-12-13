@@ -13,19 +13,51 @@ pub fn media_dir() -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from(DEFAULT_MEDIA_DIR))
 }
 
+pub fn checked_video_media_path(job_id: &str) -> io::Result<PathBuf> {
+    if !crate::providers::museai::lifecycle::is_valid_job_id(job_id) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid job id",
+        ));
+    }
+    Ok(media_dir().join(format!("{job_id}.mp4")))
+}
+
 pub fn video_media_path(job_id: &str) -> PathBuf {
-    media_dir().join(format!("{job_id}.mp4"))
+    let safe_id: String = if crate::providers::museai::lifecycle::is_valid_job_id(job_id) {
+        job_id.to_string()
+    } else {
+        job_id
+            .chars()
+            .take(128)
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect()
+    };
+    let final_id = if safe_id.is_empty() {
+        "_invalid"
+    } else {
+        &safe_id
+    };
+    media_dir().join(format!("{final_id}.mp4"))
 }
 
 pub fn has_video_media(job_id: &str) -> bool {
-    let p = video_media_path(job_id);
+    let Ok(p) = checked_video_media_path(job_id) else {
+        return false;
+    };
     p.is_file()
 }
 
 pub fn save_video_media(job_id: &str, bytes: &[u8]) -> io::Result<PathBuf> {
+    let final_path = checked_video_media_path(job_id)?;
     let dir = media_dir();
     fs::create_dir_all(&dir)?;
-    let final_path = video_media_path(job_id);
     let tmp_path = dir.join(format!(".tmp-{}-{}", job_id, uuid::Uuid::new_v4()));
     fs::write(&tmp_path, bytes)?;
     if let Err(e) = fs::rename(&tmp_path, &final_path) {
@@ -36,7 +68,7 @@ pub fn save_video_media(job_id: &str, bytes: &[u8]) -> io::Result<PathBuf> {
 }
 
 pub fn load_video_media(job_id: &str) -> io::Result<Vec<u8>> {
-    fs::read(video_media_path(job_id))
+    fs::read(checked_video_media_path(job_id)?)
 }
 
 pub fn stream_vm_media_over_noise(

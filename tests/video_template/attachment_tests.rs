@@ -626,10 +626,13 @@ fn test_multipart_missing_at_sign_with_existing_local_file() {
     body.extend_from_slice(b"Animate local file path\r\n");
     body.extend_from_slice(format!("{boundary}--\r\n").as_bytes());
 
-    let req = parse_and_validate_video_request(&body)
-        .expect("existing server path without @ must be auto-resolved from disk");
-    assert_eq!(req.attachment_urls.len(), 1);
-    assert!(req.attachment_urls[0].starts_with("/muse-ai/v1/images/img-upload-"));
+    let err = parse_and_validate_video_request(&body)
+        .expect_err("existing server path without @ must be rejected (no local file reads)");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(
+        err.to_string().contains("local file reads are forbidden"),
+        "unexpected error: {err}"
+    );
 
     let _ = std::fs::remove_file(tmp_file);
 }

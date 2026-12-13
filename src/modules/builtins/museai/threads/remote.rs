@@ -103,7 +103,7 @@ pub fn delete_cvm_session_over_noise(thread_id: &str, config: &Config) -> io::Re
     let mut socket = crate::providers::museai::transport::MuseWebSocket::connect_with_proxy(
         &ws_url,
         base_origin,
-        "",
+        &bootstrapped.museai_cookie,
         proxy_opt,
     )?;
     let mut session = crate::providers::museai::noise::MuseNoiseSession::new_initiator(
@@ -200,9 +200,13 @@ pub fn delete_muse_thread(base_url: &str, thread_id: &str, config: &Config) -> i
         }
     }
 
-    // 2. HTTP fallback
+    // 2. HTTP fallback (honoring configured per-account / global proxy)
     let delete_thread_url = format!("{base_url}/api/thread/{thread_id}");
-    let mut req = crate::providers::museai::transport::ureq_agent_for(&delete_thread_url)
+    let proxy_opt =
+        (!config.museai_proxy_url.trim().is_empty()).then_some(config.museai_proxy_url.as_str());
+    let agent =
+        crate::providers::museai::transport::ureq_agent_for_proxy(&delete_thread_url, proxy_opt)?;
+    let mut req = agent
         .delete(&delete_thread_url)
         .header("Content-Type", "application/json")
         .header("Accept", "application/json");

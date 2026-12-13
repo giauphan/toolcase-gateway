@@ -233,12 +233,21 @@ pub(crate) fn dispatch_stdio(
         _ => subpath.to_string(),
     };
 
-    let payload = serde_json::json!({
+    let is_binary_req = std::str::from_utf8(&request.body).is_err()
+        || crate::http::header_value(&request.headers, "content-type")
+            .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("multipart/"));
+    let mut payload = serde_json::json!({
         "method": request.method,
         "path": full_subpath,
         "headers": request.headers,
         "body": String::from_utf8_lossy(&request.body),
     });
+    if is_binary_req && !request.body.is_empty() {
+        use base64::Engine as _;
+        payload["body_b64"] = serde_json::Value::String(
+            base64::engine::general_purpose::STANDARD.encode(&request.body),
+        );
+    }
 
     let response_line = match execute_stdio_payload(manifest, sub_provider_id, &payload) {
         Ok(line) => line,
@@ -262,14 +271,31 @@ pub(crate) fn dispatch_stdio(
         .filter(|s| (100..=599).contains(s))
         .unwrap_or(200) as u16;
 
-    let body_owned;
-    let body_str = match resp_val.get("body") {
-        Some(serde_json::Value::String(s)) => s.as_str(),
-        Some(v @ (serde_json::Value::Object(_) | serde_json::Value::Array(_))) => {
-            body_owned = v.to_string();
-            body_owned.as_str()
+    let body_bytes: Vec<u8> = if let Some(b64) = resp_val
+        .get("body_b64")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        use base64::Engine as _;
+        match base64::engine::general_purpose::STANDARD.decode(b64) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                return write_personal_error(
+                    client,
+                    502,
+                    &format!("Personal module returned invalid body_b64: {e}"),
+                );
+            }
         }
-        _ => "",
+    } else {
+        match resp_val.get("body") {
+            Some(serde_json::Value::String(s)) => s.as_bytes().to_vec(),
+            Some(v @ (serde_json::Value::Object(_) | serde_json::Value::Array(_))) => {
+                v.to_string().into_bytes()
+            }
+            _ => Vec::new(),
+        }
     };
 
     let content_type = resp_val
@@ -283,11 +309,15 @@ pub(crate) fn dispatch_stdio(
         200 => "OK",
         201 => "Created",
         204 => "No Content",
+        206 => "Partial Content",
+        302 => "Found",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        409 => "Conflict",
+        429 => "Too Many Requests",
         500 => "Internal Server Error",
         502 => "Bad Gateway",
         503 => "Service Unavailable",
@@ -295,12 +325,39 @@ pub(crate) fn dispatch_stdio(
         _ => "Response",
     };
 
-    let response = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_str}",
-        body_str.len()
+    let mut extra_headers = String::new();
+    if let Some(h_map) = resp_val.get("headers").and_then(|h| h.as_object()) {
+        for (k, v) in h_map {
+            let lower = k.to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
+                "location"
+                    | "content-disposition"
+                    | "accept-ranges"
+                    | "content-range"
+                    | "cache-control"
+                    | "allow"
+            ) {
+                if let Some(val) = v.as_str().filter(|s| !s.contains(['\r', '\n'])) {
+                    extra_headers.push_str(&format!("{k}: {val}\r\n"));
+                }
+            }
+        }
+    }
+
+    let header = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body_bytes.len()
     );
 
-    client.write_all(response.as_bytes())?;
+    if request.method.eq_ignore_ascii_case("head") {
+        client.write_all(header.as_bytes())?;
+    } else {
+        let mut response = Vec::with_capacity(header.len() + body_bytes.len());
+        response.extend_from_slice(header.as_bytes());
+        response.extend_from_slice(&body_bytes);
+        client.write_all(&response)?;
+    }
     client.flush()?;
     Ok(status)
 }

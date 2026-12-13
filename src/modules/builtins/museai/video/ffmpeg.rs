@@ -47,6 +47,16 @@ struct ClipStreamProfile {
     has_audio: bool,
 }
 
+fn spawn_pipe_reader<R: io::Read + Send + 'static>(pipe: Option<R>) -> thread::JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut reader) = pipe {
+            let _ = reader.read_to_end(&mut buf);
+        }
+        buf
+    })
+}
+
 fn run_command_with_timeout(cmd: &mut Command, timeout: Duration) -> io::Result<Output> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -63,10 +73,22 @@ fn run_command_with_timeout(cmd: &mut Command, timeout: Duration) -> io::Result<
         }
     })?;
 
+    // Drain stdout and stderr concurrently so >64 KiB output cannot deadlock the child process.
+    let stdout_handle = spawn_pipe_reader(child.stdout.take());
+    let stderr_handle = spawn_pipe_reader(child.stderr.take());
+
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait()? {
-            Some(_) => return child.wait_with_output(),
+            Some(status) => {
+                let stdout = stdout_handle.join().unwrap_or_default();
+                let stderr = stderr_handle.join().unwrap_or_default();
+                return Ok(Output {
+                    status,
+                    stdout,
+                    stderr,
+                });
+            }
             None if Instant::now() >= deadline => {
                 if let Err(kill_err) = child.kill() {
                     crate::runtime::logger::log_message(
@@ -82,6 +104,8 @@ fn run_command_with_timeout(cmd: &mut Command, timeout: Duration) -> io::Result<
                         &format!("Failed to reap timed-out media process: {wait_err}"),
                     );
                 }
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!("media command timed out after {}s", timeout.as_secs()),

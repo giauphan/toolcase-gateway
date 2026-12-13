@@ -229,11 +229,22 @@ fn build_full_prompt(
 pub(crate) fn build_attachment_item(i: usize, att: &VideoAttachment) -> serde_json::Value {
     match att {
         VideoAttachment::InternalImage { job_id, path } => {
-            let filename = format!("{job_id}.png");
+            let (ext, mime_type) = crate::providers::museai::image::find_image_media(job_id)
+                .map(|(disk_path, mime)| {
+                    let ext = disk_path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .filter(|e| !e.is_empty())
+                        .unwrap_or_else(|| crate::providers::museai::image::guess_extension(mime))
+                        .to_string();
+                    (ext, mime)
+                })
+                .unwrap_or_else(|| ("png".to_string(), "image/png"));
+            let filename = format!("{job_id}.{ext}");
             let vm_path = format!("workspace/your_files/{filename}");
             serde_json::json!({
                 "type": "file_ref",
-                "mime_type": "image/png",
+                "mime_type": mime_type,
                 "filename": filename,
                 "path": vm_path,
                 "internal_job_id": job_id,
@@ -285,18 +296,30 @@ pub(crate) fn build_attachment_item(i: usize, att: &VideoAttachment) -> serde_js
             })
         }
         VideoAttachment::ExternalUrl { url } => {
-            let clean_url = url.split('?').next().unwrap_or(url);
-            let filename = clean_url.rsplit('/').next().unwrap_or("input_image.png");
-            let filename = if filename.is_empty() || !filename.contains('.') {
-                "input_image.png"
+            let clean_url = url.split(['?', '#']).next().unwrap_or(url);
+            let raw_name = clean_url.rsplit('/').next().unwrap_or("");
+            let sanitized: String = raw_name
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+                .take(96)
+                .collect();
+            let base_name = if sanitized.is_empty()
+                || !sanitized.contains('.')
+                || sanitized.starts_with('.')
+                || sanitized.contains("..")
+            {
+                format!("input_image_{}.png", i + 1)
+            } else if i == 0 {
+                sanitized
             } else {
-                filename
+                format!("ref{}_{}", i + 1, sanitized)
             };
-            let vm_path = format!("workspace/your_files/{filename}");
+            let mime_type = crate::providers::museai::image::media::guess_mime_type(&base_name);
+            let vm_path = format!("workspace/your_files/{base_name}");
             serde_json::json!({
                 "type": "file_ref",
-                "mime_type": "image/png",
-                "filename": filename,
+                "mime_type": mime_type,
+                "filename": base_name,
                 "path": vm_path,
                 "external_url": url
             })
@@ -310,14 +333,19 @@ fn build_request_payload(
     attachments: &[VideoAttachment],
     existing_job: Option<&super::super::lifecycle::VideoJobRecord>,
     request_body: &[u8],
-) -> (String, serde_json::Value) {
-    let allocated_job_id = body
-        .get("id")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("video-{}", Uuid::new_v4()));
+) -> io::Result<(String, serde_json::Value)> {
+    let allocated_job_id = if let Some(id_val) = body.get("id").and_then(|v| v.as_str()) {
+        let trimmed = id_val.trim();
+        if !super::super::lifecycle::is_valid_job_id(trimmed) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid 'id' parameter; must contain only alphanumeric characters, '-', or '_', max 128 chars",
+            ));
+        }
+        trimmed.to_string()
+    } else {
+        format!("video-{}", Uuid::new_v4())
+    };
 
     let mut request_val = serde_json::json!({
         "model": "muse",
@@ -346,11 +374,24 @@ fn build_request_payload(
         request_val["thread_id"] = serde_json::Value::String(tid);
     }
 
-    (allocated_job_id, request_val)
+    Ok((allocated_job_id, request_val))
 }
 
 pub fn parse_and_validate_video_request(request_body: &[u8]) -> io::Result<ValidatedVideoRequest> {
     let body = parse_request_json(request_body)?;
+    if let Some(raw_id) = body
+        .get("id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !crate::providers::museai::lifecycle::is_valid_job_id(raw_id) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid job 'id': must be 1..=128 ASCII alphanumeric, '-', or '_' characters",
+            ));
+        }
+    }
     let prompt = extract_prompt(&body)?;
     let existing_job = load_parent_job(&body)?;
     let submission_key = extract_submission_key(&body);
@@ -391,7 +432,7 @@ pub fn parse_and_validate_video_request(request_body: &[u8]) -> io::Result<Valid
         &attachments,
         existing_job.as_ref(),
         request_body,
-    );
+    )?;
 
     let request_json = serde_json::to_vec(&request_val)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;

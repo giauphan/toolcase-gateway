@@ -3,7 +3,7 @@
 use crate::config::{Config, ConfigStore};
 use crate::gateway::modules::{ModuleKind, ModuleStatus, PersonalManifest};
 use crate::http::write_error;
-use crate::omniroute::handle_omniroute_proxy_with_prefix_and_path;
+use crate::omniroute::handle_omniroute_proxy_with_store;
 use std::io::{self, Write};
 use std::net::TcpStream;
 
@@ -13,6 +13,28 @@ pub(crate) fn dispatch_builtin_omniroute(
     config: &Config,
     subpath: &str,
 ) -> io::Result<u16> {
+    dispatch_builtin_omniroute_with_store(client, request, config, subpath, None)
+}
+
+pub(crate) fn dispatch_builtin_omniroute_with_store(
+    client: &mut TcpStream,
+    request: &crate::http::Request,
+    config: &Config,
+    subpath: &str,
+    store: Option<&ConfigStore>,
+) -> io::Result<u16> {
+    let clean_req = request.path.split('?').next().unwrap_or(&request.path);
+    if clean_req.starts_with("/v1/") {
+        return handle_omniroute_proxy_with_store(
+            client,
+            request,
+            Some(&request.path),
+            config,
+            None,
+            store,
+        );
+    }
+
     let clean_sub = subpath.trim_matches('/');
     // OmniRoute supports canonical "/omniroute" as well as the alias "/ominroute".
     // Default to canonical "/omniroute" for root paths like /sw.js.
@@ -45,12 +67,13 @@ pub(crate) fn dispatch_builtin_omniroute(
         Some((_, q)) => format!("{base}?{q}"),
         None => base.to_string(),
     };
-    handle_omniroute_proxy_with_prefix_and_path(
+    handle_omniroute_proxy_with_store(
         client,
         request,
         Some(&target_path),
         config,
         Some(prefix),
+        store,
     )
 }
 
@@ -235,7 +258,13 @@ pub fn dispatch_module_route(
         }
         ModuleKind::BuiltIn => {
             if desc.id == "omniroute" {
-                let status = dispatch_builtin_omniroute(client, request, config, &subpath)?;
+                let status = dispatch_builtin_omniroute_with_store(
+                    client,
+                    request,
+                    config,
+                    &subpath,
+                    Some(store),
+                )?;
                 return Ok(Some(status));
             }
             if desc.id == "muse" {

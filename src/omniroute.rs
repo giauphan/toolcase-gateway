@@ -80,6 +80,24 @@ pub fn handle_omniroute_proxy_with_prefix_and_path(
     )
 }
 
+pub fn handle_omniroute_proxy_with_store(
+    client: &mut TcpStream,
+    request: &Request,
+    path_override: Option<&str>,
+    config: &Config,
+    prefix: Option<&str>,
+    store: Option<&crate::config::ConfigStore>,
+) -> io::Result<u16> {
+    crate::features::proxy::ProxyService::forward_with_prefix_path_and_store(
+        client,
+        request,
+        path_override,
+        config,
+        prefix,
+        store,
+    )
+}
+
 pub fn candidate_models(
     body: &[u8],
     fallbacks: &[String],

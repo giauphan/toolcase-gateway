@@ -191,6 +191,13 @@ The Muse AI subsystem (`/muse-ai/v1/*`) interacts with remote Confidential VMs a
    - Or set `GW_MUSE_APPROVAL_MODE=off` in `gateway_config.json` / system environment.
    All incoming approvals will immediately fail-closed with HTTP 409 Conflict.
 
+8. **Media Path Confinement, Multipart Hardening & SSRF Controls**:
+   - **No Server-Side Local File Reads**: Multipart form parsers reject file-path strings in image fields instead of reading from the server filesystem, preventing arbitrary local file exfiltration and `/dev/zero` OOM DoS.
+   - **Strict Job ID Validation**: All video/image job IDs and media paths enforce `is_valid_job_id` (`1..=128` ASCII `[A-Za-z0-9_-]`) via `checked_video_media_path` and early request validation, blocking `../` path traversal on both read and write paths.
+   - **Attachment SSRF & Proxy Isolation**: External image URLs must use HTTPS and non-private public hosts (blocking loopback, RFC1918, link-local, CGNAT `100.64.0.0/10`, `.localhost`, `.localdomain`, `.internal`, `.local`, and single-label intranet hostnames). Thread spawn/delete HTTP fallbacks honor configured per-account or global `museai_proxy_url`.
+   - **Noise Transport Framing Bounds**: Chunked Noise service frame reassembly enforces sequential `chunk_index` verification starting at `0`, consistent `chunk_id`/`total_chunks`, and a 64 MiB assembled payload cap.
+   - **Host Header & Masked Credential Hygiene**: Video/image URL synthesis sanitizes `Host` headers and respects `X-Forwarded-Proto`; account updates ignore `?[credentials masked]` placeholders so stored WebSocket credentials cannot be overwritten.
+
 ---
 
 ## Non-goals

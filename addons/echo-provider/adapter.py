@@ -6,12 +6,29 @@ This module demonstrates how an out-of-tree provider communicates with
 Toolcase Gateway using the stdio-stream protocol.
 """
 
+import os
 import sys
 import json
 import time
 import uuid
 
 JSON_CONTENT_TYPE = "application/json"
+
+
+def load_prefix():
+    env_prefix = os.environ.get("GW_MOD_PREFIX", "").strip()
+    if env_prefix:
+        return env_prefix
+    cfg_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
+    try:
+        with open(cfg_path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+            val = str(data.get("prefix", "")).strip()
+            if val:
+                return val
+    except Exception:
+        pass
+    return "Echo"
 
 def parse_body(raw_body):
     if not raw_body:
@@ -50,10 +67,11 @@ def handle_models():
 def handle_chat_completions(body_data):
     messages = body_data.get("messages", [])
     last_message = extract_last_user_message(messages)
+    prefix = load_prefix()
     completion_content = (
-        f"Echo: {last_message}"
+        f"{prefix}: {last_message}"
         if last_message
-        else "Echo: Hello from example module!"
+        else f"{prefix}: Hello from example module!"
     )
 
     chat_resp = {

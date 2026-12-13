@@ -219,6 +219,45 @@ impl MuseAccountPool {
         self.state.pool_wait_timeout_secs.load(Ordering::Relaxed)
     }
 
+    fn notify_waiters(&self) {
+        if let Ok(_wait_guard) = self.state.wait_lock.lock() {
+            self.state.wait_cv.notify_all();
+        }
+    }
+
+    fn specific_account_waitable(&self, account_id: &str, now: Instant) -> bool {
+        self.state
+            .entries
+            .read()
+            .map(|e| {
+                e.iter().any(|item| {
+                    item.account.id == account_id
+                        && item.account.enabled
+                        && item.account.has_credentials()
+                        && item.cooldown_until.map_or(true, |until| until <= now)
+                })
+            })
+            .unwrap_or(false)
+    }
+
+    pub fn unexcluded_healthy_account_count(&self, exclude_ids: &[&str]) -> usize {
+        let now = Instant::now();
+        self.state
+            .entries
+            .read()
+            .map(|e| {
+                e.iter()
+                    .filter(|item| {
+                        item.account.enabled
+                            && item.account.has_credentials()
+                            && item.cooldown_until.map_or(true, |until| until <= now)
+                            && !exclude_ids.contains(&item.account.id.as_str())
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
     /// Wait up to `timeout` for a lease using a condition variable instead of busy-polling.
     pub fn acquire_with_wait(
         &self,
@@ -251,13 +290,25 @@ impl MuseAccountPool {
             if let Some(lease) = try_acquire() {
                 return Ok(lease);
             }
-            if self.healthy_account_count() == 0 {
+            let now = Instant::now();
+            if let Some(acc_id) = specific_id {
+                if !self.specific_account_waitable(acc_id, now) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("Muse account '{acc_id}' is unavailable, disabled, or on cooldown"),
+                    ));
+                }
+            } else if self.unexcluded_healthy_account_count(exclude_ids) == 0 {
+                let msg = if self.healthy_account_count() == 0 {
+                    "All Muse accounts are disabled or on cooldown"
+                } else {
+                    "No remaining unexcluded healthy Muse accounts available"
+                };
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
-                    "All Muse accounts are disabled or on cooldown",
+                    msg,
                 ));
             }
-            let now = Instant::now();
             if now >= deadline {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::WouldBlock,
@@ -403,10 +454,21 @@ impl MuseAccountPool {
     /// Acquires a specific account (used for `reply_thread_id` CVM affinity).
     pub fn acquire_specific_account(&self, account_id: &str) -> Option<MuseAccountLease> {
         let max_per = self.max_concurrent_per_account();
+        let now = Instant::now();
         let mut guard = self.state.entries.write().ok()?;
         let entry = guard
             .iter_mut()
             .find(|e| e.account.id == account_id && e.account.enabled)?;
+        if !entry.account.has_credentials() {
+            return None;
+        }
+        if let Some(until) = entry.cooldown_until {
+            if until <= now {
+                entry.cooldown_until = None;
+            } else {
+                return None;
+            }
+        }
         if entry.in_flight >= max_per {
             return None;
         }
@@ -495,46 +557,64 @@ impl MuseAccountPool {
 
     #[doc(hidden)]
     pub fn mark_cooldown_until(&self, account_id: &str, until: Instant, reason: &str) {
+        let mut changed = false;
         if let Ok(mut guard) = self.state.entries.write() {
             if let Some(entry) = guard.iter_mut().find(|e| e.account.id == account_id) {
                 entry.cooldown_until = Some(until);
                 entry.cached_session = None;
                 entry.last_error = Some(reason.chars().take(240).collect());
+                changed = true;
             }
+        }
+        if changed {
+            self.notify_waiters();
         }
     }
 
     pub fn clear_cooldown(&self, account_id: Option<&str>) {
+        let mut changed = false;
         if let Ok(mut guard) = self.state.entries.write() {
             for entry in guard.iter_mut() {
                 if account_id.map_or(true, |id| entry.account.id == id) {
                     entry.cooldown_until = None;
                     entry.last_error = None;
+                    changed = true;
                 }
             }
+        }
+        if changed {
+            self.notify_waiters();
         }
     }
 
     pub fn set_account_enabled(&self, account_id: &str, enabled: bool) -> bool {
+        let mut updated = false;
         if let Ok(mut guard) = self.state.entries.write() {
             if let Some(entry) = guard.iter_mut().find(|e| e.account.id == account_id) {
                 entry.account.enabled = enabled;
                 if enabled {
                     entry.cooldown_until = None;
                 }
-                return true;
+                updated = true;
             }
         }
-        false
+        if updated {
+            self.notify_waiters();
+        }
+        updated
     }
 
     pub fn remove_account(&self, account_id: &str) -> bool {
+        let mut removed = false;
         if let Ok(mut guard) = self.state.entries.write() {
             let before = guard.len();
             guard.retain(|e| e.account.id != account_id);
-            return guard.len() < before;
+            removed = guard.len() < before;
         }
-        false
+        if removed {
+            self.notify_waiters();
+        }
+        removed
     }
 
     /// Upserts accounts into the pool. Returns the number of newly added accounts.
@@ -613,6 +693,8 @@ impl MuseAccountPool {
                 added += 1;
             }
         }
+        drop(guard);
+        self.notify_waiters();
         added
     }
 
@@ -621,6 +703,41 @@ impl MuseAccountPool {
         if let Some(default_acc) = MuseAccount::from_config_default(config) {
             self.upsert_accounts(vec![default_acc]);
         }
+    }
+
+    /// Resolves an effective `Config` (including fresh cached session) for a specific account ID.
+    pub fn effective_config_for_account(&self, account_id: &str, base: &Config) -> Option<Config> {
+        let ttl = self.session_cache_ttl_secs();
+        let guard = self.state.entries.read().ok()?;
+        let entry = guard.iter().find(|e| e.account.id == account_id)?;
+        let mut cfg = entry.account.apply_to_config(base);
+        if let Some(ref cached) = entry.cached_session {
+            if cached.is_fresh(ttl) {
+                cached.apply_to_config(&mut cfg);
+            }
+        }
+        Some(cfg)
+    }
+
+    /// Returns effective `Config` snapshots for all enabled credentialed accounts in the pool.
+    pub fn enabled_account_configs(&self, base: &Config) -> Vec<(String, Config)> {
+        let ttl = self.session_cache_ttl_secs();
+        let Ok(guard) = self.state.entries.read() else {
+            return Vec::new();
+        };
+        guard
+            .iter()
+            .filter(|e| e.account.enabled && e.account.has_credentials())
+            .map(|e| {
+                let mut cfg = e.account.apply_to_config(base);
+                if let Some(ref cached) = e.cached_session {
+                    if cached.is_fresh(ttl) {
+                        cached.apply_to_config(&mut cfg);
+                    }
+                }
+                (e.account.id.clone(), cfg)
+            })
+            .collect()
     }
 
     pub fn accounts(&self) -> Vec<MuseAccount> {
@@ -644,45 +761,15 @@ impl MuseAccountPool {
         guard
             .iter()
             .map(|e| {
-                let on_cooldown = e.cooldown_until.is_some_and(|until| until > now);
-                let remaining = if on_cooldown {
-                    e.cooldown_until
-                        .and_then(|until| until.checked_duration_since(now))
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0)
-                } else {
-                    0
-                };
-                let fresh_cached = e.cached_session.as_ref().filter(|c| c.is_fresh(ttl));
-                let effective_vm_id = if !e.account.vm_id.is_empty() {
-                    e.account.vm_id.clone()
-                } else {
-                    fresh_cached.map(|c| c.vm_id.clone()).unwrap_or_default()
-                };
-                let effective_ws_url = if !e.account.ws_url.is_empty() {
-                    e.account.ws_url.clone()
-                } else {
-                    fresh_cached.map(|c| c.ws_url.clone()).unwrap_or_default()
-                };
-                MuseAccountSummary {
-                    id: e.account.id.clone(),
-                    label: e.account.label.clone(),
-                    base_url: e.account.base_url.clone(),
-                    ws_url: crate::features::har::safe_ws_url(&effective_ws_url),
-                    vm_id: effective_vm_id,
-                    enabled: e.account.enabled,
-                    has_cookie: !e.account.cookie.is_empty(),
-                    has_access_token: !e.account.access_token.is_empty()
-                        || fresh_cached.is_some_and(|c| !c.access_token.is_empty()),
-                    has_notary_token: !e.account.notary_token.is_empty()
-                        || fresh_cached.is_some_and(|c| !c.notary_token.is_empty()),
-                    has_proxy: e.account.proxy_url.is_some(),
-                    has_cached_session: fresh_cached.is_some(),
-                    in_flight: e.in_flight,
-                    on_cooldown,
-                    cooldown_remaining_secs: remaining,
-                    last_error: e.last_error.clone(),
-                }
+                MuseAccountSummary::from_state(
+                    &e.account,
+                    e.cached_session.as_ref(),
+                    ttl,
+                    e.in_flight,
+                    e.cooldown_until,
+                    e.last_error.as_ref(),
+                    now,
+                )
             })
             .collect()
     }

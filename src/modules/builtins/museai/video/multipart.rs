@@ -14,9 +14,14 @@ enum ProcessedImage {
     Reference(String),
 }
 
+fn has_ascii_prefix(text: &str, prefix: &str) -> bool {
+    text.get(..prefix.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+}
+
 fn is_known_image_reference(text: &str) -> bool {
-    text.starts_with("https://")
-        || text.starts_with("data:image/")
+    has_ascii_prefix(text, "https://")
+        || has_ascii_prefix(text, "data:image/")
         || text.starts_with("/muse-ai/v1/images/")
 }
 
@@ -42,16 +47,14 @@ fn resolve_fallback_image_ref(
         return Ok(ProcessedImage::Reference(text.to_string()));
     }
     if is_file_path_reference(text) {
-        if let Ok(disk_bytes) = std::fs::read(text) {
-            if let Ok(disk_mime) = detect_image_mime(&disk_bytes, None) {
-                let ext = super::super::image::guess_extension(&disk_mime);
-                return Ok(ProcessedImage::Raw(disk_bytes, ext));
-            }
-        }
+        let safe_sample = text
+            .char_indices()
+            .nth(120)
+            .map_or(text, |(idx, _)| &text[..idx]);
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
-                "field '{field_name}' contains a file path string ('{text}') instead of file content. In curl, prefix the path with '@' (-F \"{field_name}=@{text}\") to upload the file directly"
+                "field '{field_name}' contains a file path string ('{safe_sample}') instead of file content; server-side local file reads are forbidden. In curl, prefix the path with '@' (-F \"{field_name}=@{safe_sample}\") to upload the file directly"
             ),
         ));
     }

@@ -120,7 +120,10 @@ pub fn parse_and_validate_attachments(val: &serde_json::Value) -> io::Result<Vec
 }
 
 pub fn validate_attachment_string(raw: &str) -> io::Result<VideoAttachment> {
-    if raw.starts_with("data:") {
+    if raw
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+    {
         return parse_data_uri(raw);
     }
 
@@ -128,7 +131,10 @@ pub fn validate_attachment_string(raw: &str) -> io::Result<VideoAttachment> {
         return Ok(internal);
     }
 
-    if raw.starts_with("https://") {
+    if raw
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
         return validate_external_image_url(raw);
     }
 
@@ -149,7 +155,8 @@ fn parse_data_uri(raw: &str) -> io::Result<VideoAttachment> {
         )
     })?;
 
-    let mime_type = &raw[5..header_end]; // skip "data:"
+    let raw_mime = raw[5..header_end].trim().to_ascii_lowercase();
+    let mime_type = raw_mime.as_str();
     let allowed_mimes = ["image/png", "image/jpeg", "image/jpg", "image/webp"];
     if !allowed_mimes.contains(&mime_type) {
         return Err(io::Error::new(
@@ -243,7 +250,13 @@ fn validate_external_image_url(url_str: &str) -> io::Result<VideoAttachment> {
 }
 
 fn secure_url_host(url_str: &str) -> Option<String> {
-    let rest = url_str.strip_prefix("https://")?;
+    if !url_str
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
+        return None;
+    }
+    let rest = &url_str[8..];
     let authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or(rest);
     if authority.is_empty() || authority.contains('@') {
         return None;
@@ -259,41 +272,55 @@ fn secure_url_host(url_str: &str) -> Option<String> {
     Some(host.to_ascii_lowercase().trim_end_matches('.').to_string())
 }
 
+fn is_public_ipv4(ipv4: std::net::Ipv4Addr) -> bool {
+    let octets = ipv4.octets();
+    let is_cgnat = octets[0] == 100 && (octets[1] & 0xc0) == 64;
+    let is_benchmark = octets[0] == 198 && (octets[1] == 18 || octets[1] == 19);
+    let is_reserved = octets[0] >= 240;
+    !(ipv4.is_private()
+        || ipv4.is_loopback()
+        || ipv4.is_link_local()
+        || ipv4.is_unspecified()
+        || ipv4.is_broadcast()
+        || ipv4.is_multicast()
+        || ipv4.is_documentation()
+        || octets[0] == 0
+        || is_cgnat
+        || is_benchmark
+        || is_reserved)
+}
+
 fn is_secure_host(host: &str) -> bool {
     if host.is_empty()
         || host == "localhost"
+        || host.ends_with(".localhost")
         || host.ends_with(".internal")
         || host.ends_with(".local")
+        || host.ends_with(".localdomain")
     {
         return false;
     }
 
     if let Ok(ip) = host.parse::<IpAddr>() {
         match ip {
-            IpAddr::V4(ipv4) => {
-                !(ipv4.is_private()
-                    || ipv4.is_loopback()
-                    || ipv4.is_link_local()
-                    || ipv4.is_unspecified()
-                    || ipv4.is_broadcast())
-            }
+            IpAddr::V4(ipv4) => is_public_ipv4(ipv4),
             IpAddr::V6(ipv6) => {
                 if let Some(mapped) = ipv6.to_ipv4_mapped() {
-                    return !(mapped.is_private()
-                        || mapped.is_loopback()
-                        || mapped.is_link_local()
-                        || mapped.is_unspecified()
-                        || mapped.is_broadcast());
+                    return is_public_ipv4(mapped);
                 }
                 let first = ipv6.segments()[0];
                 !(ipv6.is_loopback()
                     || ipv6.is_unspecified()
+                    || ipv6.is_multicast()
                     || first & 0xfe00 == 0xfc00
                     || first & 0xffc0 == 0xfe80)
             }
         }
     } else {
-        true
+        let Some((_, tld)) = host.rsplit_once('.') else {
+            return false;
+        };
+        !tld.is_empty() && !tld.chars().all(|c| c.is_ascii_digit()) && !tld.starts_with("0x")
     }
 }
 

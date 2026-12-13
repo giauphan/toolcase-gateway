@@ -113,15 +113,27 @@ pub fn handle_museai_thread_cleanup(
     thread_id: &str,
     config: &Config,
 ) -> io::Result<()> {
-    let base_url = if config.museai_base_url.is_empty() {
-        "https://muse.ai"
-    } else {
-        config.museai_base_url.as_str()
-    };
+    handle_museai_thread_cleanup_with_pool(client, thread_id, config, None)
+}
 
-    crate::providers::museai::threads::unregister_thread(thread_id);
-    match crate::providers::museai::threads::delete_muse_thread(base_url, thread_id, config) {
+pub fn handle_museai_thread_cleanup_with_pool(
+    client: &mut TcpStream,
+    thread_id: &str,
+    config: &Config,
+    pool: Option<&crate::providers::museai::accounts::MuseAccountPool>,
+) -> io::Result<()> {
+    let (base_url, effective_cfg) =
+        crate::providers::museai::threads::resolve_thread_cleanup_config(
+            thread_id, None, None, None, config, pool,
+        );
+
+    match crate::providers::museai::threads::delete_muse_thread(
+        &base_url,
+        thread_id,
+        &effective_cfg,
+    ) {
         Ok(()) => {
+            crate::providers::museai::threads::unregister_thread(thread_id);
             let body = serde_json::json!({
                 "object": "thread.cleanup",
                 "thread_id": thread_id,
@@ -160,10 +172,14 @@ pub fn handle_museai_threads_cleanup_run(
     };
 
     let ttl_secs = requested_ttl.unwrap_or_else(|| {
-        std::env::var("GW_MUSEAI_THREAD_RETENTION_SECS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(7200)
+        if config.museai_thread_retention_secs > 0 {
+            config.museai_thread_retention_secs
+        } else {
+            std::env::var("GW_MUSEAI_THREAD_RETENTION_SECS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(7200)
+        }
     });
 
     let (threads_purged, jobs_purged) =

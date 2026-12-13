@@ -140,7 +140,7 @@ pub fn dispatch_muse_chat_route_with_pool(
     if clean_path.starts_with("/muse-ai/v1/threads/") {
         return if request.method.eq_ignore_ascii_case("delete") {
             let thread_id = clean_path.split('/').next_back().unwrap_or("");
-            crate::museai::handle_museai_thread_cleanup(client, thread_id, config)?;
+            crate::museai::handle_museai_thread_cleanup_with_pool(client, thread_id, config, pool)?;
             Ok(Some(200))
         } else {
             write_error(

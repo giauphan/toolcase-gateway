@@ -439,6 +439,7 @@ impl ModuleRegistry {
                             subpath == p.subpath.as_str()
                                 || (subpath.starts_with(&p.subpath)
                                     && subpath[p.subpath.len()..].starts_with('/'))
+                                || builtin_sub_provider_matches(&desc.id, &p.id, trimmed, subpath)
                         })
                     });
 
@@ -547,5 +548,43 @@ impl ModuleRegistry {
                 }
             }
         }
+    }
+}
+
+fn builtin_sub_provider_matches(
+    module_id: &str,
+    sub_provider_id: &str,
+    full_trimmed_path: &str,
+    subpath: &str,
+) -> bool {
+    match (module_id, sub_provider_id) {
+        ("muse", "chat") => matches!(
+            subpath,
+            "/v1" | "/v1/chat/completions" | "/chat/completions" | "/v1/models" | "/models"
+        ),
+        ("muse", "image") => {
+            full_trimmed_path == "/v1/images/generations"
+                || matches!(subpath, "/v1/create-image" | "/create-image")
+                || subpath == "/v1/images"
+                || subpath.starts_with("/v1/images/")
+        }
+        ("muse", "video") => {
+            full_trimmed_path == "/video/v1/providers"
+                || full_trimmed_path.starts_with("/video/v1/providers/")
+                || subpath == "/v1/create-video"
+                || subpath == "/v1/videos"
+                || subpath.starts_with("/v1/videos/")
+        }
+        ("muse", "threads") => {
+            subpath == "/v1/threads"
+                || subpath.starts_with("/v1/threads/")
+                || subpath == "/threads/cleanup"
+        }
+        ("jev", "decisions") => matches!(
+            subpath,
+            "/decision" | "/v1/systemone" | "/v1/decisions" | "/v1/decision"
+        ),
+        ("jev", "models") => subpath == "/v1/models",
+        _ => false,
     }
 }

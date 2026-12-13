@@ -10,9 +10,13 @@
     "models"
   ],
   "config_schema": {
-    "prefix": {
-      "type": "string",
-      "default": "Echo"
-    }
+    "fields": [
+      {
+        "key": "prefix",
+        "label": "Reply Prefix",
+        "type": "string",
+        "default": "Echo"
+      }
+    ]
   }
 }

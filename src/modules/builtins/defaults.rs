@@ -93,9 +93,10 @@ fn builtin_docs(id: &str, name: &str, namespace: &str) -> (Option<String>, Optio
             "# OmniRoute LLM Proxy\n\n\
             OpenAI-compatible reverse proxy with dynamic model fallback, casing normalization, and stream repair.\n\n\
             ### Endpoints\n\
-            - `POST /ominroute/v1/chat/completions`: Chat completions proxy\n\
-            - `GET /ominroute/v1/models`: Upstream model listing\n\
-            - `GET /ominroute/dashboard`: OmniRoute embedded dashboard\n\n\
+            - `POST /v1/chat/completions` (also `/omniroute/v1/chat/completions`, `/ominroute/v1/chat/completions`): Chat completions proxy\n\
+            - `GET /v1/models` (also `/omniroute/v1/models`, `/ominroute/v1/models`): Upstream model listing\n\
+            - `POST /v1/responses`: Responses API proxy\n\
+            - `GET /omniroute/dashboard` (alias `/ominroute/dashboard`): OmniRoute embedded dashboard\n\n\
             ### Documentation\n\
             Official gateway documentation available in `docs/ARCHITECTURE.md`.\n"
                 .to_string(),
@@ -104,10 +105,10 @@ fn builtin_docs(id: &str, name: &str, namespace: &str) -> (Option<String>, Optio
             "# Muse AI Provider\n\n\
             Chat completions, image and video pipeline with Sentinel approvals and thread cleanup cronjob.\n\n\
             ### Endpoints\n\
-            - `POST /muse-ai/chat`: Chat completions\n\
-            - `POST /muse-ai/image`: Image synthesis\n\
-            - `POST /muse-ai/video`: Video synthesis\n\
-            - `GET /muse-ai/threads`: Active thread listing\n\
+            - `POST /muse-ai/v1/chat/completions` (sub-provider `/muse-ai/chat`): Chat completions\n\
+            - `POST /muse-ai/v1/create-image` & `GET /muse-ai/v1/images/{id}/content` (sub-provider `/muse-ai/image`): Image synthesis\n\
+            - `POST /muse-ai/v1/create-video` & `GET /muse-ai/v1/videos/{id}/content` (sub-provider `/muse-ai/video`): Video synthesis\n\
+            - `POST /muse-ai/v1/threads/cleanup` & `DELETE /muse-ai/v1/threads/{id}` (sub-provider `/muse-ai/threads`): Thread cleanup\n\
             - `GET /muse-config`: Standalone Muse configuration page\n\n\
             ### Documentation\n\
             Official guide available in `docs/muse-video-generation.md`.\n"
@@ -117,8 +118,8 @@ fn builtin_docs(id: &str, name: &str, namespace: &str) -> (Option<String>, Optio
             "# Jev Decision Provider\n\n\
             High-reliability decision evaluation gateway with pooled multi-account rotation and failover.\n\n\
             ### Endpoints\n\
-            - `POST /jev/decisions`: Parallel decision evaluation\n\
-            - `GET /jev/models`: Model availability check\n\
+            - `POST /jev/v1/systemone` (also `/jev/decision`, `/jev/decisions`): Parallel decision evaluation\n\
+            - `GET /jev/v1/models` (also `/jev/models`): Model availability check\n\
             - `GET /modules/jev/config`: Jev UI configuration\n\n\
             ### Documentation\n\
             Official guide available in `docs/JEV_INTEGRATION.md`.\n"

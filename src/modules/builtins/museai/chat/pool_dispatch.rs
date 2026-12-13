@@ -65,6 +65,29 @@ fn is_retryable_account_error(err: &io::Error) -> bool {
         || lower.contains("unexpected eof")
 }
 
+/// Determines whether a retryable error reflects account/session/proxy health (warranting cooldown)
+/// vs. a transient single-stream network hiccup (failover without burning the account for 120s).
+pub(crate) fn should_mark_account_cooldown(err: &io::Error) -> bool {
+    if err.kind() == io::ErrorKind::PermissionDenied {
+        return true;
+    }
+    if matches!(
+        extract_muse_http_status(err),
+        Some(401 | 403 | 407 | 429 | 502 | 503)
+    ) {
+        return true;
+    }
+    let lower = err.to_string().to_ascii_lowercase();
+    lower.contains("connect proxy failed")
+        || lower.contains("proxy server responded")
+        || lower.contains("proxy authentication")
+        || lower.contains("407")
+        || lower.contains("rate limit")
+        || lower.contains("quota")
+        || lower.contains("unauthorized")
+        || lower.contains("vm offline")
+}
+
 fn acquire_account_with_wait(
     pool: &MuseAccountPool,
     exclude_ids: &[String],
@@ -157,7 +180,9 @@ pub fn request_museai_chat_completion_with_pool(
         ) {
             Ok(resp) => return Ok(resp),
             Err(err) if is_retryable_account_error(&err) => {
-                pool.mark_cooldown(&acc_id, &err.to_string());
+                if should_mark_account_cooldown(&err) {
+                    pool.mark_cooldown(&acc_id, &err.to_string());
+                }
                 tried_ids.push(acc_id);
                 last_err = Some(err);
             }

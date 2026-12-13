@@ -66,7 +66,12 @@ impl MuseSentinelClient {
 
         let proxy_opt = (!config.museai_proxy_url.trim().is_empty())
             .then_some(config.museai_proxy_url.as_str());
-        let mut socket = MuseWebSocket::connect_with_proxy(&ws_url, base_origin, "", proxy_opt)?;
+        let mut socket = MuseWebSocket::connect_with_proxy(
+            &ws_url,
+            base_origin,
+            &config.museai_cookie,
+            proxy_opt,
+        )?;
         let mut session = MuseNoiseSession::new_initiator(NOISE_PATTERN_XX, None)
             .map_err(|e| io::Error::other(format!("Noise initiator error: {e}")))?;
 
