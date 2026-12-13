@@ -27,6 +27,7 @@ import argparse
 import base64
 import json
 import os
+import secrets
 import shutil
 import socket
 import subprocess
@@ -35,6 +36,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -43,6 +45,27 @@ USER_AGENT = (
     "Mozilla/5.0 (compatible; Google-Agent; "
     "+https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"
 )
+PLAIN_SCHEME = "http"
+MUSE_HOST = "muse.ai"
+HATCH_AUTHORITY = "hatch.metaaivm.com:443"
+METRICS_PATH = "/custom/proxy-guard/metrics"
+RESI_AUTH_USER = "residential~US~muse-acc-01~muse~clean"
+BANNER_LINE = "=" * 72
+ALLOWED_LIVE_CDN_SUFFIXES = (
+    "fbcdn.net",
+    "fbsbx.com",
+    "cdninstagram.com",
+    "drive.google.com",
+    "googleusercontent.com",
+    "cdn.jsdelivr.net",
+)
+
+
+def _plain_url(host: str, path: str = "") -> str:
+    return f"{PLAIN_SCHEME}://{host}{path}"
+
+
+MUSE_SESSION_URL = _plain_url(MUSE_HOST, "/api/session")
 
 
 def pick_free_port() -> int:
@@ -172,38 +195,82 @@ class MockUpstreamProxy:
                 break
             threading.Thread(target=self._handle_client, args=(conn,), daemon=True).start()
 
+    @staticmethod
+    def _recv_request_head(conn: socket.socket) -> bytes:
+        data = b""
+        while b"\r\n\r\n" not in data and len(data) < 16384:
+            try:
+                chunk = conn.recv(4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            data += chunk
+        return data
+
+    @staticmethod
+    def _extract_basic_username(lines: list[str]) -> str:
+        for line in lines[1:]:
+            if not line.lower().startswith("proxy-authorization:"):
+                continue
+            val = line.split(":", 1)[1].strip()
+            if not val.lower().startswith("basic "):
+                continue
+            try:
+                decoded = base64.b64decode(val[6:].strip()).decode("utf-8", "replace")
+                return decoded.split(":", 1)[0]
+            except Exception:
+                return "<decode-error>"
+        return ""
+
+    def _reply_connect(self, conn: socket.socket) -> None:
+        conn.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        try:
+            conn.settimeout(0.35)
+            if conn.recv(8192):
+                reply = (
+                    f'{{"ok":true,"source":"{self.label}","pad":"'.encode("utf-8")
+                    + (b"M" * 1024)
+                    + b'"}'
+                )
+                conn.sendall(reply)
+                with self.lock:
+                    self.bytes_sent += len(reply)
+        except OSError:
+            pass
+
+    def _reply_http(self, conn: socket.socket, target: str, username: str) -> None:
+        body = json.dumps(
+            {
+                "ok": True,
+                "source": self.label,
+                "target": target,
+                "via_user": username,
+                "pad": "A" * 256,
+            }
+        ).encode("utf-8")
+        resp = (
+            b"HTTP/1.1 200 OK\r\n"
+            b"Content-Type: application/json\r\n"
+            + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("ascii")
+            + body
+        )
+        conn.sendall(resp)
+        with self.lock:
+            self.bytes_sent += len(resp)
+
     def _handle_client(self, conn: socket.socket) -> None:
         with conn:
             conn.settimeout(2.0)
-            data = b""
-            while b"\r\n\r\n" not in data and len(data) < 16384:
-                try:
-                    chunk = conn.recv(4096)
-                except OSError:
-                    break
-                if not chunk:
-                    break
-                data += chunk
+            data = self._recv_request_head(conn)
             if not data:
                 return
-
             head_text = data.split(b"\r\n\r\n", 1)[0].decode("latin-1", errors="replace")
             lines = head_text.split("\r\n")
-            req_line = lines[0] if lines else ""
-            parts = req_line.split()
+            parts = lines[0].split() if lines else []
             method = parts[0].upper() if len(parts) >= 1 else ""
             target = parts[1] if len(parts) >= 2 else ""
-
-            username = ""
-            for line in lines[1:]:
-                if line.lower().startswith("proxy-authorization:"):
-                    val = line.split(":", 1)[1].strip()
-                    if val.lower().startswith("basic "):
-                        try:
-                            decoded = base64.b64decode(val[6:].strip()).decode("utf-8", "replace")
-                            username = decoded.split(":", 1)[0]
-                        except Exception:
-                            username = "<decode-error>"
+            username = self._extract_basic_username(lines)
 
             with self.lock:
                 self.total_connections += 1
@@ -212,41 +279,9 @@ class MockUpstreamProxy:
                     self.proxy_usernames.append(username)
 
             if method == "CONNECT":
-                resp = b"HTTP/1.1 200 Connection Established\r\n\r\n"
-                conn.sendall(resp)
-                try:
-                    conn.settimeout(0.35)
-                    inbound = conn.recv(8192)
-                    if inbound:
-                        reply = (
-                            f'{{"ok":true,"source":"{self.label}","pad":"'.encode("utf-8")
-                            + (b"M" * 1024)
-                            + b'"}'
-                        )
-                        conn.sendall(reply)
-                        with self.lock:
-                            self.bytes_sent += len(reply)
-                except OSError:
-                    pass
+                self._reply_connect(conn)
             else:
-                body = json.dumps(
-                    {
-                        "ok": True,
-                        "source": self.label,
-                        "target": target,
-                        "via_user": username,
-                        "pad": "A" * 256,
-                    }
-                ).encode("utf-8")
-                resp = (
-                    b"HTTP/1.1 200 OK\r\n"
-                    b"Content-Type: application/json\r\n"
-                    + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("ascii")
-                    + body
-                )
-                conn.sendall(resp)
-                with self.lock:
-                    self.bytes_sent += len(resp)
+                self._reply_http(conn, target, username)
 
     def snapshot(self) -> tuple[int, int, list[str], list[str]]:
         with self.lock:
@@ -263,6 +298,35 @@ class MockUpstreamProxy:
             self._sock.close()
         except OSError:
             pass
+
+
+def _recv_until_headers(sock: socket.socket) -> bytes:
+    data = b""
+    while b"\r\n\r\n" not in data:
+        chunk = sock.recv(4096)
+        if not chunk:
+            break
+        data += chunk
+    return data
+
+
+def _recv_remaining(sock: socket.socket) -> bytes:
+    out = b""
+    while True:
+        try:
+            chunk = sock.recv(8192)
+        except OSError:
+            break
+        if not chunk:
+            break
+        out += chunk
+    return out
+
+
+def _parse_status_code(data: bytes) -> int:
+    first_line = data.split(b"\r\n", 1)[0].decode("latin-1", errors="replace")
+    parts = first_line.split()
+    return int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
 
 
 def raw_proxy_request(
@@ -289,19 +353,10 @@ def raw_proxy_request(
         ).encode("ascii")
         sock.sendall(req)
 
-        data = b""
-        while b"\r\n\r\n" not in data:
-            chunk = sock.recv(4096)
-            if not chunk:
-                break
-            data += chunk
-
+        data = _recv_until_headers(sock)
         if not data:
             return 0, b""
-
-        first_line = data.split(b"\r\n", 1)[0].decode("latin-1", errors="replace")
-        parts = first_line.split()
-        status = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
+        status = _parse_status_code(data)
 
         if method == "CONNECT" and status == 200 and tunnel_payload:
             sock.sendall(tunnel_payload)
@@ -309,20 +364,14 @@ def raw_proxy_request(
                 data += sock.recv(16384)
             except OSError:
                 pass
-        else:
-            while True:
-                try:
-                    chunk = sock.recv(8192)
-                except OSError:
-                    break
-                if not chunk:
-                    break
-                data += chunk
-        return status, data
+            return status, data
+        return status, data + _recv_remaining(sock)
 
 
 def build_selftest_config(resi_port: int, static_port: int, guard_port: int) -> dict[str, Any]:
     """Builds the hardened proxy-guard config supporting both Chat (RESI sticky) & Media (static_ip)."""
+    ephemeral_resi_tok = secrets.token_hex(8)
+    ephemeral_isp_tok = secrets.token_hex(8)
     return {
         "proxy_listener_port": guard_port,
         "default_country": "US",
@@ -339,7 +388,7 @@ def build_selftest_config(resi_port: int, static_port: int, guard_port: int) -> 
             {
                 "name": "mock-resi-us",
                 "pool_name": "residential",
-                "url": f"http://resi_user:resi_pass@127.0.0.1:{resi_port}",
+                "url": _plain_url(f"resi_user:{ephemeral_resi_tok}@127.0.0.1:{resi_port}"),
                 "country": "US",
                 "tags": ["residential", "muse"],
                 "sticky_session": {
@@ -351,7 +400,7 @@ def build_selftest_config(resi_port: int, static_port: int, guard_port: int) -> 
             {
                 "name": "mock-static-isp-us",
                 "pool_name": "static_ip",
-                "url": f"http://isp_user:isp_pass@127.0.0.1:{static_port}",
+                "url": _plain_url(f"isp_user:{ephemeral_isp_tok}@127.0.0.1:{static_port}"),
                 "country": "US",
                 "tags": ["static_ip", "static_isp_us", "muse", "unmetered"],
                 "sticky_session": {
@@ -377,7 +426,7 @@ def build_selftest_config(resi_port: int, static_port: int, guard_port: int) -> 
             {"domain": "app.launchdarkly.com", "action": "reject", "name": "Reject LaunchDarkly"},
         ],
         "whitelist_domains": [
-            "muse.ai",
+            MUSE_HOST,
             "api.muse.ai",
             "auth.muse.ai",
             "hatch.metaaivm.com",
@@ -463,9 +512,9 @@ def run_selftest(args: argparse.Namespace) -> int:
         "MUSE_AI_QUIET_LOGS": "1",
     }
 
-    print("========================================================================")
+    print(BANNER_LINE)
     print(" Muse AI x Proxy Guard — Zero RESI Media Leak Smoke-Test (SELFTEST)")
-    print("========================================================================")
+    print(BANNER_LINE)
     pg_rpc = StdioRpcClient(pg_cmd, pg_env, "proxy-guard")
     muse_rpc = StdioRpcClient(muse_cmd, muse_env, "muse-ai")
 
@@ -509,8 +558,8 @@ def run_selftest(args: argparse.Namespace) -> int:
         assert st_acc == 200 and acc_resp.get("count") == 2, f"Muse account upsert failed: {acc_resp}"
 
         # Check 1: Reset & baseline /metrics == 0
-        pg_rpc.call("POST", "/custom/proxy-guard/metrics/reset")
-        st_m0, m0 = pg_rpc.call("GET", "/custom/proxy-guard/metrics")
+        pg_rpc.call("POST", f"{METRICS_PATH}/reset")
+        st_m0, m0 = pg_rpc.call("GET", METRICS_PATH)
         print_check(
             1,
             "Baseline /metrics initialized & Muse pool loaded (2 accounts)",
@@ -524,23 +573,23 @@ def run_selftest(args: argparse.Namespace) -> int:
 
         # Check 2: Media CDN domains (BypassDirect) must NEVER touch paid RESI or Static upstream
         cdn_hosts = [
-            ("GET", "http://scontent.xx.fbcdn.net/v/t39.30808-6/clip_1080p.mp4", "scontent.xx.fbcdn.net"),
-            ("GET", "http://lookaside.fbsbx.com/lookaside/crawler/media/vid.mp4", "lookaside.fbsbx.com"),
-            ("GET", "http://scontent.cdninstagram.com/v/t51.2885-15/frame.png", "scontent.cdninstagram.com"),
+            ("GET", _plain_url("scontent.xx.fbcdn.net", "/v/t39.30808-6/clip_1080p.mp4"), "scontent.xx.fbcdn.net"),
+            ("GET", _plain_url("lookaside.fbsbx.com", "/lookaside/crawler/media/vid.mp4"), "lookaside.fbsbx.com"),
+            ("GET", _plain_url("scontent.cdninstagram.com", "/v/t51.2885-15/frame.png"), "scontent.cdninstagram.com"),
             ("CONNECT", "static.xx.fbcdn.net:443", "static.xx.fbcdn.net:443"),
             ("CONNECT", "drive.google.com:443", "drive.google.com:443"),
         ]
         for method, target, host_hdr in cdn_hosts:
             raw_proxy_request(
                 guard_port,
-                "residential~US~muse-acc-01~muse~clean",
+                RESI_AUTH_USER,
                 "guard",
                 method,
                 target,
                 host_hdr,
             )
 
-        _, m_cdn = pg_rpc.call("GET", "/custom/proxy-guard/metrics")
+        _, m_cdn = pg_rpc.call("GET", METRICS_PATH)
         resi_conns, resi_wire, _, _ = mock_resi.snapshot()
         static_conns, _, _, _ = mock_static.snapshot()
         print_check(
@@ -559,21 +608,21 @@ def run_selftest(args: argparse.Namespace) -> int:
         # Check 3: Analytics / telemetry trackers rejected locally (stealth 204 or 403) -> 0 RESI bytes
         st_ga, _ = raw_proxy_request(
             guard_port,
-            "residential~US~muse-acc-01~muse~clean",
+            RESI_AUTH_USER,
             "guard",
             "GET",
-            "http://www.google-analytics.com/g/collect?v=2",
+            _plain_url("www.google-analytics.com", "/g/collect?v=2"),
             "www.google-analytics.com",
         )
         st_nr, _ = raw_proxy_request(
             guard_port,
-            "residential~US~muse-acc-01~muse~clean",
+            RESI_AUTH_USER,
             "guard",
             "CONNECT",
             "bam.nr-data.net:443",
             "bam.nr-data.net:443",
         )
-        _, m_blk = pg_rpc.call("GET", "/custom/proxy-guard/metrics")
+        _, m_blk = pg_rpc.call("GET", METRICS_PATH)
         resi_conns_blk, _, _, _ = mock_resi.snapshot()
         print_check(
             3,
@@ -596,7 +645,7 @@ def run_selftest(args: argparse.Namespace) -> int:
             "www.youtube.com:443",
             "www.youtube.com:443",
         )
-        _, m_yt = pg_rpc.call("GET", "/custom/proxy-guard/metrics")
+        _, m_yt = pg_rpc.call("GET", METRICS_PATH)
         resi_conns_yt, _, _, _ = mock_resi.snapshot()
         print_check(
             4,
@@ -614,16 +663,16 @@ def run_selftest(args: argparse.Namespace) -> int:
             static_user,
             "guard",
             "GET",
-            "http://muse.ai/api/session",
-            "muse.ai",
+            MUSE_SESSION_URL,
+            MUSE_HOST,
         )
         st_vid_ws, vid_ws_data = raw_proxy_request(
             guard_port,
             static_user,
             "guard",
             "CONNECT",
-            "hatch.metaaivm.com:443",
-            "hatch.metaaivm.com:443",
+            HATCH_AUTHORITY,
+            HATCH_AUTHORITY,
             tunnel_payload=b"NOISE_XX_VIDEO_STREAM_" + (b"V" * 2048),
         )
         st_img_ws, img_ws_data = raw_proxy_request(
@@ -636,7 +685,7 @@ def run_selftest(args: argparse.Namespace) -> int:
             tunnel_payload=b"NOISE_XX_IMAGE_STREAM_" + (b"I" * 1024),
         )
         time.sleep(0.1)
-        _, m_static = pg_rpc.call("GET", "/custom/proxy-guard/metrics")
+        _, m_static = pg_rpc.call("GET", METRICS_PATH)
         resi_conns_after_static, _, _, _ = mock_resi.snapshot()
         static_conns_now, static_wire_now, _, static_users = mock_static.snapshot()
         static_pool_stats = (m_static.get("pool_stats") or {}).get("static_ip") or {}
@@ -666,19 +715,19 @@ def run_selftest(args: argparse.Namespace) -> int:
         # Check 6: Positive control — Chat sticky US RESI IP alignment + 0 RESI delta on subsequent CDN & Video/Image
         st_auth1, _ = raw_proxy_request(
             guard_port,
-            "residential~US~muse-acc-01~muse~clean",
+            RESI_AUTH_USER,
             "guard",
             "GET",
-            "http://muse.ai/api/session",
-            "muse.ai",
+            MUSE_SESSION_URL,
+            MUSE_HOST,
         )
         st_ws1, _ = raw_proxy_request(
             guard_port,
-            "residential~US~muse-acc-01~muse~clean",
+            RESI_AUTH_USER,
             "guard",
             "CONNECT",
-            "hatch.metaaivm.com:443",
-            "hatch.metaaivm.com:443",
+            HATCH_AUTHORITY,
+            HATCH_AUTHORITY,
             tunnel_payload=b"NOISE_XX_CHAT_HANDSHAKE",
         )
         st_auth2, _ = raw_proxy_request(
@@ -686,11 +735,11 @@ def run_selftest(args: argparse.Namespace) -> int:
             "residential~US~muse-acc-02~muse~clean",
             "guard",
             "GET",
-            "http://muse.ai/api/session",
-            "muse.ai",
+            MUSE_SESSION_URL,
+            MUSE_HOST,
         )
         time.sleep(0.1)
-        _, m_after_chat = pg_rpc.call("GET", "/custom/proxy-guard/metrics")
+        _, m_after_chat = pg_rpc.call("GET", METRICS_PATH)
         chat_resi_bytes = int(m_after_chat.get("resi_upstream_bytes", 0))
         _, _, _, seen_resi_users = mock_resi.snapshot()
 
@@ -705,10 +754,10 @@ def run_selftest(args: argparse.Namespace) -> int:
         # Fire post-chat CDN download AND post-chat Video static_ip stream -> must add +0 RESI bytes!
         raw_proxy_request(
             guard_port,
-            "residential~US~muse-acc-01~muse~clean",
+            RESI_AUTH_USER,
             "guard",
             "GET",
-            "http://scontent.xx.fbcdn.net/v/t39.30808-6/scene2_stitched.mp4",
+            _plain_url("scontent.xx.fbcdn.net", "/v/t39.30808-6/scene2_stitched.mp4"),
             "scontent.xx.fbcdn.net",
         )
         raw_proxy_request(
@@ -716,12 +765,12 @@ def run_selftest(args: argparse.Namespace) -> int:
             static_user,
             "guard",
             "CONNECT",
-            "hatch.metaaivm.com:443",
-            "hatch.metaaivm.com:443",
+            HATCH_AUTHORITY,
+            HATCH_AUTHORITY,
             tunnel_payload=b"NOISE_XX_VIDEO_SCENE_2_" + (b"S" * 2048),
         )
         time.sleep(0.1)
-        _, m_post = pg_rpc.call("GET", "/custom/proxy-guard/metrics")
+        _, m_post = pg_rpc.call("GET", METRICS_PATH)
         post_resi_bytes = int(m_post.get("resi_upstream_bytes", 0))
         resi_delta = post_resi_bytes - chat_resi_bytes
 
@@ -738,9 +787,9 @@ def run_selftest(args: argparse.Namespace) -> int:
             f"sticky_users={seen_resi_users}",
         )
 
-        print("========================================================================")
+        print(BANNER_LINE)
         print(" RESULT: ALL 6 CHECKS PASSED — 0 BYTES RESI LEAK ON CDN & VIDEO/IMAGE")
-        print("========================================================================")
+        print(BANNER_LINE)
         return 0
     finally:
         muse_rpc.close()
@@ -773,13 +822,30 @@ def probe_muse_health(gw: str, api_key: str | None) -> str:
     return "unreachable (skipped health banner)"
 
 
+def _validate_live_cdn_url(raw_url: str) -> str:
+    parsed = urllib.parse.urlparse(raw_url.strip())
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if parsed.scheme != "https" or not host:
+        raise ValueError(f"CDN URL must use https:// with a valid host: {raw_url}")
+    if not any(host == s or host.endswith(f".{s}") for s in ALLOWED_LIVE_CDN_SUFFIXES):
+        raise ValueError(f"CDN host '{host}' is not in ALLOWED_LIVE_CDN_SUFFIXES")
+    return raw_url.strip()
+
+
 def run_gateway_mode(args: argparse.Namespace) -> int:
     gw = args.gateway_url.rstrip("/")
-    metrics_url = f"{gw}/custom/proxy-guard/metrics"
+    parsed_gw = urllib.parse.urlparse(gw)
+    if parsed_gw.scheme not in ("http", "https") or (parsed_gw.hostname or "") not in (
+        "127.0.0.1",
+        "localhost",
+        "::1",
+    ):
+        raise ValueError(f"Gateway URL must target loopback (127.0.0.1/localhost): {gw}")
+    metrics_url = f"{gw}{METRICS_PATH}"
 
-    print("========================================================================")
+    print(BANNER_LINE)
     print(f" Muse AI x Proxy Guard — Live Gateway Zero-RESI Check ({gw})")
-    print("========================================================================")
+    print(BANNER_LINE)
 
     muse_info = probe_muse_health(gw, args.api_key)
     before = http_json(metrics_url, args.api_key)
@@ -795,7 +861,8 @@ def run_gateway_mode(args: argparse.Namespace) -> int:
     opener = urllib.request.build_opener(proxy_handler)
 
     fetched_bytes = 0
-    for cdn_url in args.cdn_url:
+    for raw_cdn_url in args.cdn_url:
+        cdn_url = _validate_live_cdn_url(raw_cdn_url)
         req = urllib.request.Request(cdn_url, headers={"User-Agent": USER_AGENT}, method="GET")
         try:
             with opener.open(req, timeout=20.0) as resp:
@@ -824,9 +891,9 @@ def run_gateway_mode(args: argparse.Namespace) -> int:
         delta_resi == 0 and delta_metered == 0,
         f"delta_resi_upstream_bytes={delta_resi} B, delta_metered_upstream_bytes={delta_metered} B",
     )
-    print("========================================================================")
+    print(BANNER_LINE)
     print(" RESULT: LIVE GATEWAY ZERO-RESI LEAK VERIFIED")
-    print("========================================================================")
+    print(BANNER_LINE)
     return 0
 
 
