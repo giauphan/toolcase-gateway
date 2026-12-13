@@ -248,7 +248,11 @@ pub fn cache_local_video_metadata(video_path: &Path) -> Option<VideoMediaMetadat
     let meta = probe_local_video_metadata(video_path)?;
     let sidecar = video_path.with_extension("vmeta.json");
     if let Ok(json) = serde_json::to_vec(&meta) {
-        let _ = fs::write(sidecar, json);
+        let parent = sidecar.parent().unwrap_or_else(|| Path::new("."));
+        let tmp_sidecar = parent.join(format!(".tmp-vmeta-{}.json", Uuid::new_v4().simple()));
+        if fs::write(&tmp_sidecar, json).is_ok() && fs::rename(&tmp_sidecar, &sidecar).is_err() {
+            let _ = fs::remove_file(&tmp_sidecar);
+        }
     }
     Some(meta)
 }

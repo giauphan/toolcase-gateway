@@ -89,14 +89,33 @@ pub fn video_job_response(
     if existing.status == "submitting" {
         let now = super::super::lifecycle::now_secs();
         if super::super::lifecycle::is_submitting_stale(&existing, now) {
-            let mut updated = existing.clone();
-            super::super::lifecycle::recover_stale_submitting_job(&mut updated, now);
-            let _ = super::super::lifecycle::save_video_job(&updated);
+            let reloaded = {
+                let _guard = super::super::lifecycle::lock_video_job_stripe(&existing.job_id);
+                match super::super::lifecycle::load_video_job_unlocked(&existing.job_id) {
+                    Ok(mut latest) if latest.status == "submitting" => {
+                        let locked_now = super::super::lifecycle::now_secs();
+                        if super::super::lifecycle::recover_stale_submitting_job(
+                            &mut latest,
+                            locked_now,
+                        ) {
+                            let _ = super::super::lifecycle::save_video_job(&latest);
+                            None
+                        } else {
+                            Some(latest)
+                        }
+                    }
+                    Ok(latest) => Some(latest),
+                    Err(_) => None,
+                }
+            };
+            if let Some(non_submitting) = reloaded {
+                return video_job_response(non_submitting);
+            }
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!(
                     "video generation submission timed out (status=submission_unknown, job={}); retryable",
-                    updated.job_id
+                    existing.job_id
                 ),
             ));
         }
@@ -233,17 +252,13 @@ pub fn build_video_result_with_job_id(
         .unwrap_or_default()
         .as_secs();
 
-    let _guard = super::super::lifecycle::job_update_lock()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-    let created_at = super::super::lifecycle::load_video_job(&job_id)
-        .map(|existing| existing.created_at)
-        .unwrap_or(now);
-
     if media_validated {
         let _ = super::ffmpeg::cache_local_video_metadata(&super::media::video_media_path(&job_id));
     }
+
+    let _guard = super::super::lifecycle::lock_video_job_stripe(&job_id);
+    let prev_record = super::super::lifecycle::load_video_job_unlocked(&job_id).ok();
+    let created_at = prev_record.as_ref().map(|e| e.created_at).unwrap_or(now);
 
     let mut record = super::super::lifecycle::VideoJobRecord {
         job_id: job_id.clone(),
@@ -271,7 +286,7 @@ pub fn build_video_result_with_job_id(
         error: None,
     };
 
-    if let Ok(existing) = super::super::lifecycle::load_video_job(&job_id) {
+    if let Some(existing) = prev_record {
         record.pinned = existing.pinned;
         record.revisions = existing.revisions;
         record.approval_status = existing.approval_status;

@@ -7,7 +7,24 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{OnceLock, RwLock};
 
-const ALLOWED_ENV_VARS: &[&str] = &["PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "TZ", "USER"];
+const ALLOWED_ENV_VARS: &[&str] = &[
+    "PATH",
+    "HOME",
+    "LANG",
+    "LC_ALL",
+    "TMPDIR",
+    "TZ",
+    "USER",
+    "GW_MUSEAI_MEDIA_BYPASS_PROXY",
+    "GW_MUSEAI_MEDIA_STATIC_POOL",
+    "GW_MUSEAI_WS_HEARTBEAT_SECS",
+    "GW_MUSEAI_WEBHOOK_ALLOW_HOSTS",
+    "GW_MUSEAI_WEBHOOK_WORKERS",
+    "GW_MUSEAI_WEBHOOK_QUEUE_DEPTH",
+    "GW_MUSEAI_MAX_CONCURRENT_MULTISCENE",
+    "MUSE_AI_DAEMON_IDLE_SECS",
+    "MUSE_AI_NO_DAEMON",
+];
 static HEALED_SCRIPT_CACHE: OnceLock<RwLock<HashSet<PathBuf>>> = OnceLock::new();
 
 fn heal_legacy_adapter_script(path: &Path) {

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const IMAGE_LOCK_STRIPES: usize = 16;
+const IMAGE_LOCK_STRIPES: usize = 64;
 
 pub fn image_job_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -27,6 +27,12 @@ pub fn image_job_stripe_lock(job_id: &str) -> &'static Mutex<()> {
     static STRIPES: OnceLock<[Mutex<()>; IMAGE_LOCK_STRIPES]> = OnceLock::new();
     let stripes = STRIPES.get_or_init(|| std::array::from_fn(|_| Mutex::new(())));
     &stripes[image_stripe_index(job_id)]
+}
+
+pub fn lock_image_job_stripe(job_id: &str) -> std::sync::MutexGuard<'static, ()> {
+    image_job_stripe_lock(job_id)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn abandoned_image_reservations() -> &'static Mutex<HashSet<String>> {
@@ -124,7 +130,7 @@ pub fn save_image_job(record: &ImageJobRecord) -> io::Result<()> {
 
 pub const STALE_IMAGE_SUBMITTING_SECS: u64 = 300;
 
-pub fn recover_stale_submitting_image_job(record: &mut ImageJobRecord, now: u64) -> bool {
+pub fn is_image_submitting_stale(record: &ImageJobRecord, now: u64) -> bool {
     if record.status != "submitting" {
         return false;
     }
@@ -133,7 +139,11 @@ pub fn recover_stale_submitting_image_job(record: &mut ImageJobRecord, now: u64)
     } else {
         record.created_at
     };
-    if ref_time > 0 && now.saturating_sub(ref_time) >= STALE_IMAGE_SUBMITTING_SECS {
+    ref_time > 0 && now.saturating_sub(ref_time) >= STALE_IMAGE_SUBMITTING_SECS
+}
+
+pub fn recover_stale_submitting_image_job(record: &mut ImageJobRecord, now: u64) -> bool {
+    if is_image_submitting_stale(record, now) {
         record.status = "submission_unknown".to_string();
         record.last_activity_at = now;
         true
@@ -142,19 +152,29 @@ pub fn recover_stale_submitting_image_job(record: &mut ImageJobRecord, now: u64)
     }
 }
 
-pub fn load_image_job(job_id: &str) -> io::Result<ImageJobRecord> {
+pub(crate) fn load_image_job_unlocked(job_id: &str) -> io::Result<ImageJobRecord> {
     let path = image_job_file_path(job_id)?;
     let data = fs::read_to_string(&path).map_err(|e| match e.kind() {
         io::ErrorKind::NotFound => io::Error::new(io::ErrorKind::NotFound, "image job not found"),
         _ => e,
     })?;
-    let mut record = serde_json::from_str::<ImageJobRecord>(&data)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    serde_json::from_str::<ImageJobRecord>(&data)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+pub fn load_image_job(job_id: &str) -> io::Result<ImageJobRecord> {
+    let record = load_image_job_unlocked(job_id)?;
     let now = now_secs();
-    if recover_stale_submitting_image_job(&mut record, now) {
-        let _ = save_image_job(&record);
+    if !is_image_submitting_stale(&record, now) {
+        return Ok(record);
     }
-    Ok(record)
+    let _guard = lock_image_job_stripe(job_id);
+    let mut locked_record = load_image_job_unlocked(job_id)?;
+    let locked_now = now_secs();
+    if recover_stale_submitting_image_job(&mut locked_record, locked_now) {
+        let _ = save_image_job(&locked_record);
+    }
+    Ok(locked_record)
 }
 
 pub fn list_image_jobs() -> io::Result<Vec<ImageJobRecord>> {
@@ -239,7 +259,10 @@ fn try_remove_expired_image_job(
 }
 
 fn is_orphan_media_file(fname: &str, stem: &str, active_ids: &HashSet<String>) -> bool {
-    if fname.starts_with(".tmp-img-") {
+    if fname.starts_with(".tmp-img-")
+        || fname.starts_with(".tmp-vmeta-")
+        || fname.starts_with(".tmp-stitch-")
+    {
         return true;
     }
     if active_ids.contains(stem) {
@@ -477,10 +500,12 @@ pub fn update_image_job(
 }
 
 pub fn try_claim_retryable_image_job(job_id: &str) -> io::Result<Option<ImageJobRecord>> {
-    let _guard = image_job_stripe_lock(job_id)
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut record = load_image_job(job_id)?;
+    let _guard = lock_image_job_stripe(job_id);
+    let mut record = load_image_job_unlocked(job_id)?;
+    let now = now_secs();
+    if recover_stale_submitting_image_job(&mut record, now) {
+        let _ = save_image_job(&record);
+    }
     let is_abandoned = is_image_reservation_abandoned(job_id);
     if record.status != "approval_required" && record.status != "failed" && !is_abandoned {
         return Ok(Some(record));
@@ -516,10 +541,8 @@ pub fn update_image_job_full(
     thread_id: Option<&str>,
     error: Option<&str>,
 ) -> io::Result<()> {
-    let _guard = image_job_stripe_lock(job_id)
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut record = load_image_job(job_id)?;
+    let _guard = lock_image_job_stripe(job_id);
+    let mut record = load_image_job_unlocked(job_id)?;
     record.status = status.to_string();
     if let Some(url) = image_url {
         record.image_url = url.to_string();

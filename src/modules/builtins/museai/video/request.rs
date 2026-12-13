@@ -230,6 +230,17 @@ fn build_full_prompt(
     }
 }
 
+fn external_url_short_digest(url: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(url.as_bytes());
+    let mut out = String::with_capacity(12);
+    for b in digest.iter().take(6) {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
 pub(crate) fn build_attachment_item(i: usize, att: &VideoAttachment) -> serde_json::Value {
     match att {
         VideoAttachment::InternalImage { job_id, path } => {
@@ -270,11 +281,11 @@ pub(crate) fn build_attachment_item(i: usize, att: &VideoAttachment) -> serde_js
             } else {
                 "png"
             };
-            let filename = format!("upload_{}.{ext}", i + 1);
+            let staged_id = format!("img-datauri-{}", Uuid::new_v4());
+            let filename = format!("{staged_id}_ref{}.{ext}", i + 1);
             let vm_path = format!("workspace/your_files/{filename}");
             if !payload_base64.is_empty() {
                 if let Ok(decoded) = BASE64.decode(payload_base64.as_bytes()) {
-                    let staged_id = format!("img-datauri-{}", Uuid::new_v4());
                     if crate::providers::museai::image::save_image_media(&staged_id, &decoded, ext)
                         .is_ok()
                     {
@@ -302,22 +313,28 @@ pub(crate) fn build_attachment_item(i: usize, att: &VideoAttachment) -> serde_js
         VideoAttachment::ExternalUrl { url } => {
             let clean_url = url.split(['?', '#']).next().unwrap_or(url);
             let raw_name = clean_url.rsplit('/').next().unwrap_or("");
-            let sanitized: String = raw_name
+            let raw_clean: String = raw_name
                 .chars()
                 .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-                .take(96)
                 .collect();
-            let base_name = if sanitized.is_empty()
-                || !sanitized.contains('.')
-                || sanitized.starts_with('.')
-                || sanitized.contains("..")
-            {
-                format!("input_image_{}.png", i + 1)
-            } else if i == 0 {
-                sanitized
+            let leaf = if let Some((stem, ext)) = raw_clean.rsplit_once('.') {
+                let clean_ext: String = ext.chars().take(12).collect();
+                if stem.is_empty()
+                    || clean_ext.is_empty()
+                    || raw_clean.starts_with('.')
+                    || raw_clean.contains("..")
+                {
+                    format!("input_image_{}.png", i + 1)
+                } else {
+                    let max_stem = 72usize.saturating_sub(clean_ext.len() + 1).max(1);
+                    let short_stem: String = stem.chars().take(max_stem).collect();
+                    format!("{short_stem}.{clean_ext}")
+                }
             } else {
-                format!("ref{}_{}", i + 1, sanitized)
+                format!("input_image_{}.png", i + 1)
             };
+            let url_digest = external_url_short_digest(url);
+            let base_name = format!("ext-{url_digest}_ref{}_{leaf}", i + 1);
             let mime_type = crate::providers::museai::image::media::guess_mime_type(&base_name);
             let vm_path = format!("workspace/your_files/{base_name}");
             serde_json::json!({

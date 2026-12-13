@@ -18,7 +18,7 @@ const MAX_IDLE_WORKERS_PER_KEY: usize = 4;
 const WORKER_IDLE_TTL: Duration = Duration::from_secs(60);
 const REAPER_INTERVAL: Duration = Duration::from_secs(30);
 const MAX_STDERR_DIAG_BYTES: usize = 4096;
-const MAX_STDOUT_LINE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_STDOUT_LINE_BYTES: usize = 96 * 1024 * 1024;
 
 fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<Option<String>> {
     let mut buf = Vec::new();

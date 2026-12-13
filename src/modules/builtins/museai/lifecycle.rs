@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const JOB_LOCK_STRIPES: usize = 16;
+const JOB_LOCK_STRIPES: usize = 64;
 
 pub fn job_update_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -26,6 +26,12 @@ pub fn job_stripe_lock(job_id: &str) -> &'static Mutex<()> {
     static STRIPES: OnceLock<[Mutex<()>; JOB_LOCK_STRIPES]> = OnceLock::new();
     let stripes = STRIPES.get_or_init(|| std::array::from_fn(|_| Mutex::new(())));
     &stripes[job_stripe_index(job_id)]
+}
+
+pub fn lock_video_job_stripe(job_id: &str) -> std::sync::MutexGuard<'static, ()> {
+    job_stripe_lock(job_id)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn video_submission_index() -> &'static crate::providers::museai::media::SubmissionKeyIndex {
@@ -134,10 +140,8 @@ pub fn update_video_job_with_error(
     thread_id: Option<&str>,
     error: Option<&str>,
 ) -> io::Result<()> {
-    let _guard = job_stripe_lock(job_id)
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut record = load_video_job(job_id)?;
+    let _guard = lock_video_job_stripe(job_id);
+    let mut record = load_video_job_unlocked(job_id)?;
     record.status = status.to_string();
     record.approval_status = approval_status.map(str::to_string);
     if let Some(tid) = thread_id {
@@ -184,22 +188,28 @@ pub fn recover_stale_submitting_job(record: &mut VideoJobRecord, now: u64) -> bo
     }
 }
 
-pub fn load_video_job(job_id: &str) -> io::Result<VideoJobRecord> {
+pub(crate) fn load_video_job_unlocked(job_id: &str) -> io::Result<VideoJobRecord> {
     let path = job_file_path(job_id)?;
-    if !path.exists() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "video job not found",
-        ));
-    }
-    let data = fs::read_to_string(path)?;
-    let mut record: VideoJobRecord =
-        serde_json::from_str(&data).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let data = fs::read_to_string(&path).map_err(|e| match e.kind() {
+        io::ErrorKind::NotFound => io::Error::new(io::ErrorKind::NotFound, "video job not found"),
+        _ => e,
+    })?;
+    serde_json::from_str(&data).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+pub fn load_video_job(job_id: &str) -> io::Result<VideoJobRecord> {
+    let record = load_video_job_unlocked(job_id)?;
     let now = now_secs();
-    if recover_stale_submitting_job(&mut record, now) {
-        let _ = save_video_job(&record);
+    if !is_submitting_stale(&record, now) {
+        return Ok(record);
     }
-    Ok(record)
+    let _guard = lock_video_job_stripe(job_id);
+    let mut locked_record = load_video_job_unlocked(job_id)?;
+    let locked_now = now_secs();
+    if recover_stale_submitting_job(&mut locked_record, locked_now) {
+        let _ = save_video_job(&locked_record);
+    }
+    Ok(locked_record)
 }
 
 pub fn list_video_jobs() -> io::Result<Vec<VideoJobRecord>> {
@@ -492,11 +502,9 @@ pub fn append_job_revision(
     video_url: &str,
     status: &str,
 ) -> io::Result<VideoJobRecord> {
-    let _guard = job_stripe_lock(job_id)
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = lock_video_job_stripe(job_id);
 
-    let mut record = load_video_job(job_id)?;
+    let mut record = load_video_job_unlocked(job_id)?;
     let now = now_secs();
     let rev_count = record.revisions.len() + 1;
     let revision = VideoRevision {
@@ -516,12 +524,11 @@ pub fn append_job_revision(
 }
 
 pub fn update_job_prompt(job_id: &str, prompt: &str) -> io::Result<VideoJobRecord> {
-    let _guard = job_stripe_lock(job_id)
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = lock_video_job_stripe(job_id);
 
-    let mut record = load_video_job(job_id)?;
+    let mut record = load_video_job_unlocked(job_id)?;
     let now = now_secs();
+    let _ = recover_stale_submitting_job(&mut record, now);
     record.prompt = prompt.to_string();
     record.last_activity_at = now;
     save_video_job(&record)?;

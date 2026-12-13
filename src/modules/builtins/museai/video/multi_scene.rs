@@ -20,6 +20,81 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_REMOTE_CLIP_BYTES: u64 = 150 * 1024 * 1024;
+const MULTISCENE_GATE_HEARTBEAT_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+
+struct MultiSceneGate {
+    active: std::sync::Mutex<usize>,
+    cv: std::sync::Condvar,
+}
+
+struct MultiScenePermit<'a> {
+    gate: &'a MultiSceneGate,
+}
+
+impl Drop for MultiScenePermit<'_> {
+    fn drop(&mut self) {
+        let mut guard = self
+            .gate
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = guard.saturating_sub(1);
+        self.gate.cv.notify_one();
+    }
+}
+
+fn global_multiscene_gate() -> &'static MultiSceneGate {
+    static GATE: std::sync::OnceLock<MultiSceneGate> = std::sync::OnceLock::new();
+    GATE.get_or_init(|| MultiSceneGate {
+        active: std::sync::Mutex::new(0),
+        cv: std::sync::Condvar::new(),
+    })
+}
+
+pub fn effective_multiscene_concurrency_limit() -> usize {
+    if let Some(explicit) = std::env::var("GW_MUSEAI_MAX_CONCURRENT_MULTISCENE")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+    {
+        return explicit.min(64);
+    }
+    crate::providers::museai::threads::active_cleanup_account_pool()
+        .map(|p| p.total_capacity())
+        .filter(|&cap| cap > 0)
+        .map(|cap| cap.clamp(2, 16))
+        .unwrap_or(4)
+}
+
+pub fn active_multiscene_orchestrations() -> usize {
+    *global_multiscene_gate()
+        .active
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn acquire_multiscene_permit(parent_job_id: &str) -> MultiScenePermit<'static> {
+    let gate = global_multiscene_gate();
+    let mut guard = gate
+        .active
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    loop {
+        let limit = effective_multiscene_concurrency_limit();
+        if *guard < limit {
+            *guard += 1;
+            return MultiScenePermit { gate };
+        }
+        let (next_guard, wait_res) = gate
+            .cv
+            .wait_timeout(guard, MULTISCENE_GATE_HEARTBEAT_WAIT)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard = next_guard;
+        if wait_res.timed_out() {
+            let _ = super::super::lifecycle::update_video_job(parent_job_id, "queued", None, None);
+        }
+    }
+}
 
 fn media_direct_bypass_enabled() -> bool {
     !std::env::var("GW_MUSEAI_MEDIA_BYPASS_PROXY")
@@ -250,11 +325,12 @@ fn persist_completed_parent_job(
         .unwrap_or_default()
         .as_secs();
 
-    let _guard = super::super::lifecycle::job_update_lock()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if media_validated {
+        let _ = super::ffmpeg::cache_local_video_metadata(&video_media_path(&req.allocated_job_id));
+    }
 
-    let existing = super::super::lifecycle::load_video_job(&req.allocated_job_id).ok();
+    let _guard = super::super::lifecycle::lock_video_job_stripe(&req.allocated_job_id);
+    let existing = super::super::lifecycle::load_video_job_unlocked(&req.allocated_job_id).ok();
     let created_at = existing.as_ref().map(|e| e.created_at).unwrap_or(now);
 
     let mut record = super::super::lifecycle::VideoJobRecord {
@@ -282,9 +358,6 @@ fn persist_completed_parent_job(
         attachment_urls: req.attachment_urls.clone(),
         error: None,
     };
-    if media_validated {
-        let _ = super::ffmpeg::cache_local_video_metadata(&video_media_path(&req.allocated_job_id));
-    }
 
     if let Some(prev) = existing {
         record.pinned = prev.pinned;
@@ -613,6 +686,7 @@ where
     let total_scenes = plan.scenes.len();
     let mut manifest = init_scene_manifest(&req.allocated_job_id, &plan);
     save_manifest_best_effort(&manifest, "init");
+    let _multiscene_permit = acquire_multiscene_permit(&req.allocated_job_id);
 
     let mut local_clip_paths: Vec<PathBuf> = Vec::with_capacity(total_scenes);
     let mut prev_frame_image_id: Option<String> = None;

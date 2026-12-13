@@ -203,13 +203,29 @@ pub(super) fn execute_museai_chat_attempt(
 
     let proxy_opt =
         (!config.museai_proxy_url.trim().is_empty()).then_some(config.museai_proxy_url.as_str());
+    let attempt_nonce = uuid::Uuid::new_v4().simple().to_string();
+    let hint_prefix: String = job_id_hint
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .unwrap_or("turn")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .take(55)
+        .collect();
+    let safe_prefix = if hint_prefix.is_empty() {
+        "turn"
+    } else {
+        hint_prefix.as_str()
+    };
+    let attempt_scope = format!("{safe_prefix}-{}", &attempt_nonce[..8]);
     let prepared_items = if let Some(ref items) = raw_att_items {
-        crate::providers::museai::video::upload_attachments_to_vm_workspace(
+        crate::providers::museai::video::upload_attachments_to_vm_workspace_scoped(
             &mut socket,
             &mut session,
             items,
             &mut next_stream_id,
             proxy_opt,
+            Some(&attempt_scope),
         )
     } else {
         Vec::new()

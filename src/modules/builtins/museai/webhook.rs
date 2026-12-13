@@ -286,7 +286,35 @@ fn deliver_webhook_blocking(
     }
 }
 
-/// Fires an asynchronous push webhook notification when `webhook` is configured.
+const DEFAULT_WEBHOOK_WORKERS: usize = 4;
+const MAX_WEBHOOK_WORKERS: usize = 32;
+const DEFAULT_WEBHOOK_QUEUE_DEPTH: usize = 1024;
+
+fn global_webhook_queue() -> &'static crate::providers::museai::queue::MuseJobQueue {
+    static QUEUE: std::sync::OnceLock<crate::providers::museai::queue::MuseJobQueue> =
+        std::sync::OnceLock::new();
+    QUEUE.get_or_init(|| {
+        let workers = std::env::var("GW_MUSEAI_WEBHOOK_WORKERS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .map(|n| n.min(MAX_WEBHOOK_WORKERS))
+            .unwrap_or(DEFAULT_WEBHOOK_WORKERS);
+        let depth = std::env::var("GW_MUSEAI_WEBHOOK_QUEUE_DEPTH")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(DEFAULT_WEBHOOK_QUEUE_DEPTH);
+        crate::providers::museai::queue::MuseJobQueue::new_recoverable(workers, depth)
+    })
+}
+
+/// Waits up to `timeout` for all queued and in-flight webhook deliveries to finish.
+pub fn wait_for_webhooks_idle(timeout: Duration) -> bool {
+    global_webhook_queue().wait_until_idle(timeout)
+}
+
+/// Fires an asynchronous push webhook notification on a bounded worker pool when `webhook` is configured.
 pub fn dispatch_webhook_async(
     webhook: Option<&WebhookConfig>,
     event: &'static str,
@@ -297,11 +325,15 @@ pub fn dispatch_webhook_async(
         return;
     };
     let jid = job_id.to_string();
-    let _ = thread::Builder::new()
-        .name("muse-webhook".to_string())
-        .spawn(move || {
-            deliver_webhook_blocking(&cfg, event, &jid, payload);
-        });
+    if let Err(err) = global_webhook_queue().enqueue(move || {
+        deliver_webhook_blocking(&cfg, event, &jid, payload);
+    }) {
+        crate::runtime::logger::log_message(
+            "WARN",
+            "museai_webhook",
+            &format!("Dropping webhook {event} for job {job_id}: {err}"),
+        );
+    }
 }
 
 #[cfg(test)]

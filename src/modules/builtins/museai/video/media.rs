@@ -401,6 +401,49 @@ pub(crate) fn resolve_attachment_bytes(
     None
 }
 
+fn sanitize_vm_scope_segment(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .take(64)
+        .collect()
+}
+
+fn sanitize_vm_leaf_filename(raw: &str, fallback: &str) -> String {
+    let leaf = raw.rsplit('/').next().unwrap_or(raw);
+    let cleaned: String = leaf
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .take(128)
+        .collect();
+    if cleaned.is_empty() || cleaned.starts_with('.') || cleaned.contains("..") {
+        fallback.to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Computes the target CVM workspace path, isolating files under `workspace/your_files/<scope>/`
+/// when `scope_id` is supplied so concurrent turns on a shared CVM cannot overwrite attachments.
+pub fn resolve_scoped_vm_workspace_path(
+    raw_vm_path: Option<&str>,
+    fallback_filename: &str,
+    scope_id: Option<&str>,
+) -> String {
+    let safe_fallback = sanitize_vm_leaf_filename(fallback_filename, "input_image.png");
+    if let Some(clean_scope) = scope_id
+        .map(sanitize_vm_scope_segment)
+        .filter(|s| !s.is_empty())
+    {
+        let leaf = raw_vm_path
+            .map(|p| sanitize_vm_leaf_filename(p, &safe_fallback))
+            .unwrap_or(safe_fallback);
+        return format!("workspace/your_files/{clean_scope}/{leaf}");
+    }
+    raw_vm_path
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("workspace/your_files/{safe_fallback}"))
+}
+
 pub fn upload_attachments_to_vm_workspace(
     socket: &mut MuseWebSocket,
     noise: &mut MuseNoiseSession,
@@ -408,24 +451,53 @@ pub fn upload_attachments_to_vm_workspace(
     next_stream_id: &mut u64,
     proxy_url: Option<&str>,
 ) -> Vec<serde_json::Value> {
+    upload_attachments_to_vm_workspace_scoped(
+        socket,
+        noise,
+        attachment_items,
+        next_stream_id,
+        proxy_url,
+        None,
+    )
+}
+
+pub fn upload_attachments_to_vm_workspace_scoped(
+    socket: &mut MuseWebSocket,
+    noise: &mut MuseNoiseSession,
+    attachment_items: &[serde_json::Value],
+    next_stream_id: &mut u64,
+    proxy_url: Option<&str>,
+    scope_id: Option<&str>,
+) -> Vec<serde_json::Value> {
     use base64::engine::general_purpose::STANDARD as BASE64;
     use base64::Engine;
 
     let mut result = Vec::new();
-    for item in attachment_items {
+    let mut used_paths = std::collections::HashSet::new();
+    for (idx, item) in attachment_items.iter().enumerate() {
+        let default_name = format!("input_image_{}.png", idx + 1);
         let filename = item
             .get("filename")
             .and_then(|v| v.as_str())
-            .unwrap_or("input_image.png");
+            .unwrap_or(&default_name);
         let mime_type = item
             .get("mime_type")
             .and_then(|v| v.as_str())
             .unwrap_or("image/png");
-        let vm_path = item
-            .get("path")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| format!("workspace/your_files/{filename}"));
+        let mut vm_path = resolve_scoped_vm_workspace_path(
+            item.get("path").and_then(|v| v.as_str()),
+            filename,
+            scope_id,
+        );
+        if !used_paths.insert(vm_path.clone()) {
+            let disambiguated_leaf = format!(
+                "att{}_{}",
+                idx + 1,
+                sanitize_vm_leaf_filename(&vm_path, &default_name)
+            );
+            vm_path = resolve_scoped_vm_workspace_path(None, &disambiguated_leaf, scope_id);
+            used_paths.insert(vm_path.clone());
+        }
 
         let bytes_opt = resolve_attachment_bytes(item, proxy_url);
         if let Some(ref bytes) = bytes_opt {

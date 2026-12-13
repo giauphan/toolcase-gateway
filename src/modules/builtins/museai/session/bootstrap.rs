@@ -404,6 +404,21 @@ pub fn bootstrap_museai_config_for_lease(
     )
 }
 
+const BOOTSTRAP_LOCK_STRIPES: usize = 64;
+
+fn account_bootstrap_lock(account_id: &str) -> &'static std::sync::Mutex<()> {
+    static STRIPES: std::sync::OnceLock<[std::sync::Mutex<()>; BOOTSTRAP_LOCK_STRIPES]> =
+        std::sync::OnceLock::new();
+    let stripes = STRIPES.get_or_init(|| std::array::from_fn(|_| std::sync::Mutex::new(())));
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in account_id.as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    let idx = usize::try_from(hash & ((BOOTSTRAP_LOCK_STRIPES - 1) as u64)).unwrap_or(0);
+    &stripes[idx]
+}
+
 fn bootstrap_museai_config_with_generation(
     config: &Config,
     pool: Option<&crate::providers::museai::accounts::MuseAccountPool>,
@@ -411,19 +426,34 @@ fn bootstrap_museai_config_with_generation(
     session_generation: Option<u64>,
     force_refresh: bool,
 ) -> io::Result<(Config, bool)> {
+    let Some((p, acc_id)) = pool.zip(account_id) else {
+        let bootstrapped = bootstrap_museai_config(config)?;
+        return Ok((bootstrapped, false));
+    };
+
     if !force_refresh {
-        if let (Some(p), Some(acc_id)) = (pool, account_id) {
-            if let Some(cached) = p.get_fresh_cached_session(acc_id) {
-                let mut ready = config.clone();
-                cached.apply_to_config(&mut ready);
-                return Ok((ready, true));
-            }
+        if let Some(cached) = p.get_fresh_cached_session(acc_id) {
+            let mut ready = config.clone();
+            cached.apply_to_config(&mut ready);
+            return Ok((ready, true));
+        }
+    }
+
+    let pre_lock_cached_at = p.get_fresh_cached_session(acc_id).map(|c| c.cached_at);
+    let _singleflight = account_bootstrap_lock(acc_id)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    if let Some(cached) = p.get_fresh_cached_session(acc_id) {
+        let refreshed_by_peer = pre_lock_cached_at.map_or(true, |before| cached.cached_at > before);
+        if !force_refresh || refreshed_by_peer {
+            let mut ready = config.clone();
+            cached.apply_to_config(&mut ready);
+            return Ok((ready, true));
         }
     }
 
     let bootstrapped = bootstrap_museai_config(config)?;
-    if let (Some(p), Some(acc_id)) = (pool, account_id) {
-        p.update_session_cache_for_generation(acc_id, session_generation, &bootstrapped);
-    }
+    p.update_session_cache_for_generation(acc_id, session_generation, &bootstrapped);
     Ok((bootstrapped, false))
 }
