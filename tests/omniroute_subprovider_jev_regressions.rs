@@ -383,5 +383,6 @@ fn omniroute_deduplicates_forwarded_headers_uses_muse_pool_and_supports_opt_in_r
         "OmniRoute model='muse' must dispatch through store.muse_pool() accounts"
     );
 
+    std::env::remove_var("GW_STATE_DIR");
     let _ = std::fs::remove_dir_all(&iso_state);
 }

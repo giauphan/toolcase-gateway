@@ -334,6 +334,7 @@ fn jev_auto_label_handles_multibyte_utf8_without_panicking() {
 
 #[test]
 fn config_store_registers_muse_pool_for_cleanup() {
+    let _guard = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let tmp_env = std::env::temp_dir().join(format!("muse_store_{}.env", uuid::Uuid::new_v4()));
     let _store = ConfigStore::new(Config::default(), tmp_env.clone());
     assert!(

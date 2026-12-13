@@ -54,9 +54,16 @@ fn try_cache_remote_clip(raw_url: &str, clip_job_id: &str, config: &Config) -> b
         return false;
     }
     let mut media_cfg = config.clone();
-    crate::providers::museai::chat::apply_static_media_proxy(&mut media_cfg, ArtifactWait::Video);
-    let proxy = (!media_cfg.museai_proxy_url.trim().is_empty())
-        .then_some(media_cfg.museai_proxy_url.as_str());
+    let static_proxy_ok = crate::providers::museai::chat::apply_static_media_proxy(
+        &mut media_cfg,
+        ArtifactWait::Video,
+    )
+    .is_ok();
+    let proxy = if static_proxy_ok && !media_cfg.museai_proxy_url.trim().is_empty() {
+        Some(media_cfg.museai_proxy_url.as_str())
+    } else {
+        None
+    };
     let bytes = if proxy.is_some() && media_direct_bypass_enabled() {
         download_clip_with_proxy(raw_url, None).or_else(|| download_clip_with_proxy(raw_url, proxy))
     } else {

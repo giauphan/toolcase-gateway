@@ -88,51 +88,43 @@
     },
     {
       "domain": "muse.ai",
-      "action": "pool",
-      "pool": "residential",
-      "name": "Muse AI Auth & Session Bootstrap (/api/auth/check, /api/hatch/token, /api/session)"
+      "action": "forward",
+      "name": "Muse AI Auth & Session Bootstrap (honors caller pool: residential for chat, static_ip for video/image)"
     },
     {
       "domain": "api.muse.ai",
-      "action": "pool",
-      "pool": "residential",
-      "name": "Muse AI API Subdomain (IP-aligned with Sticky Session)"
+      "action": "forward",
+      "name": "Muse AI API Subdomain (honors caller pool)"
     },
     {
       "domain": "auth.muse.ai",
-      "action": "pool",
-      "pool": "residential",
-      "name": "Muse AI Auth Subdomain (IP-aligned with Sticky Session)"
+      "action": "forward",
+      "name": "Muse AI Auth Subdomain (honors caller pool)"
     },
     {
       "domain": "hatch.metaaivm.com",
-      "action": "pool",
-      "pool": "residential",
-      "name": "Muse Hatch CVM Noise XX WebSocket Gateway (IP-aligned with muse.ai)"
+      "action": "forward",
+      "name": "Muse Hatch CVM Noise XX WebSocket Gateway (honors caller pool: residential for chat, static_ip for video/image)"
     },
     {
       "domain": "*.metaaivm.com",
-      "action": "pool",
-      "pool": "residential",
-      "name": "Muse Dedicated CVM Nodes vm-*.metaaivm.com (IP-aligned with muse.ai)"
+      "action": "forward",
+      "name": "Muse Dedicated CVM Nodes vm-*.metaaivm.com (honors caller pool)"
     },
     {
       "domain": "auth.meta.com",
-      "action": "pool",
-      "pool": "residential",
-      "name": "Meta OAuth Handshake (IP-aligned with Muse Session)"
+      "action": "forward",
+      "name": "Meta OAuth Handshake (honors caller pool)"
     },
     {
       "domain": "challenges.cloudflare.com",
-      "action": "pool",
-      "pool": "residential",
-      "name": "Cloudflare Turnstile Challenge (Inherits Caller Sticky Exit IP)"
+      "action": "forward",
+      "name": "Cloudflare Turnstile Challenge (honors caller pool)"
     },
     {
       "domain": "*.challenges.cloudflare.com",
-      "action": "pool",
-      "pool": "residential",
-      "name": "Cloudflare Turnstile Subdomains (Inherits Caller Sticky Exit IP)"
+      "action": "forward",
+      "name": "Cloudflare Turnstile Subdomains (honors caller pool)"
     },
     {
       "domain": "*.googletagmanager.com",
