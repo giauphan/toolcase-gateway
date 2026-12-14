@@ -3,6 +3,7 @@ mod media_sync;
 mod parser;
 mod pool_dispatch;
 mod prompt;
+pub(crate) mod proxy_routing;
 mod stream;
 
 pub use crate::providers::museai::media::ArtifactWait;
@@ -12,15 +13,14 @@ pub use parser::{
     explicit_video_refusal, extract_video_url_from_stream, find_image_url_in_json,
     find_video_url_in_json, parse_assistant_content_from_json,
 };
-pub(crate) use pool_dispatch::apply_static_media_proxy;
-pub use pool_dispatch::{
-    request_museai_chat_completion_with_pool, rewrite_proxy_url_for_static_media,
-};
+pub use pool_dispatch::request_museai_chat_completion_with_pool;
 pub use prompt::{
     build_muse_chat_request, build_muse_chat_request_with_items,
     build_muse_chat_request_with_session, extract_attachment_items, extract_continuation_prompt,
     extract_thread_id, extract_thread_id_from_value, extract_user_prompt,
 };
+pub(crate) use proxy_routing::apply_static_media_proxy;
+pub use proxy_routing::rewrite_proxy_url_for_static_media;
 pub use stream::MuseChatStream;
 
 pub(super) fn debug_log(msg: &str) {

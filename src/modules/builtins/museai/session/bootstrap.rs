@@ -288,6 +288,43 @@ fn fetch_session_metadata(
 }
 
 pub fn bootstrap_museai_config(config: &Config) -> io::Result<Config> {
+    use crate::providers::museai::chat::proxy_routing::{
+        is_proxy_transport_error, mark_proxy_cooldown, order_proxies_round_robin, parse_proxy_list,
+        sanitize_proxy_for_log, MAX_PROXY_FAILOVER_ATTEMPTS,
+    };
+
+    let candidates = order_proxies_round_robin(&parse_proxy_list(&config.museai_proxy_url));
+    if candidates.len() <= 1 {
+        return bootstrap_museai_config_single(config);
+    }
+
+    let total = candidates.len().min(MAX_PROXY_FAILOVER_ATTEMPTS);
+    let mut last_err: Option<io::Error> = None;
+    for (idx, candidate) in candidates.iter().take(total).enumerate() {
+        let mut attempt_cfg = config.clone();
+        attempt_cfg.museai_proxy_url = candidate.clone();
+        match bootstrap_museai_config_single(&attempt_cfg) {
+            Ok(bootstrapped) => return Ok(bootstrapped),
+            Err(err) if is_proxy_transport_error(&err) => {
+                mark_proxy_cooldown(candidate);
+                if idx + 1 < total {
+                    debug_log(&format!(
+                        "Note: Muse bootstrap proxy {} failed ({err}); rotating to next proxy ({}/{total})",
+                        sanitize_proxy_for_log(candidate),
+                        idx + 2,
+                    ));
+                }
+                last_err = Some(err);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        io::Error::other("Muse.ai session bootstrap failed across all configured proxy candidates")
+    }))
+}
+
+fn bootstrap_museai_config_single(config: &Config) -> io::Result<Config> {
     let base_url = if config.museai_base_url.is_empty() {
         "https://muse.ai"
     } else {

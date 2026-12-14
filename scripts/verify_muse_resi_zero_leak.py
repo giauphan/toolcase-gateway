@@ -86,7 +86,7 @@ def wait_for_tcp_port(host: str, port: int, timeout_secs: float = 10.0) -> None:
 
 
 def rewrite_proxy_url_for_static_media(raw_proxy_url: str, static_pool: str = "static_ip") -> str:
-    """Mirrors `toolcase-gateway` static-only media proxy rewriting (`{pool}~~unmetered`)."""
+    """Mirrors `toolcase-gateway` static-only media proxy rewriting (`{pool}~~unmetered~rr`)."""
     trimmed = raw_proxy_url.strip()
     if not trimmed or "://" not in trimmed:
         return trimmed
@@ -98,9 +98,9 @@ def rewrite_proxy_url_for_static_media(raw_proxy_url: str, static_pool: str = "s
         userinfo, hostport = authority.rsplit("@", 1)
         if ":" in userinfo:
             _, pw = userinfo.split(":", 1)
-            return f"{scheme}://{pool}~~unmetered:{pw}@{hostport}{suffix}"
-        return f"{scheme}://{pool}~~unmetered@{hostport}{suffix}"
-    return f"{scheme}://{pool}~~unmetered@{authority}{suffix}"
+            return f"{scheme}://{pool}~~unmetered~rr:{pw}@{hostport}{suffix}"
+        return f"{scheme}://{pool}~~unmetered~rr@{hostport}{suffix}"
+    return f"{scheme}://{pool}~~unmetered~rr@{authority}{suffix}"
 
 
 class StdioRpcClient:

@@ -1,6 +1,10 @@
 //! Multi-account round-robin dispatch and retryable failover for Muse chat completions.
 
 use super::executor::execute_museai_chat_attempt;
+use super::proxy_routing::{
+    is_proxy_transport_error, mark_proxy_cooldown, resolve_candidate_proxies_for_attempt,
+    sanitize_proxy_for_log, MAX_PROXY_FAILOVER_ATTEMPTS,
+};
 use super::{extract_continuation_prompt, extract_thread_id, extract_user_prompt};
 use crate::config::Config;
 use crate::providers::museai::accounts::{MuseAccountLease, MuseAccountPool};
@@ -53,12 +57,11 @@ fn is_retryable_account_error(err: &io::Error) -> bool {
     ) {
         return true;
     }
+    if is_proxy_transport_error(err) {
+        return true;
+    }
     let lower = err.to_string().to_ascii_lowercase();
-    lower.contains("connect proxy failed")
-        || lower.contains("proxy server responded")
-        || lower.contains("407")
-        || lower.contains("proxy authentication")
-        || lower.contains("timed out")
+    lower.contains("timed out")
         || lower.contains("timeout")
         || lower.contains("connection reset")
         || lower.contains("broken pipe")
@@ -77,182 +80,14 @@ pub(crate) fn should_mark_account_cooldown(err: &io::Error) -> bool {
     ) {
         return true;
     }
+    if is_proxy_transport_error(err) {
+        return true;
+    }
     let lower = err.to_string().to_ascii_lowercase();
-    lower.contains("connect proxy failed")
-        || lower.contains("proxy server responded")
-        || lower.contains("proxy authentication")
-        || lower.contains("407")
-        || lower.contains("rate limit")
+    lower.contains("rate limit")
         || lower.contains("quota")
         || lower.contains("unauthorized")
         || lower.contains("vm offline")
-}
-
-const DEFAULT_MEDIA_STATIC_POOL: &str = "static_ip";
-
-fn split_proxy_host_port(hostport: &str) -> (&str, Option<u16>) {
-    let authority = hostport.split(['/', '?', '#']).next().unwrap_or(hostport);
-    if let Some(after_bracket) = authority.strip_prefix('[') {
-        let (host, rest) = after_bracket.split_once(']').unwrap_or((after_bracket, ""));
-        let port = rest.strip_prefix(':').and_then(|p| p.parse::<u16>().ok());
-        (host, port)
-    } else if let Some((host, port_str)) = authority.rsplit_once(':') {
-        if !host.contains(':') {
-            return (host, port_str.parse::<u16>().ok());
-        }
-        (authority, None)
-    } else {
-        (authority, None)
-    }
-}
-
-fn is_proxy_guard_host(hostport: &str) -> bool {
-    let (host, port) = split_proxy_host_port(hostport);
-    let lower = host.to_ascii_lowercase();
-    lower == "localhost"
-        || lower == "127.0.0.1"
-        || lower == "::1"
-        || lower == "proxy-guard"
-        || lower == "proxy_guard"
-        || lower == "proxyguard"
-        || lower.starts_with("proxy-guard.")
-        || lower.starts_with("proxy_guard.")
-        || lower.ends_with(".proxy-guard")
-        || port == Some(3128)
-}
-
-fn looks_like_direct_residential_upstream(user: &str, hostport: &str) -> bool {
-    if user.contains('~') {
-        return false;
-    }
-    let (host, _) = split_proxy_host_port(hostport);
-    let host_lower = host.to_ascii_lowercase();
-    let user_lower = user.to_ascii_lowercase();
-    let resi_host = [
-        "dataimpulse.com",
-        "oxylabs.io",
-        "brightdata.com",
-        "superproxy.io",
-        "smartproxy.com",
-        "decodo.com",
-        "iproyal.com",
-        "netnut.io",
-        "soax.com",
-        "packetstream.io",
-    ]
-    .iter()
-    .any(|d| host_lower == *d || host_lower.ends_with(&format!(".{d}")))
-        || host_lower.starts_with("resi.")
-        || host_lower.contains("residential");
-    let resi_user = user_lower.contains("_cr.")
-        || user_lower.contains("__cr.")
-        || user_lower.contains("-cc-")
-        || user_lower.contains("-country-")
-        || user_lower.contains("sessid")
-        || user_lower.contains("-session-")
-        || user_lower.contains("_sid.");
-    resi_host || resi_user
-}
-
-/// Rewrites a proxy URL for Muse video/image generation so it routes strictly through a static
-/// proxy pool (e.g. `static_ip~~unmetered`) instead of `residential~<COUNTRY>~<session_id>~...`
-/// or `~clean` (which can overflow to metered residential bandwidth in `proxy-guard`).
-///
-/// Fails closed if the URL points directly to a third-party metered residential proxy provider
-/// without going through `proxy-guard` or `GW_MUSEAI_STATIC_PROXY_URL`.
-pub fn rewrite_proxy_url_for_static_media(
-    raw_proxy_url: &str,
-    static_pool: &str,
-) -> io::Result<String> {
-    let trimmed = raw_proxy_url.trim();
-    if trimmed.is_empty() {
-        return Ok(String::new());
-    }
-    let pool = static_pool.trim().trim_matches('~');
-    let target_pool = if pool.is_empty() {
-        DEFAULT_MEDIA_STATIC_POOL
-    } else {
-        pool
-    };
-    let Some((scheme, rest)) = trimmed.split_once("://") else {
-        return Ok(trimmed.to_string());
-    };
-    let (authority, suffix) = match rest.find(['/', '?', '#']) {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, ""),
-    };
-    if let Some((userinfo, hostport)) = authority.rsplit_once('@') {
-        let (user, pass_opt) = match userinfo.split_once(':') {
-            Some((u, p)) => (u, Some(p)),
-            None => (userinfo, None),
-        };
-        if looks_like_direct_residential_upstream(user, hostport) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Muse video/image generation refuses direct residential upstream proxies; configure GW_MUSEAI_STATIC_PROXY_URL (or GW_MUSEAI_MEDIA_PROXY_URL) or route via proxy-guard",
-            ));
-        }
-        let lower_user = user.to_ascii_lowercase();
-        let needs_static_rewrite = user.contains('~')
-            || lower_user.starts_with("residential")
-            || lower_user.starts_with("resi")
-            || lower_user.starts_with("clean")
-            || is_proxy_guard_host(hostport);
-        if needs_static_rewrite {
-            // `static_ip~~unmetered` strips `~unmetered` into `tag = Some("unmetered")` (bypassing
-            // `block_media: true` on fallback downloads) and parses remaining `static_ip~` as
-            // `pool = Some(target_pool)`, `country = None`, `session_id = None`, `dynamic_clean = false`.
-            let new_userinfo = match pass_opt {
-                Some(pass) => format!("{target_pool}~~unmetered:{pass}"),
-                None => format!("{target_pool}~~unmetered"),
-            };
-            return Ok(format!("{scheme}://{new_userinfo}@{hostport}{suffix}"));
-        }
-        return Ok(trimmed.to_string());
-    }
-    if looks_like_direct_residential_upstream("", authority) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Muse video/image generation refuses direct residential upstream proxies; configure GW_MUSEAI_STATIC_PROXY_URL (or GW_MUSEAI_MEDIA_PROXY_URL) or route via proxy-guard",
-        ));
-    }
-    if is_proxy_guard_host(authority) {
-        return Ok(format!(
-            "{scheme}://{target_pool}~~unmetered@{authority}{suffix}"
-        ));
-    }
-    Ok(trimmed.to_string())
-}
-
-/// Applies static-only proxy routing for Muse video and image generation flows.
-/// Chat requests (`ArtifactWait::None`) keep their configured proxy unchanged.
-pub(crate) fn apply_static_media_proxy(
-    config: &mut Config,
-    artifact_wait: ArtifactWait,
-) -> io::Result<()> {
-    if !matches!(artifact_wait, ArtifactWait::Video | ArtifactWait::Image) {
-        return Ok(());
-    }
-    if let Some(explicit_static) = std::env::var("GW_MUSEAI_MEDIA_PROXY_URL")
-        .ok()
-        .or_else(|| std::env::var("GW_MUSEAI_STATIC_PROXY_URL").ok())
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-    {
-        config.museai_proxy_url = explicit_static;
-        return Ok(());
-    }
-    if config.museai_proxy_url.trim().is_empty() {
-        return Ok(());
-    }
-    let static_pool = std::env::var("GW_MUSEAI_MEDIA_STATIC_POOL")
-        .ok()
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| DEFAULT_MEDIA_STATIC_POOL.to_string());
-    config.museai_proxy_url =
-        rewrite_proxy_url_for_static_media(&config.museai_proxy_url, &static_pool)?;
-    Ok(())
 }
 
 fn acquire_account_with_wait(
@@ -263,6 +98,55 @@ fn acquire_account_with_wait(
     let exclude_refs: Vec<&str> = exclude_ids.iter().map(String::as_str).collect();
     let wait_secs = pool.pool_wait_timeout_secs().max(1);
     pool.acquire_with_wait(&exclude_refs, specific_id, Duration::from_secs(wait_secs))
+}
+
+/// Executes `attempt_fn` across round-robin candidate proxies, automatically failing over to the
+/// next static proxy candidate when a proxy returns HTTP 407 or fails CONNECT handshake.
+fn run_with_proxy_failover<F>(
+    base_cfg: &Config,
+    artifact_wait: ArtifactWait,
+    mut attempt_fn: F,
+) -> io::Result<String>
+where
+    F: FnMut(&Config) -> io::Result<String>,
+{
+    let candidates = resolve_candidate_proxies_for_attempt(base_cfg, artifact_wait)?;
+    if candidates.is_empty() {
+        return attempt_fn(base_cfg);
+    }
+    let total = candidates.len().min(MAX_PROXY_FAILOVER_ATTEMPTS);
+    let mut last_err: Option<io::Error> = None;
+
+    for (idx, candidate) in candidates.iter().take(total).enumerate() {
+        let mut cfg = base_cfg.clone();
+        cfg.museai_proxy_url = candidate.clone();
+        match attempt_fn(&cfg) {
+            Ok(resp) => return Ok(resp),
+            Err(err) if is_proxy_transport_error(&err) => {
+                mark_proxy_cooldown(candidate);
+                let has_more = idx + 1 < total;
+                if has_more {
+                    crate::runtime::logger::log_message(
+                        "WARN",
+                        "museai_chat",
+                        &format!(
+                            "Muse proxy {} failed ({}); rotating to next static proxy ({}/{})",
+                            sanitize_proxy_for_log(candidate),
+                            err,
+                            idx + 2,
+                            total
+                        ),
+                    );
+                }
+                last_err = Some(err);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| {
+        io::Error::other("All configured Muse proxy candidates failed during round-robin failover")
+    }))
 }
 
 pub fn request_museai_chat_completion_with_pool(
@@ -282,18 +166,18 @@ pub fn request_museai_chat_completion_with_pool(
         .and_then(|v| v.get("job_id").and_then(|j| j.as_str()).map(str::to_string));
 
     let Some(pool) = pool.filter(|p| p.has_enabled_accounts()) else {
-        let mut effective_cfg = config.clone();
-        apply_static_media_proxy(&mut effective_cfg, artifact_wait)?;
-        let bootstrapped = bootstrap_museai_config(&effective_cfg)?;
-        return execute_museai_chat_attempt(
-            request_body,
-            &prompt,
-            existing_thread_id,
-            job_id_hint.as_deref(),
-            &bootstrapped,
-            artifact_wait,
-            None,
-        );
+        return run_with_proxy_failover(config, artifact_wait, |effective_cfg| {
+            let bootstrapped = bootstrap_museai_config(effective_cfg)?;
+            execute_museai_chat_attempt(
+                request_body,
+                &prompt,
+                existing_thread_id.clone(),
+                job_id_hint.as_deref(),
+                &bootstrapped,
+                artifact_wait,
+                None,
+            )
+        });
     };
 
     if let Some(ref tid) = existing_thread_id {
@@ -376,41 +260,47 @@ fn run_leased_attempt(
     artifact_wait: ArtifactWait,
 ) -> io::Result<String> {
     let acc_id = lease.account_id();
-    let (mut acc_cfg, _) = lease.effective_config(base_config);
-    apply_static_media_proxy(&mut acc_cfg, artifact_wait)?;
-    let (bootstrapped, used_cache) =
-        bootstrap_museai_config_for_lease(&acc_cfg, pool, lease, false)?;
+    let (acc_cfg, _) = lease.effective_config(base_config);
 
-    match execute_museai_chat_attempt(
-        request_body,
-        prompt,
-        existing_thread_id.clone(),
-        job_id_hint,
-        &bootstrapped,
-        artifact_wait,
-        Some(acc_id),
-    ) {
-        Ok(ok) => Ok(ok),
-        Err(err) if used_cache && is_auth_refreshable_error(&err) => {
-            pool.invalidate_session_cache(acc_id);
-            let (fresh_cfg, _) = bootstrap_museai_config_for_lease(&acc_cfg, pool, lease, true)?;
-            execute_museai_chat_attempt(
-                request_body,
-                prompt,
-                existing_thread_id,
-                job_id_hint,
-                &fresh_cfg,
-                artifact_wait,
-                Some(acc_id),
-            )
+    run_with_proxy_failover(&acc_cfg, artifact_wait, |effective_cfg| {
+        let (bootstrapped, used_cache) =
+            bootstrap_museai_config_for_lease(effective_cfg, pool, lease, false)?;
+
+        match execute_museai_chat_attempt(
+            request_body,
+            prompt,
+            existing_thread_id.clone(),
+            job_id_hint,
+            &bootstrapped,
+            artifact_wait,
+            Some(acc_id),
+        ) {
+            Ok(ok) => Ok(ok),
+            Err(err) if used_cache && is_auth_refreshable_error(&err) => {
+                pool.invalidate_session_cache(acc_id);
+                let (fresh_cfg, _) =
+                    bootstrap_museai_config_for_lease(effective_cfg, pool, lease, true)?;
+                execute_museai_chat_attempt(
+                    request_body,
+                    prompt,
+                    existing_thread_id.clone(),
+                    job_id_hint,
+                    &fresh_cfg,
+                    artifact_wait,
+                    Some(acc_id),
+                )
+            }
+            Err(err) => Err(err),
         }
-        Err(err) => Err(err),
-    }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::providers::museai::chat::{
+        apply_static_media_proxy, rewrite_proxy_url_for_static_media,
+    };
 
     #[test]
     fn proxy_407_and_connect_failures_trigger_round_robin_retry() {
@@ -418,6 +308,7 @@ mod tests {
             "Muse.ai session bootstrap failed: CONNECT proxy failed: proxy server responded 407/407",
         );
         assert!(is_retryable_account_error(&err_407));
+        assert!(is_proxy_transport_error(&err_407));
 
         let err_timeout = io::Error::other("Muse.ai session bootstrap failed: operation timed out");
         assert!(is_retryable_account_error(&err_timeout));
@@ -434,27 +325,29 @@ mod tests {
     }
 
     #[test]
-    fn video_and_image_flows_rewrite_residential_proxy_to_static_only() {
+    fn video_and_image_flows_rewrite_residential_proxy_to_static_only_with_rr() {
         let resi_url = "http://residential~US~muse-acc-01~muse~clean:guard@127.0.0.1:3128";
         assert_eq!(
-            rewrite_proxy_url_for_static_media(resi_url, "static_ip").unwrap(),
-            "http://static_ip~~unmetered:guard@127.0.0.1:3128"
+            rewrite_proxy_url_for_static_media(resi_url, "static_ip").expect("rewrite resi"),
+            "http://static_ip~~unmetered~rr:guard@127.0.0.1:3128"
         );
         assert_eq!(
-            rewrite_proxy_url_for_static_media("http://127.0.0.1:3128", "static_ip").unwrap(),
-            "http://static_ip~~unmetered@127.0.0.1:3128"
+            rewrite_proxy_url_for_static_media("http://127.0.0.1:3128", "static_ip")
+                .expect("rewrite loopback"),
+            "http://static_ip~~unmetered~rr@127.0.0.1:3128"
         );
         assert_eq!(
-            rewrite_proxy_url_for_static_media("http://proxy-guard:3128", "static_ip").unwrap(),
-            "http://static_ip~~unmetered@proxy-guard:3128"
+            rewrite_proxy_url_for_static_media("http://proxy-guard:3128", "static_ip")
+                .expect("rewrite proxy-guard"),
+            "http://static_ip~~unmetered~rr@proxy-guard:3128"
         );
         assert_eq!(
             rewrite_proxy_url_for_static_media(
                 "http://static_isp_us~US~acc-1~muse~clean:guard@127.0.0.1:3128",
                 "static_ip"
             )
-            .unwrap(),
-            "http://static_ip~~unmetered:guard@127.0.0.1:3128"
+            .expect("rewrite static_isp_us"),
+            "http://static_ip~~unmetered~rr:guard@127.0.0.1:3128"
         );
 
         // Direct third-party metered residential upstreams fail closed for Video/Image
@@ -472,24 +365,52 @@ mod tests {
             museai_proxy_url: resi_url.to_string(),
             ..Config::default()
         };
-        apply_static_media_proxy(&mut chat_cfg, ArtifactWait::None).unwrap();
+        apply_static_media_proxy(&mut chat_cfg, ArtifactWait::None).expect("chat proxy");
         assert_eq!(chat_cfg.museai_proxy_url, resi_url);
 
-        // Video and Image both enforce static_ip~~unmetered without residential/country/session_id/clean
+        // Video and Image both enforce static_ip~~unmetered~rr without residential/country/session_id/clean
         for wait in [ArtifactWait::Video, ArtifactWait::Image] {
             let mut media_cfg = Config {
                 museai_proxy_url: resi_url.to_string(),
                 ..Config::default()
             };
-            apply_static_media_proxy(&mut media_cfg, wait).unwrap();
+            apply_static_media_proxy(&mut media_cfg, wait).expect("media proxy");
             assert_eq!(
                 media_cfg.museai_proxy_url,
-                "http://static_ip~~unmetered:guard@127.0.0.1:3128"
+                "http://static_ip~~unmetered~rr:guard@127.0.0.1:3128"
             );
             assert!(!media_cfg.museai_proxy_url.contains("residential"));
             assert!(!media_cfg.museai_proxy_url.contains("US"));
             assert!(!media_cfg.museai_proxy_url.contains("muse-acc-01"));
             assert!(!media_cfg.museai_proxy_url.contains("clean"));
         }
+    }
+
+    #[test]
+    fn run_with_proxy_failover_rotates_past_407_to_healthy_static_proxy() {
+        let cfg = Config {
+            museai_proxy_url: "http://bad-407.invalid:8080,http://healthy-static.invalid:8080"
+                .to_string(),
+            ..Config::default()
+        };
+        let mut tried = Vec::new();
+        let res = run_with_proxy_failover(&cfg, ArtifactWait::Video, |attempt_cfg| {
+            tried.push(attempt_cfg.museai_proxy_url.clone());
+            if attempt_cfg.museai_proxy_url.contains("bad-407") {
+                Err(io::Error::other(
+                    "Muse.ai session bootstrap failed: CONNECT proxy failed: proxy server responded 407/407",
+                ))
+            } else {
+                Ok("ok-via-healthy-static".to_string())
+            }
+        });
+        assert_eq!(
+            res.expect("must fail over to healthy proxy"),
+            "ok-via-healthy-static"
+        );
+        assert!(
+            tried.iter().any(|u| u.contains("healthy-static")),
+            "must succeed via healthy static proxy"
+        );
     }
 }

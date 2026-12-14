@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Smoke-test verifying 0-byte RESI leakage (`resi_upstream_bytes`) on proxy-guard
-# during Muse AI CDN bypass and static-only (`static_ip~~unmetered`) video/image requests.
+# during Muse AI CDN bypass and static-only (`static_ip~~unmetered~rr`) video/image requests.
 set -euo pipefail
 
 GATEWAY_HOST="${GATEWAY_HOST:-127.0.0.1:28130}"
 PROXY_GUARD_ADDR="${PROXY_GUARD_ADDR:-127.0.0.1:3128}"
 PROXY_PASS="${PROXY_GUARD_PASS:-guard}"
 METRICS_ENDPOINT="${METRICS_ENDPOINT:-http://${GATEWAY_HOST}/custom/proxy-guard/metrics}"
-STATIC_PROXY_AUTH="static_ip~~unmetered:${PROXY_PASS}"
+STATIC_PROXY_AUTH="static_ip~~unmetered~rr:${PROXY_PASS}"
 
 get_resi_bytes() {
   curl -fsS "${METRICS_ENDPOINT}" | python3 -c '
