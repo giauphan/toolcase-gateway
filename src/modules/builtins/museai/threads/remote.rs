@@ -202,10 +202,13 @@ pub fn delete_muse_thread(base_url: &str, thread_id: &str, config: &Config) -> i
 
     // 2. HTTP fallback (honoring configured per-account / global proxy)
     let delete_thread_url = format!("{base_url}/api/thread/{thread_id}");
-    let proxy_opt =
-        (!config.museai_proxy_url.trim().is_empty()).then_some(config.museai_proxy_url.as_str());
-    let agent =
-        crate::providers::museai::transport::ureq_agent_for_proxy(&delete_thread_url, proxy_opt)?;
+    let selected_proxy = crate::providers::museai::chat::proxy_routing::select_single_proxy(
+        &config.museai_proxy_url,
+    );
+    let agent = crate::providers::museai::transport::ureq_agent_for_proxy(
+        &delete_thread_url,
+        selected_proxy.as_deref(),
+    )?;
     let mut req = agent
         .delete(&delete_thread_url)
         .header("Content-Type", "application/json")

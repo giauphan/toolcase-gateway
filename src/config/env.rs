@@ -230,6 +230,30 @@ pub fn absolute_config_file(configured: PathBuf, current_dir: PathBuf) -> PathBu
     }
 }
 
+fn unescape_double_quoted(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 fn parse_resilient_env_line(raw_line: &str) -> Option<(String, String)> {
     let trimmed = raw_line.trim();
     if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -249,9 +273,7 @@ fn parse_resilient_env_line(raw_line: &str) -> Option<(String, String)> {
         && val_trimmed.starts_with('"')
         && val_trimmed.ends_with('"')
     {
-        val_trimmed[1..val_trimmed.len() - 1]
-            .replace("\\\"", "\"")
-            .replace("\\\\", "\\")
+        unescape_double_quoted(&val_trimmed[1..val_trimmed.len() - 1])
     } else if val_trimmed.len() >= 2 && val_trimmed.starts_with('\'') && val_trimmed.ends_with('\'')
     {
         val_trimmed[1..val_trimmed.len() - 1].to_string()
@@ -379,6 +401,10 @@ mod tests {
             parsed_quoted.1,
             "http://static_ip~~unmetered~rr:pw@127.0.0.1:3128"
         );
+
+        let parsed_escaped =
+            parse_resilient_env_line(r#"GW_ESCAPED="a\\\"b\\c\nd""#).expect("single-pass unescape");
+        assert_eq!(parsed_escaped.1, "a\\\"b\\c\nd");
 
         let dir = std::env::temp_dir().join(format!(
             "toolcase_resilient_env_test_{}",

@@ -2,8 +2,8 @@
 
 use super::executor::execute_museai_chat_attempt;
 use super::proxy_routing::{
-    is_proxy_transport_error, mark_proxy_cooldown, resolve_candidate_proxies_for_attempt,
-    sanitize_proxy_for_log, MAX_PROXY_FAILOVER_ATTEMPTS,
+    expand_failover_attempts, is_proxy_transport_error, mark_proxy_cooldown,
+    resolve_candidate_proxies_for_attempt, sanitize_proxy_for_log,
 };
 use super::{extract_continuation_prompt, extract_thread_id, extract_user_prompt};
 use crate::config::Config;
@@ -114,10 +114,11 @@ where
     if candidates.is_empty() {
         return attempt_fn(base_cfg);
     }
-    let total = candidates.len().min(MAX_PROXY_FAILOVER_ATTEMPTS);
+    let attempts = expand_failover_attempts(candidates);
+    let total = attempts.len();
     let mut last_err: Option<io::Error> = None;
 
-    for (idx, candidate) in candidates.iter().take(total).enumerate() {
+    for (idx, candidate) in attempts.iter().enumerate() {
         let mut cfg = base_cfg.clone();
         cfg.museai_proxy_url = candidate.clone();
         match attempt_fn(&cfg) {
@@ -233,7 +234,17 @@ pub fn request_museai_chat_completion_with_pool(
         ) {
             Ok(resp) => return Ok(resp),
             Err(err) if is_retryable_account_error(&err) => {
-                if should_mark_account_cooldown(&err) {
+                let mark_cd = should_mark_account_cooldown(&err);
+                let safe_err =
+                    crate::providers::museai::media::sanitize_api_error(&err.to_string());
+                crate::runtime::logger::log_message(
+                    "WARN",
+                    "museai_chat",
+                    &format!(
+                        "Pooled Muse account id={acc_id} label='{acc_label}' failed (cooldown={mark_cd}): {safe_err}; failing over to next account"
+                    ),
+                );
+                if mark_cd {
                     pool.mark_cooldown(&acc_id, &err.to_string());
                 }
                 tried_ids.push(acc_id);

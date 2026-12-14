@@ -510,9 +510,10 @@ pub fn send_museai_request(
     }
 
     let is_auth_check = url.ends_with("/api/auth/check") && method.eq_ignore_ascii_case("post");
-    let proxy_opt =
-        (!config.museai_proxy_url.trim().is_empty()).then_some(config.museai_proxy_url.as_str());
-    let agent = ureq_agent_for_proxy(url, proxy_opt)?;
+    let selected_proxy = crate::providers::museai::chat::proxy_routing::select_single_proxy(
+        &config.museai_proxy_url,
+    );
+    let agent = ureq_agent_for_proxy(url, selected_proxy.as_deref())?;
 
     let response_res = if method.eq_ignore_ascii_case("get") {
         let mut b = agent

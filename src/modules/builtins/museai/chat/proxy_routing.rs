@@ -13,6 +13,7 @@ const DEFAULT_MEDIA_STATIC_POOL: &str = "static_ip";
 const DEFAULT_PROXY_COOLDOWN_SECS: u64 = 60;
 const MAX_COOLDOWN_ENTRIES: usize = 128;
 pub(crate) const MAX_PROXY_FAILOVER_ATTEMPTS: usize = 8;
+pub(crate) const MAX_ROTATING_PROXY_GUARD_RETRIES: usize = 3;
 
 static STATIC_PROXY_RR_CURSOR: AtomicUsize = AtomicUsize::new(0);
 
@@ -32,9 +33,11 @@ fn proxy_cooldown_duration() -> Duration {
 
 /// Marks a proxy URL as temporarily unhealthy (e.g. after HTTP 407 or CONNECT failure)
 /// so round-robin selection deprioritizes it until cooldown expires.
+/// Rotating `proxy-guard` pool endpoints (`~rr`) are skipped because `proxy-guard` manages
+/// per-upstream quarantine internally across its upstream pool.
 pub(crate) fn mark_proxy_cooldown(proxy_url: &str) {
     let key = proxy_url.trim();
-    if key.is_empty() {
+    if key.is_empty() || is_rotating_proxy_guard_url(key) {
         return;
     }
     let now = Instant::now();
@@ -158,6 +161,54 @@ pub(crate) fn order_proxies_round_robin(proxies: &[String]) -> Vec<String> {
     }
     healthy.extend(cooled);
     healthy
+}
+
+/// Returns true when `proxy_url` targets a `proxy-guard` listener with round-robin (`~rr`)
+/// routing enabled, meaning each new TCP dial selects a fresh upstream IP from the pool.
+pub(crate) fn is_rotating_proxy_guard_url(proxy_url: &str) -> bool {
+    let trimmed = proxy_url.trim();
+    let Some((_, rest)) = trimmed.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let Some((userinfo, hostport)) = authority.rsplit_once('@') else {
+        return false;
+    };
+    if !is_proxy_guard_host(hostport, false) {
+        return false;
+    }
+    let user = userinfo
+        .split_once(':')
+        .map_or(userinfo, |(u, _)| u)
+        .trim()
+        .to_ascii_lowercase();
+    user == "rr"
+        || user.starts_with("rr-")
+        || user
+            .split('~')
+            .any(|tok| matches!(tok.trim(), "rr" | "round_robin" | "round-robin"))
+}
+
+/// Expands a candidate proxy list into bounded failover attempts.
+/// When only a single rotating `proxy-guard` (`~rr`) URL is configured, repeats it up to
+/// `MAX_ROTATING_PROXY_GUARD_RETRIES` times so a transient upstream IP flake re-dials a fresh IP.
+pub(crate) fn expand_failover_attempts(candidates: Vec<String>) -> Vec<String> {
+    if candidates.len() == 1 && is_rotating_proxy_guard_url(&candidates[0]) {
+        return vec![candidates[0].clone(); MAX_ROTATING_PROXY_GUARD_RETRIES];
+    }
+    candidates
+        .into_iter()
+        .take(MAX_PROXY_FAILOVER_ATTEMPTS)
+        .collect()
+}
+
+/// Selects a single round-robin proxy URL from a potentially multi-entry proxy config string.
+pub(crate) fn select_single_proxy(raw: &str) -> Option<String> {
+    let list = parse_proxy_list(raw);
+    if list.is_empty() {
+        return None;
+    }
+    order_proxies_round_robin(&list).into_iter().next()
 }
 
 fn split_proxy_host_port(hostport: &str) -> (&str, Option<u16>) {
@@ -457,5 +508,29 @@ mod tests {
             sanitize_proxy_for_log("http://127.0.0.1:3128"),
             "http://127.0.0.1:3128"
         );
+    }
+
+    #[test]
+    fn rotating_proxy_guard_url_expands_retries_and_skips_local_cooldown() {
+        let rr_pg = "http://static_ip~~unmetered~rr:guard@127.0.0.1:3128";
+        assert!(is_rotating_proxy_guard_url(rr_pg));
+        assert!(!is_rotating_proxy_guard_url(
+            "http://user:pass@203.0.113.10:8080"
+        ));
+        assert!(!is_rotating_proxy_guard_url(
+            "http://static_ip~~unmetered:guard@127.0.0.1:3128"
+        ));
+
+        let expanded = expand_failover_attempts(vec![rr_pg.to_string()]);
+        assert_eq!(expanded.len(), MAX_ROTATING_PROXY_GUARD_RETRIES);
+
+        // Local rotating proxy-guard listener must not be placed into cooldown
+        mark_proxy_cooldown(rr_pg);
+        assert!(!is_proxy_in_cooldown(rr_pg, Instant::now()));
+
+        // Multi-proxy single selection returns a valid single proxy URL
+        let picked = select_single_proxy("http://p1.invalid:8080, http://p2.invalid:8080")
+            .expect("single proxy");
+        assert!(picked == "http://p1.invalid:8080" || picked == "http://p2.invalid:8080");
     }
 }
