@@ -230,6 +230,61 @@ pub fn absolute_config_file(configured: PathBuf, current_dir: PathBuf) -> PathBu
     }
 }
 
+fn parse_resilient_env_line(raw_line: &str) -> Option<(String, String)> {
+    let trimmed = raw_line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let body = trimmed.strip_prefix("export ").unwrap_or(trimmed).trim();
+    let (raw_key, raw_val) = body.split_once('=')?;
+    let key = raw_key.trim();
+    if key.is_empty()
+        || key.as_bytes()[0].is_ascii_digit()
+        || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return None;
+    }
+    let val_trimmed = raw_val.trim();
+    let value = if val_trimmed.len() >= 2
+        && val_trimmed.starts_with('"')
+        && val_trimmed.ends_with('"')
+    {
+        val_trimmed[1..val_trimmed.len() - 1]
+            .replace("\\\"", "\"")
+            .replace("\\\\", "\\")
+    } else if val_trimmed.len() >= 2 && val_trimmed.starts_with('\'') && val_trimmed.ends_with('\'')
+    {
+        val_trimmed[1..val_trimmed.len() - 1].to_string()
+    } else {
+        val_trimmed.to_string()
+    };
+    Some((key.to_string(), value))
+}
+
+/// Loads `.env` via `dotenvy` first, falling back to a resilient line-by-line parser when
+/// a single malformed/unquoted line (such as an unquoted cookie containing `;`) would otherwise
+/// cause `dotenvy` to abort and drop all remaining environment variables.
+///
+/// Returns `Ok(true)` when loaded cleanly via `dotenvy`, `Ok(false)` when loaded via resilient
+/// fallback, and `Err` only when the file cannot be read.
+pub fn load_env_file_resilient(path: &std::path::Path) -> std::io::Result<bool> {
+    if !path.is_file() {
+        return Ok(true);
+    }
+    if dotenvy::from_path(path).is_ok() {
+        return Ok(true);
+    }
+    let content = std::fs::read_to_string(path)?;
+    for line in content.lines() {
+        if let Some((key, value)) = parse_resilient_env_line(line) {
+            if env::var_os(&key).is_none() {
+                env::set_var(&key, &value);
+            }
+        }
+    }
+    Ok(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::RuntimeMode;
@@ -303,5 +358,52 @@ mod tests {
             enforce_production_secret_policy(RuntimeMode::Production, "deadbeef").is_ok(),
             "production accepts a configured master key"
         );
+    }
+
+    #[test]
+    fn resilient_env_loader_recovers_valid_keys_despite_unquoted_cookie_semicolons() {
+        use super::{load_env_file_resilient, parse_resilient_env_line};
+
+        let parsed_cookie =
+            parse_resilient_env_line("GW_MUSEAI_COOKIE=datr=abc; hatch_sess=xyz 123")
+                .expect("unquoted cookie line must still parse");
+        assert_eq!(parsed_cookie.0, "GW_MUSEAI_COOKIE");
+        assert_eq!(parsed_cookie.1, "datr=abc; hatch_sess=xyz 123");
+
+        let parsed_quoted = parse_resilient_env_line(
+            "GW_MUSEAI_STATIC_PROXY_URL=\"http://static_ip~~unmetered~rr:pw@127.0.0.1:3128\"",
+        )
+        .expect("quoted static proxy line");
+        assert_eq!(parsed_quoted.0, "GW_MUSEAI_STATIC_PROXY_URL");
+        assert_eq!(
+            parsed_quoted.1,
+            "http://static_ip~~unmetered~rr:pw@127.0.0.1:3128"
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "toolcase_resilient_env_test_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let env_path = dir.join(".env");
+        let key_name = format!("GW_TEST_RESILIENT_STATIC_{}", uuid::Uuid::new_v4().simple());
+        std::fs::write(
+            &env_path,
+            format!("GW_MUSEAI_COOKIE=a=1; b=2 c=3\n{key_name}=\"http://127.0.0.1:3128\"\n"),
+        )
+        .expect("write test .env");
+
+        let used_dotenvy = load_env_file_resilient(&env_path).expect("resilient load succeeds");
+        assert!(
+            !used_dotenvy,
+            "unquoted semicolon line triggers fallback parser"
+        );
+        assert_eq!(
+            std::env::var(&key_name).ok().as_deref(),
+            Some("http://127.0.0.1:3128")
+        );
+
+        std::env::remove_var(&key_name);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -530,6 +530,31 @@ class TestMuseVmCron(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_update_env_file_atomic_quotes_cookies_with_semicolons_and_spaces(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env_path = Path(tmp) / ".env"
+            env_path.write_text(
+                'GW_MUSEAI_STATIC_PROXY_URL="http://static_ip~~unmetered~rr:pw@127.0.0.1:3128"\n',
+                encoding="utf-8",
+            )
+            cookie_val = "datr=abc123; hatch_sess=tok_xyz; wd=1920x1080"
+            cron.update_env_file_atomic(
+                env_path,
+                {
+                    "GW_MUSEAI_COOKIE": cookie_val,
+                    "GW_MUSEAI_VM_ID": "vm-999",
+                },
+            )
+            raw_text = env_path.read_text(encoding="utf-8")
+            self.assertIn(f'GW_MUSEAI_COOKIE="{cookie_val}"', raw_text)
+            self.assertIn("GW_MUSEAI_VM_ID=vm-999", raw_text)
+            parsed = cron.parse_env_file(env_path)
+            self.assertEqual(parsed["GW_MUSEAI_COOKIE"], cookie_val)
+            self.assertEqual(
+                parsed["GW_MUSEAI_STATIC_PROXY_URL"],
+                "http://static_ip~~unmetered~rr:pw@127.0.0.1:3128",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

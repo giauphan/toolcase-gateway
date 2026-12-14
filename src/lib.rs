@@ -40,11 +40,20 @@ fn non_blank_env(key: &str) -> String {
 
 pub fn run() -> io::Result<()> {
     let env_file = crate::config::resolve_env_file();
-    if env_file.is_file() && dotenvy::from_path(&env_file).is_err() {
-        eprintln!(
-            "warning: cannot load env file {:?}; continuing with process environment",
-            env_file
-        );
+    match crate::config::load_env_file_resilient(&env_file) {
+        Ok(true) => {}
+        Ok(false) => {
+            eprintln!(
+                "warning: env file {:?} contained non-standard quoting; loaded valid entries via resilient fallback",
+                env_file
+            );
+        }
+        Err(_) => {
+            eprintln!(
+                "warning: cannot load env file {:?}; continuing with process environment",
+                env_file
+            );
+        }
     }
 
     let args: Vec<String> = std::env::args().collect();

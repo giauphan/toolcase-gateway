@@ -76,6 +76,15 @@ def _write_text_atomic_0600(path: Path, content: str) -> None:
                 pass
 
 
+def _format_env_value(val: str) -> str:
+    """Double-quote .env values containing characters that break strict dotenv parsers."""
+    needs_quote = any(ch in val for ch in (" ", "\t", ";", "#", '"', "'", "\\", "\n", "\r"))
+    if not needs_quote:
+        return val
+    escaped = val.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\r", "")
+    return f'"{escaped}"'
+
+
 def update_env_file_atomic(path: Path, updates: dict[str, str]) -> None:
     """Update key=value pairs in an .env file atomically while preserving unrelated lines."""
     existing_lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
@@ -89,12 +98,12 @@ def update_env_file_atomic(path: Path, updates: dict[str, str]) -> None:
             continue
         key = line.split("=", 1)[0].strip()
         if key in remaining:
-            out_lines.append(f"{key}={remaining.pop(key)}")
+            out_lines.append(f"{key}={_format_env_value(remaining.pop(key))}")
         else:
             out_lines.append(line)
 
     for key, val in remaining.items():
-        out_lines.append(f"{key}={val}")
+        out_lines.append(f"{key}={_format_env_value(val)}")
 
     _write_text_atomic_0600(path, "\n".join(out_lines) + "\n")
 
