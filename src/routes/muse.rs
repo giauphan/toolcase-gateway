@@ -322,7 +322,8 @@ pub fn dispatch_muse_video_route_with_pool(
             crate::museai::handle_update_video_prompt(client, sub, &request.body)?;
             return Ok(Some(200));
         }
-        if request.method.eq_ignore_ascii_case("get") {
+        if request.method.eq_ignore_ascii_case("get") || request.method.eq_ignore_ascii_case("head")
+        {
             crate::museai::handle_get_video_request(client, sub, request)?;
             return Ok(Some(200));
         }

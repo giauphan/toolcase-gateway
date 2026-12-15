@@ -221,6 +221,102 @@ pub fn execute_stdio_payload(
     Ok(response_line)
 }
 
+fn status_reason_phrase(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        204 => "No Content",
+        206 => "Partial Content",
+        302 => "Found",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        416 => "Range Not Satisfiable",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => "Response",
+    }
+}
+
+fn decode_stdio_response_body(resp_val: &serde_json::Value) -> Result<Vec<u8>, String> {
+    if let Some(b64) = resp_val
+        .get("body_b64")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        use base64::Engine as _;
+        return base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .map_err(|e| format!("Personal module returned invalid body_b64: {e}"));
+    }
+    Ok(match resp_val.get("body") {
+        Some(serde_json::Value::String(s)) => s.as_bytes().to_vec(),
+        Some(v @ (serde_json::Value::Object(_) | serde_json::Value::Array(_))) => {
+            v.to_string().into_bytes()
+        }
+        _ => Vec::new(),
+    })
+}
+
+fn is_forwarded_response_header(lower_name: &str) -> bool {
+    matches!(
+        lower_name,
+        "location"
+            | "content-disposition"
+            | "accept-ranges"
+            | "content-range"
+            | "cache-control"
+            | "allow"
+    )
+}
+
+fn build_forwarded_extra_headers(resp_val: &serde_json::Value) -> String {
+    let mut extra_headers = String::new();
+    let Some(h_map) = resp_val.get("headers").and_then(|h| h.as_object()) else {
+        return extra_headers;
+    };
+    for (k, v) in h_map {
+        if !is_forwarded_response_header(&k.to_ascii_lowercase()) {
+            continue;
+        }
+        if let Some(val) = v.as_str().filter(|s| !s.contains(['\r', '\n'])) {
+            extra_headers.push_str(&format!("{k}: {val}\r\n"));
+        }
+    }
+    extra_headers
+}
+
+fn resolve_response_content_length(
+    resp_val: &serde_json::Value,
+    body_len: usize,
+    is_head: bool,
+) -> u64 {
+    if is_head && body_len == 0 {
+        if let Some(declared) = resp_val
+            .get("headers")
+            .and_then(|h| h.as_object())
+            .and_then(|h| {
+                h.iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                    .and_then(|(_, v)| {
+                        v.as_u64()
+                            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+                    })
+            })
+        {
+            return declared;
+        }
+    }
+    body_len as u64
+}
+
 pub(crate) fn dispatch_stdio(
     client: &mut TcpStream,
     request: &Request,
@@ -271,31 +367,9 @@ pub(crate) fn dispatch_stdio(
         .filter(|s| (100..=599).contains(s))
         .unwrap_or(200) as u16;
 
-    let body_bytes: Vec<u8> = if let Some(b64) = resp_val
-        .get("body_b64")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        use base64::Engine as _;
-        match base64::engine::general_purpose::STANDARD.decode(b64) {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                return write_personal_error(
-                    client,
-                    502,
-                    &format!("Personal module returned invalid body_b64: {e}"),
-                );
-            }
-        }
-    } else {
-        match resp_val.get("body") {
-            Some(serde_json::Value::String(s)) => s.as_bytes().to_vec(),
-            Some(v @ (serde_json::Value::Object(_) | serde_json::Value::Array(_))) => {
-                v.to_string().into_bytes()
-            }
-            _ => Vec::new(),
-        }
+    let body_bytes = match decode_stdio_response_body(&resp_val) {
+        Ok(bytes) => bytes,
+        Err(msg) => return write_personal_error(client, 502, &msg),
     };
 
     let content_type = resp_val
@@ -309,52 +383,16 @@ pub(crate) fn dispatch_stdio(
         .filter(|c| !c.contains(['\r', '\n', '\0']))
         .unwrap_or("application/json");
 
-    let reason = match status {
-        200 => "OK",
-        201 => "Created",
-        204 => "No Content",
-        206 => "Partial Content",
-        302 => "Found",
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        403 => "Forbidden",
-        404 => "Not Found",
-        405 => "Method Not Allowed",
-        409 => "Conflict",
-        429 => "Too Many Requests",
-        500 => "Internal Server Error",
-        502 => "Bad Gateway",
-        503 => "Service Unavailable",
-        504 => "Gateway Timeout",
-        _ => "Response",
-    };
-
-    let mut extra_headers = String::new();
-    if let Some(h_map) = resp_val.get("headers").and_then(|h| h.as_object()) {
-        for (k, v) in h_map {
-            let lower = k.to_ascii_lowercase();
-            if matches!(
-                lower.as_str(),
-                "location"
-                    | "content-disposition"
-                    | "accept-ranges"
-                    | "content-range"
-                    | "cache-control"
-                    | "allow"
-            ) {
-                if let Some(val) = v.as_str().filter(|s| !s.contains(['\r', '\n'])) {
-                    extra_headers.push_str(&format!("{k}: {val}\r\n"));
-                }
-            }
-        }
-    }
+    let reason = status_reason_phrase(status);
+    let extra_headers = build_forwarded_extra_headers(&resp_val);
+    let is_head = request.method.eq_ignore_ascii_case("head");
+    let content_len = resolve_response_content_length(&resp_val, body_bytes.len(), is_head);
 
     let header = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
-        body_bytes.len()
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\n{extra_headers}Content-Length: {content_len}\r\nConnection: close\r\n\r\n"
     );
 
-    if request.method.eq_ignore_ascii_case("head") {
+    if is_head {
         client.write_all(header.as_bytes())?;
     } else {
         let mut response = Vec::with_capacity(header.len() + body_bytes.len());
