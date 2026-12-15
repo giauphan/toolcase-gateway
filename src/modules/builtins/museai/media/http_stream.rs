@@ -90,7 +90,7 @@ pub fn stream_media_file(
     let mut file = File::open(path)?;
     let total_len = file.metadata()?.len();
 
-    if let Some(range_val) = range_header {
+    if let (false, Some(range_val)) = (is_head, range_header) {
         match parse_single_byte_range(range_val, total_len) {
             ByteRangeOutcome::Satisfiable(start, end) => {
                 let content_len = end - start + 1;
@@ -107,10 +107,8 @@ pub fn stream_media_file(
                      Connection: close\r\n\r\n"
                 );
                 client.write_all(header.as_bytes())?;
-                if !is_head {
-                    file.seek(SeekFrom::Start(start))?;
-                    copy_exact_len(&mut file, client, content_len)?;
-                }
+                file.seek(SeekFrom::Start(start))?;
+                copy_exact_len(&mut file, client, content_len)?;
                 return client.flush();
             }
             ByteRangeOutcome::Unsatisfiable => {
