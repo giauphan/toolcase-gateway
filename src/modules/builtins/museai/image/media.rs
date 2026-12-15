@@ -274,7 +274,22 @@ pub fn probe_local_image_info(job_id: &str) -> Option<LocalImageInfo> {
     })
 }
 
+fn jpeg_transcode_lock(job_id: &str) -> &'static std::sync::Mutex<()> {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    use std::sync::{Mutex, OnceLock};
+    const STRIPES: usize = 64;
+    static LOCKS: OnceLock<[Mutex<()>; STRIPES]> = OnceLock::new();
+    let table = LOCKS.get_or_init(|| std::array::from_fn(|_| Mutex::new(())));
+    let mut hasher = DefaultHasher::new();
+    job_id.hash(&mut hasher);
+    let idx = usize::try_from(hasher.finish() % (STRIPES as u64)).unwrap_or(0);
+    &table[idx]
+}
+
 /// Converts a stored non-JPEG image (e.g. Muse `.webp`) to a cached JPEG for Telegram `sendPhoto`.
+/// Uses a 64-stripe per-job singleflight lock so concurrent `tg-bot` `?format=jpg` requests
+/// never spawn duplicate `ffmpeg` processes for the same image.
 pub fn ensure_jpeg_image_variant(job_id: &str) -> io::Result<std::path::PathBuf> {
     if !super::lifecycle::is_valid_job_id(job_id) {
         return Err(io::Error::new(
@@ -293,6 +308,12 @@ pub fn ensure_jpeg_image_variant(job_id: &str) -> io::Result<std::path::PathBuf>
     }
     let dir = media_dir();
     let jpg_path = dir.join(format!("{job_id}.converted.jpg"));
+    if jpg_path.is_file() && fs::metadata(&jpg_path).is_ok_and(|m| m.len() > 0) {
+        return Ok(jpg_path);
+    }
+    let _singleflight = jpeg_transcode_lock(job_id)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if jpg_path.is_file() && fs::metadata(&jpg_path).is_ok_and(|m| m.len() > 0) {
         return Ok(jpg_path);
     }

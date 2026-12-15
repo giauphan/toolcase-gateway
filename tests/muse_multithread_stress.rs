@@ -613,3 +613,177 @@ for line in sys.stdin:
     toolcase_gateway::providers::personal::evict_personal_workers("mt5-large-video");
     let _ = fs::remove_dir_all(temp_dir);
 }
+
+#[test]
+fn mt6_stdio_head_content_length_416_and_concurrent_jpeg_singleflight() {
+    let temp_dir = std::env::temp_dir().join(format!("gw-mt6-head-range-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&temp_dir).unwrap();
+
+    // 1. Personal stdio module returning zero-body HEAD with Content-Length: 52428800 and 416 Range Not Satisfiable
+    let script_path = temp_dir.join("run.sh");
+    fs::write(
+        &script_path,
+        r#"#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if req.get("method", "").upper() == "HEAD":
+        resp = {
+            "status": 200,
+            "headers": {
+                "content-type": "video/mp4",
+                "accept-ranges": "bytes",
+                "content-length": "52428800",
+            },
+            "body_b64": "",
+        }
+    else:
+        resp = {
+            "status": 416,
+            "headers": {
+                "content-type": "video/mp4",
+                "content-range": "bytes */52428800",
+                "accept-ranges": "bytes",
+            },
+            "body_b64": "",
+        }
+    print(json.dumps(resp), flush=True)
+"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let manifest = toolcase_gateway::gateway::modules::PersonalManifest {
+        id: "mt6-media-head".into(),
+        name: "MT6 Media Head".into(),
+        version: "0.2.3".into(),
+        namespace: "/custom/mt6-media-head".into(),
+        entrypoint: script_path.to_string_lossy().into_owned(),
+        protocol: "stdio-stream".into(),
+        capabilities: vec!["video".into(), "persistent_stdio".into()],
+        icon: None,
+        short_name: None,
+        config_schema: None,
+        permissions: Vec::new(),
+        group: None,
+        source: None,
+        tools: None,
+        doc_url: None,
+        doc_content: None,
+        database: None,
+    };
+
+    let store = ConfigStore::new(Config::default(), temp_dir.join("gw.env"));
+    store
+        .module_registry()
+        .write()
+        .unwrap()
+        .register_personal_module(manifest)
+        .unwrap();
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let store_clone = store.clone();
+    let srv = thread::spawn(move || {
+        for _ in 0..2 {
+            if let Ok((client, _)) = listener.accept() {
+                let _ = toolcase_gateway::routes::route_request(client, &store_clone);
+            }
+        }
+    });
+
+    // HEAD probe must report Content-Length: 52428800 with 0 body bytes
+    {
+        let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client
+            .write_all(
+                b"HEAD /custom/mt6-media-head/v1/videos/v1/content HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+        let mut raw = Vec::new();
+        client.read_to_end(&mut raw).unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        assert!(text.starts_with("HTTP/1.1 200 OK"), "got: {text}");
+        assert!(
+            text.to_ascii_lowercase()
+                .contains("content-length: 52428800"),
+            "HEAD lost real Content-Length: {text}"
+        );
+        let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        assert_eq!(raw.len() - split, 0, "HEAD must send 0 body bytes");
+    }
+
+    // OOB Range probe must report 416 Range Not Satisfiable + Content-Range
+    {
+        let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client
+            .write_all(
+                b"GET /custom/mt6-media-head/v1/videos/v1/content HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=99999999-100000000\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+        let mut raw = Vec::new();
+        client.read_to_end(&mut raw).unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        assert!(
+            text.starts_with("HTTP/1.1 416 Range Not Satisfiable"),
+            "got: {text}"
+        );
+        assert!(
+            text.to_ascii_lowercase()
+                .contains("content-range: bytes */52428800"),
+            "missing Content-Range: {text}"
+        );
+    }
+
+    srv.join().unwrap();
+    toolcase_gateway::providers::personal::evict_personal_workers("mt6-media-head");
+
+    // 2. Concurrent ffmpeg JPEG singleflight burst on built-in ensure_jpeg_image_variant
+    if std::process::Command::new("ffmpeg")
+        .arg("-version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        let media_dir = toolcase_gateway::providers::museai::image::media::media_dir();
+        fs::create_dir_all(&media_dir).unwrap();
+        let job_id = format!("sfimg{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+        let png_path = media_dir.join(format!("{job_id}.png"));
+        let tiny_png = [
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H',
+            b'D', b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, b'I', b'D', b'A', b'T', 0x78,
+            0x9C, 0x63, 0xF8, 0xCF, 0xC0, 0xF0, 0x1F, 0x00, 0x05, 0x00, 0x01, 0xFF, 0x89, 0x99,
+            0x3D, 0x1D, 0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+        ];
+        fs::write(&png_path, tiny_png).unwrap();
+
+        let barrier = Arc::new(Barrier::new(8));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let b = Arc::clone(&barrier);
+            let jid = job_id.clone();
+            handles.push(thread::spawn(move || {
+                b.wait();
+                let out =
+                    toolcase_gateway::providers::museai::image::media::ensure_jpeg_image_variant(
+                        &jid,
+                    )
+                    .unwrap();
+                let jpg = fs::read(&out).unwrap();
+                assert!(jpg.len() > 16);
+                assert_eq!(&jpg[..3], &[0xFF, 0xD8, 0xFF]);
+                jpg.len()
+            }));
+        }
+        let sizes: Vec<usize> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert!(sizes.windows(2).all(|w| w[0] == w[1]));
+        let _ = fs::remove_file(&png_path);
+        let _ = fs::remove_file(media_dir.join(format!("{job_id}.converted.jpg")));
+    }
+
+    let _ = fs::remove_dir_all(temp_dir);
+}
