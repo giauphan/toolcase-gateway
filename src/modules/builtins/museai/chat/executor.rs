@@ -3,7 +3,8 @@ use super::media_sync::{
 };
 use super::{
     build_muse_chat_request_with_items, debug_log, explicit_video_refusal,
-    extract_attachment_items, MuseChatStream,
+    extract_attachment_items, is_content_policy_refusal, is_muse_quota_or_rate_limit_text,
+    summarize_muse_assistant_reason, MuseChatStream,
 };
 use crate::config::Config;
 use crate::providers::museai::media::ArtifactWait;
@@ -106,6 +107,12 @@ fn drive_chat_stream(
                             format!("Muse chat stream authentication failed (HTTP {status}): cookie or session token expired"),
                         ));
                     }
+                    if status == 429 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            "Muse chat returned HTTP 429 (account rate limit or quota exceeded)",
+                        ));
+                    }
                     return Err(io::Error::other(format!(
                         "Muse chat returned HTTP {status}"
                     )));
@@ -178,6 +185,64 @@ pub(super) fn attach_scoped_approval_handler(
             }
         }));
     }
+}
+
+fn verify_media_artifact_or_failover_error(
+    artifact_wait: ArtifactWait,
+    video_url: Option<&str>,
+    image_url: Option<&str>,
+    full_assistant_text: &str,
+    is_pooled_account: bool,
+) -> io::Result<()> {
+    let (missing, kind_label, cap_refusal) = match artifact_wait {
+        ArtifactWait::Video => (
+            video_url.is_none(),
+            "video",
+            explicit_video_refusal(full_assistant_text),
+        ),
+        ArtifactWait::Image => (
+            image_url.is_none(),
+            "image",
+            crate::providers::museai::image::explicit_image_refusal(full_assistant_text),
+        ),
+        ArtifactWait::None => return Ok(()),
+    };
+    if !missing {
+        return Ok(());
+    }
+
+    let reason = summarize_muse_assistant_reason(full_assistant_text);
+    if is_muse_quota_or_rate_limit_text(full_assistant_text) {
+        let detail = if reason.is_empty() {
+            format!("Muse account quota or rate limit reached during {kind_label} generation")
+        } else {
+            format!(
+                "Muse account quota or rate limit reached during {kind_label} generation: {reason}"
+            )
+        };
+        return Err(io::Error::new(io::ErrorKind::WouldBlock, detail));
+    }
+
+    // When running inside `MuseAccountPool`, an account that finishes a video/image turn without
+    // producing an artifact (silent Muse video tool quota drop, VM capability limit, or silent
+    // CVM failure — excluding prompt safety/content-policy refusals) must return a retryable error
+    // so the pool cools down this account and rotates the scene/job to the next healthy account.
+    if is_pooled_account && !is_content_policy_refusal(full_assistant_text) {
+        let detail = if cap_refusal && !reason.is_empty() {
+            format!("Muse {kind_label} generation unavailable on this account: {reason}")
+        } else if !reason.is_empty() {
+            format!(
+                "Muse {kind_label} generation completed without a supported public HTTPS artifact ({reason})"
+            )
+        } else {
+            format!(
+                "Muse {kind_label} generation completed without a supported public HTTPS artifact"
+            )
+        };
+        return Err(io::Error::new(io::ErrorKind::Unsupported, detail));
+    }
+
+    Ok(())
 }
 
 pub(super) fn execute_museai_chat_attempt(
@@ -283,9 +348,12 @@ pub(super) fn execute_museai_chat_attempt(
         (!extracted.is_empty()).then_some(extracted)
     };
 
+    let hit_quota = is_muse_quota_or_rate_limit_text(&full_assistant_text);
     match artifact_wait {
         ArtifactWait::Video
-            if video_url.is_none() && !explicit_video_refusal(&full_assistant_text) =>
+            if video_url.is_none()
+                && !hit_quota
+                && !explicit_video_refusal(&full_assistant_text) =>
         {
             if let Some(artifact) = await_media_artifact(
                 &mut socket,
@@ -299,6 +367,7 @@ pub(super) fn execute_museai_chat_attempt(
         }
         ArtifactWait::Image
             if image_url.is_none()
+                && !hit_quota
                 && !crate::providers::museai::image::explicit_image_refusal(
                     &full_assistant_text,
                 ) =>
@@ -355,6 +424,14 @@ pub(super) fn execute_museai_chat_attempt(
             account_id,
         },
     );
+
+    verify_media_artifact_or_failover_error(
+        artifact_wait,
+        video_url.as_deref(),
+        image_url.as_deref(),
+        &full_assistant_text,
+        account_id.is_some(),
+    )?;
 
     if let Some(url) = &video_url {
         if !full_assistant_text.contains(url.as_str()) {

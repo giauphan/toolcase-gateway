@@ -2,6 +2,7 @@ mod bootstrap;
 
 pub use bootstrap::{
     bootstrap_museai_config, bootstrap_museai_config_cached, bootstrap_museai_config_for_lease,
+    bootstrap_museai_config_with_options,
 };
 
 use crate::config::Config;
@@ -70,6 +71,18 @@ pub fn is_allowed_muse_ws_authority(authority_path: &str) -> bool {
     host == "metaaivm.com" || host.ends_with(".metaaivm.com")
 }
 
+pub(crate) fn is_valid_vm_id(id: &str) -> bool {
+    let trimmed = id.trim();
+    !trimmed.is_empty() && trimmed != "." && trimmed != "vm-438"
+}
+
+/// Unendorsed CVM `delegation.*` notary tokens require browser IndexedDB ECDSA signing
+/// (`.endorse(token, "/v1/noise")`) and are rejected with HTTP 403 if forwarded raw.
+pub(crate) fn is_usable_ws_notary_token(token: &str) -> bool {
+    let trimmed = token.trim();
+    !trimmed.is_empty() && !trimmed.starts_with("delegation.")
+}
+
 pub fn build_museai_ws_url(config: &Config, request_id: &str) -> io::Result<String> {
     let configured = config.museai_ws_url.as_str();
 
@@ -113,13 +126,12 @@ pub fn build_museai_ws_url(config: &Config, request_id: &str) -> io::Result<Stri
         url.push_str("/v1/noise");
     }
 
-    let vm_id = if let Some(v) = parsed_query.get("vm_id") {
-        v.to_string()
-    } else if !config.museai_vm_id.is_empty()
-        && config.museai_vm_id != "."
-        && config.museai_vm_id != "vm-438"
-    {
-        config.museai_vm_id.as_str().to_string()
+    // Explicit or freshly bootstrapped Config fields always take precedence over
+    // stale captured query parameters embedded inside `museai_ws_url`.
+    let vm_id = if is_valid_vm_id(&config.museai_vm_id) {
+        config.museai_vm_id.trim().to_string()
+    } else if let Some(v) = parsed_query.get("vm_id").filter(|v| is_valid_vm_id(v)) {
+        v.trim().to_string()
     } else if shared {
         base_url
             .split("://")
@@ -133,10 +145,15 @@ pub fn build_museai_ws_url(config: &Config, request_id: &str) -> io::Result<Stri
         ".".to_string()
     };
 
-    let auth_token = if let Some(v) = parsed_query.get("auth_token") {
-        v.to_string()
+    let auth_token = if !config.museai_access_token.trim().is_empty() {
+        config.museai_access_token.trim().to_string()
+    } else if let Some(v) = parsed_query
+        .get("auth_token")
+        .or_else(|| parsed_query.get("access_token"))
+    {
+        v.trim().to_string()
     } else {
-        config.museai_access_token.clone()
+        String::new()
     };
     if auth_token.is_empty() {
         return Err(io::Error::new(
@@ -145,10 +162,15 @@ pub fn build_museai_ws_url(config: &Config, request_id: &str) -> io::Result<Stri
         ));
     }
 
-    let notary_token = if let Some(v) = parsed_query.get("notary_token") {
-        v.to_string()
+    let notary_token = if is_usable_ws_notary_token(&config.museai_notary_token) {
+        config.museai_notary_token.trim().to_string()
+    } else if let Some(v) = parsed_query
+        .get("notary_token")
+        .filter(|v| is_usable_ws_notary_token(v))
+    {
+        v.trim().to_string()
     } else {
-        config.museai_notary_token.clone()
+        String::new()
     };
 
     let app_id = parsed_query
@@ -165,10 +187,6 @@ pub fn build_museai_ws_url(config: &Config, request_id: &str) -> io::Result<Stri
     append_query_component(&mut url, "request_id", request_id);
 
     Ok(url)
-}
-
-fn is_valid_vm_id(id: &str) -> bool {
-    !id.is_empty() && id != "." && id != "vm-438"
 }
 
 fn has_valid_session_vm_id(session: &serde_json::Value) -> bool {
@@ -257,47 +275,64 @@ pub fn apply_muse_session_metadata(config: &mut Config, session: &serde_json::Va
                 .or_else(|| vms.first())
         });
 
-    if config.museai_vm_id.is_empty()
-        || config.museai_vm_id == "."
-        || config.museai_vm_id == "vm-438"
-    {
-        config.museai_vm_id = session
-            .get("vm_id")
-            .and_then(|value| value.as_str())
-            .or_else(|| {
-                selected_vm.and_then(|vm| {
-                    vm.get("vm_id")
-                        .or_else(|| vm.get("id"))
-                        .and_then(|value| value.as_str())
-                })
+    let resolved_vm_id = session
+        .get("vm_id")
+        .and_then(|value| value.as_str())
+        .filter(|id| is_valid_vm_id(id))
+        .or_else(|| {
+            selected_vm.and_then(|vm| {
+                vm.get("vm_id")
+                    .or_else(|| vm.get("id"))
+                    .and_then(|value| value.as_str())
+                    .filter(|id| is_valid_vm_id(id))
             })
-            .unwrap_or_default()
-            .to_owned();
+        });
+    if let Some(vm_id) = resolved_vm_id {
+        config.museai_vm_id = vm_id.trim().to_owned();
     }
-    if config.museai_ws_url.is_empty() {
-        config.museai_ws_url = session
-            .get("endpoint_url")
-            .and_then(|value| value.as_str())
-            .or_else(|| {
-                selected_vm.and_then(|vm| vm.get("endpoint_url").and_then(|value| value.as_str()))
-            })
-            .unwrap_or_default()
-            .to_owned();
+
+    let resolved_ws_url = session
+        .get("endpoint_url")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .or_else(|| {
+            selected_vm
+                .and_then(|vm| vm.get("endpoint_url").and_then(|value| value.as_str()))
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+        });
+    if let Some(ws_url) = resolved_ws_url {
+        let trusted = ws_url.split_once("://").is_some_and(|(scheme, rest)| {
+            scheme.eq_ignore_ascii_case("wss") && is_allowed_muse_ws_authority(rest)
+        });
+        if config.museai_ws_url.is_empty() || trusted {
+            config.museai_ws_url = ws_url.to_owned();
+        }
     }
+
     if config.museai_access_token.is_empty() {
         config.museai_access_token = session
             .get("auth_token")
             .or_else(|| session.get("access_token"))
             .and_then(|value| value.as_str())
+            .map(str::trim)
             .unwrap_or_default()
             .to_owned();
     }
+
+    if !is_usable_ws_notary_token(&config.museai_notary_token) {
+        config.museai_notary_token.clear();
+    }
     if config.museai_notary_token.is_empty() {
-        config.museai_notary_token = session
+        if let Some(notary) = session
             .get("notary_token")
             .or_else(|| selected_vm.and_then(|vm| vm.get("notary_token")))
             .and_then(|value| value.as_str())
-            .unwrap_or_default()
-            .to_owned();
+            .map(str::trim)
+            .filter(|n| is_usable_ws_notary_token(n))
+        {
+            config.museai_notary_token = notary.to_owned();
+        }
     }
 }

@@ -11,7 +11,9 @@ pub use executor::request_museai_chat_completion;
 pub use media_sync::{MUSE_POST_COMPLETION_IMAGE_WAIT_SECS, MUSE_POST_COMPLETION_WAIT_SECS};
 pub use parser::{
     explicit_video_refusal, extract_video_url_from_stream, find_image_url_in_json,
-    find_video_url_in_json, parse_assistant_content_from_json,
+    find_video_url_in_json, is_content_policy_refusal, is_muse_quota_or_rate_limit_json,
+    is_muse_quota_or_rate_limit_text, parse_assistant_content_from_json,
+    summarize_muse_assistant_reason,
 };
 pub use pool_dispatch::request_museai_chat_completion_with_pool;
 pub use prompt::{

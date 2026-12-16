@@ -376,3 +376,20 @@ fn test_confidential_vm_message_three_payload() {
     // Ensure rv_key isn't all zeros
     assert_ne!(&payload[token_end + 2..], &[0u8; 32]);
 }
+
+#[test]
+fn test_museai_ws_url_prioritizes_refreshed_config_over_stale_query_and_strips_delegation_notary() {
+    let mut config = test_config();
+    config.museai_ws_url =
+        "wss://hatch.metaaivm.com/v1/noise?vm_id=stale-vm&auth_token=expired-tok&notary_token=delegation.unendorsed_blob"
+            .into();
+    config.museai_vm_id = "fresh-vm-99".into();
+    config.museai_access_token = "fresh-auth-99".into();
+    config.museai_notary_token = "delegation.unendorsed_blob".into();
+
+    let url = toolcase_gateway::museai::build_museai_ws_url(&config, "req-99").unwrap();
+    assert_eq!(
+        url,
+        "wss://hatch.metaaivm.com/v1/noise?vm_id=fresh-vm-99&auth_token=fresh-auth-99&app_id=hatch-web&request_id=req-99"
+    );
+}

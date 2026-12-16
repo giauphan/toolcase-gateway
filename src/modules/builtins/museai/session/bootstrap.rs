@@ -1,6 +1,15 @@
-use super::{apply_muse_session_metadata, debug_log, validate_muse_session_readiness};
+use super::{
+    apply_muse_session_metadata, debug_log, is_usable_ws_notary_token, is_valid_vm_id,
+    validate_muse_session_readiness,
+};
 use crate::config::Config;
 use std::io;
+
+enum AuthCheckOutcome {
+    Token(String),
+    Unauthorized,
+    Unavailable,
+}
 
 fn extract_subdomain_vm(url: &str) -> String {
     if url.contains("metaaivm.com") && !url.contains("hatch.metaaivm.com") {
@@ -35,7 +44,7 @@ fn proxy_opt(config: &Config) -> Option<&str> {
 }
 
 fn wake_vm_if_needed(base_url: &str, active_vm_id: &str, cookie: &str, proxy_url: Option<&str>) {
-    if active_vm_id.is_empty() || active_vm_id == "." || active_vm_id == "vm-438" {
+    if !is_valid_vm_id(active_vm_id) {
         return;
     }
     let wake_body = serde_json::json!({
@@ -56,8 +65,8 @@ fn wake_vm_if_needed(base_url: &str, active_vm_id: &str, cookie: &str, proxy_url
         .header("Accept", "application/json")
         .header("Origin", base_url)
         .header("Referer", &format!("{base_url}/"))
-        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/153.0.0.0 Safari/537.36")
-        .header("sec-ch-ua", r#""Brave";v="153", "Not_A Brand";v="8", "Chromium";v="153""#)
+        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36")
+        .header("sec-ch-ua", r#""Chromium";v="154", "Brave";v="154", "Not A(Brand";v="99""#)
         .header("sec-ch-ua-mobile", "?0")
         .header("sec-ch-ua-platform", r#""Windows""#)
         .header("sec-fetch-dest", "empty")
@@ -97,13 +106,18 @@ fn wake_vm_if_needed(base_url: &str, active_vm_id: &str, cookie: &str, proxy_url
     }
 }
 
-fn fetch_auth_check_token(base_url: &str, cookie: &str, proxy_url: Option<&str>) -> Option<String> {
-    let agent = crate::providers::museai::transport::ureq_agent_for_proxy_with_timeout(
+fn fetch_auth_check_token(
+    base_url: &str,
+    cookie: &str,
+    proxy_url: Option<&str>,
+) -> AuthCheckOutcome {
+    let Ok(agent) = crate::providers::museai::transport::ureq_agent_for_proxy_with_timeout(
         base_url,
         proxy_url,
         std::time::Duration::from_secs(10),
-    )
-    .ok()?;
+    ) else {
+        return AuthCheckOutcome::Unavailable;
+    };
     let mut auth_request = agent
         .post(&format!("{base_url}/api/auth/check"))
         .header("Accept", "application/json")
@@ -124,14 +138,30 @@ fn fetch_auth_check_token(base_url: &str, cookie: &str, proxy_url: Option<&str>)
     }
     match auth_request.send_empty() {
         Ok(response) => {
-            let auth = response.into_body().read_json::<serde_json::Value>().ok()?;
-            auth.get("access_token")
+            let status = response.status().as_u16();
+            if status == 401 || status == 403 {
+                return AuthCheckOutcome::Unauthorized;
+            }
+            let Ok(auth) = response.into_body().read_json::<serde_json::Value>() else {
+                return AuthCheckOutcome::Unavailable;
+            };
+            if let Some(tok) = auth
+                .get("access_token")
                 .and_then(|value| value.as_str())
-                .map(str::to_owned)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return AuthCheckOutcome::Token(tok.to_owned());
+            }
+            if auth.get("ok") == Some(&serde_json::Value::Bool(false)) {
+                return AuthCheckOutcome::Unauthorized;
+            }
+            AuthCheckOutcome::Unavailable
         }
+        Err(ureq::Error::StatusCode(401 | 403)) => AuthCheckOutcome::Unauthorized,
         Err(error) => {
             debug_log(&format!("Note: POST /api/auth/check failed: {error}"));
-            None
+            AuthCheckOutcome::Unavailable
         }
     }
 }
@@ -142,6 +172,7 @@ fn fetch_hatch_token(
     proxy_url: Option<&str>,
     body: serde_json::Value,
     bootstrapped: &mut Config,
+    overwrite_token: bool,
 ) {
     let Ok(agent) = crate::providers::museai::transport::ureq_agent_for_proxy_with_timeout(
         base_url,
@@ -156,8 +187,8 @@ fn fetch_hatch_token(
         .header("Accept", "application/json")
         .header("Origin", base_url)
         .header("Referer", &format!("{base_url}/"))
-        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/153.0.0.0 Safari/537.36")
-        .header("sec-ch-ua", r#""Brave";v="153", "Not_A Brand";v="8", "Chromium";v="153""#)
+        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36")
+        .header("sec-ch-ua", r#""Chromium";v="154", "Brave";v="154", "Not A(Brand";v="99""#)
         .header("sec-ch-ua-mobile", "?0")
         .header("sec-ch-ua-platform", r#""Windows""#)
         .header("sec-fetch-dest", "empty")
@@ -171,13 +202,24 @@ fn fetch_hatch_token(
     match request.send_json(body) {
         Ok(response) => {
             if let Ok(session) = response.into_body().read_json::<serde_json::Value>() {
-                if bootstrapped.museai_access_token.is_empty() {
-                    if let Some(token) = session.get("token").and_then(|v| v.as_str()) {
+                if overwrite_token || bootstrapped.museai_access_token.is_empty() {
+                    if let Some(token) = session
+                        .get("token")
+                        .or_else(|| session.get("access_token"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
                         bootstrapped.museai_access_token = token.to_owned();
                     }
                 }
-                if bootstrapped.museai_notary_token.is_empty() {
-                    if let Some(notary) = session.get("notary_token").and_then(|v| v.as_str()) {
+                if overwrite_token || bootstrapped.museai_notary_token.is_empty() {
+                    if let Some(notary) = session
+                        .get("notary_token")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|n| is_usable_ws_notary_token(n))
+                    {
                         bootstrapped.museai_notary_token = notary.to_owned();
                     }
                 }
@@ -203,10 +245,7 @@ fn can_fallback_on_retryable_session_unavailable(
     if !is_retryable_unavailable {
         return false;
     }
-    let has_valid_vm = !bootstrapped.museai_vm_id.is_empty()
-        && bootstrapped.museai_vm_id != "."
-        && bootstrapped.museai_vm_id != "vm-438";
-    has_valid_vm
+    is_valid_vm_id(&bootstrapped.museai_vm_id)
         && !bootstrapped.museai_ws_url.trim().is_empty()
         && !bootstrapped.museai_access_token.trim().is_empty()
 }
@@ -288,6 +327,13 @@ fn fetch_session_metadata(
 }
 
 pub fn bootstrap_museai_config(config: &Config) -> io::Result<Config> {
+    bootstrap_museai_config_with_options(config, false)
+}
+
+pub fn bootstrap_museai_config_with_options(
+    config: &Config,
+    force_refresh: bool,
+) -> io::Result<Config> {
     use crate::providers::museai::chat::proxy_routing::{
         configured_static_proxy_urls, expand_failover_attempts, is_proxy_transport_error,
         mark_proxy_cooldown, order_proxies_round_robin, parse_proxy_list, sanitize_proxy_for_log,
@@ -300,11 +346,9 @@ pub fn bootstrap_museai_config(config: &Config) -> io::Result<Config> {
         }
     }
     let attempts = expand_failover_attempts(candidates);
-    if attempts.is_empty() {
-        return bootstrap_museai_config_single(config);
-    }
-    if attempts.len() == 1 && attempts[0] == config.museai_proxy_url.trim() {
-        return bootstrap_museai_config_single(config);
+    if attempts.is_empty() || (attempts.len() == 1 && attempts[0] == config.museai_proxy_url.trim())
+    {
+        return bootstrap_museai_config_single(config, force_refresh);
     }
 
     let total = attempts.len();
@@ -312,7 +356,7 @@ pub fn bootstrap_museai_config(config: &Config) -> io::Result<Config> {
     for (idx, candidate) in attempts.iter().enumerate() {
         let mut attempt_cfg = config.clone();
         attempt_cfg.museai_proxy_url = candidate.clone();
-        match bootstrap_museai_config_single(&attempt_cfg) {
+        match bootstrap_museai_config_single(&attempt_cfg, force_refresh) {
             Ok(bootstrapped) => return Ok(bootstrapped),
             Err(err) if is_proxy_transport_error(&err) => {
                 mark_proxy_cooldown(candidate);
@@ -333,7 +377,25 @@ pub fn bootstrap_museai_config(config: &Config) -> io::Result<Config> {
     }))
 }
 
-fn bootstrap_museai_config_single(config: &Config) -> io::Result<Config> {
+fn build_hatch_token_body(vm_address: &str, vm_id: &str, force_refresh: bool) -> serde_json::Value {
+    let mut body = serde_json::Map::new();
+    body.insert(
+        "vmAddress".to_string(),
+        serde_json::Value::String(vm_address.to_string()),
+    );
+    if !vm_id.is_empty() {
+        body.insert(
+            "vmName".to_string(),
+            serde_json::Value::String(vm_id.to_string()),
+        );
+    }
+    if force_refresh {
+        body.insert("force_refresh".to_string(), serde_json::Value::Bool(true));
+    }
+    serde_json::Value::Object(body)
+}
+
+fn bootstrap_museai_config_single(config: &Config, force_refresh: bool) -> io::Result<Config> {
     let base_url = if config.museai_base_url.is_empty() {
         "https://muse.ai"
     } else {
@@ -353,45 +415,78 @@ fn bootstrap_museai_config_single(config: &Config) -> io::Result<Config> {
         extract_subdomain_vm(&config.museai_ws_url)
     };
 
-    let active_vm_id = if !config.museai_vm_id.is_empty()
-        && config.museai_vm_id != "."
-        && config.museai_vm_id != "vm-438"
-    {
-        config.museai_vm_id.clone()
+    let active_vm_id = if is_valid_vm_id(&config.museai_vm_id) {
+        config.museai_vm_id.trim().to_string()
     } else {
         shared_vm
     };
 
-    let mut body = serde_json::Map::new();
-    body.insert(
-        "vmAddress".to_string(),
-        serde_json::Value::String(vm_address),
-    );
+    // Sanitized HAR fast-path: browser HAR exports without `Cookie` headers still carry a
+    // valid short-lived `access_token` + `vm_id`. Skip cookie-authenticated REST endpoints
+    // until that token expires, then surface an actionable cookie-missing diagnostic.
+    let has_cookie = !config.museai_cookie.trim().is_empty();
+    let has_direct_token_and_vm =
+        !config.museai_access_token.trim().is_empty() && is_valid_vm_id(&active_vm_id);
+    if !has_cookie && has_direct_token_and_vm {
+        if force_refresh {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Muse.ai access_token expired and cannot be auto-refreshed because session cookie is missing (HAR was exported sanitized without cookies). Please export HAR 'with sensitive data' or configure cookie.",
+            ));
+        }
+        let mut ready = config.clone();
+        ready.museai_vm_id = active_vm_id;
+        if ready.museai_ws_url.trim().is_empty() {
+            ready.museai_ws_url = "wss://hatch.metaaivm.com/v1/noise".to_string();
+        }
+        if !is_usable_ws_notary_token(&ready.museai_notary_token) {
+            ready.museai_notary_token.clear();
+        }
+        return Ok(ready);
+    }
 
     if !active_vm_id.is_empty() {
-        body.insert(
-            "vmName".to_string(),
-            serde_json::Value::String(active_vm_id.clone()),
-        );
         wake_vm_if_needed(base_url, &active_vm_id, &config.museai_cookie, proxy_url);
     }
 
     let mut bootstrapped = config.clone();
-    if let Some(token) = fetch_auth_check_token(base_url, &config.museai_cookie, proxy_url) {
-        bootstrapped.museai_access_token = token;
+    if force_refresh || !is_usable_ws_notary_token(&bootstrapped.museai_notary_token) {
+        bootstrapped.museai_notary_token.clear();
     }
+    let prior_access_token = std::mem::take(&mut bootstrapped.museai_access_token);
 
-    if bootstrapped.museai_access_token.is_empty() || bootstrapped.museai_notary_token.is_empty() {
+    let auth_rejected = match fetch_auth_check_token(base_url, &config.museai_cookie, proxy_url) {
+        AuthCheckOutcome::Token(token) => {
+            bootstrapped.museai_access_token = token;
+            false
+        }
+        AuthCheckOutcome::Unauthorized => true,
+        AuthCheckOutcome::Unavailable => false,
+    };
+
+    if force_refresh
+        || bootstrapped.museai_access_token.is_empty()
+        || bootstrapped.museai_notary_token.is_empty()
+    {
+        let body = build_hatch_token_body(&vm_address, &active_vm_id, force_refresh);
         fetch_hatch_token(
             base_url,
             &config.museai_cookie,
             proxy_url,
-            serde_json::Value::Object(body),
+            body,
             &mut bootstrapped,
+            force_refresh,
         );
     }
 
     let session = fetch_session_metadata(base_url, &config.museai_cookie, proxy_url)?;
+    if !force_refresh
+        && !auth_rejected
+        && bootstrapped.museai_access_token.is_empty()
+        && !prior_access_token.trim().is_empty()
+    {
+        bootstrapped.museai_access_token = prior_access_token.clone();
+    }
     if let Err(err) = validate_muse_session_readiness(&session) {
         if can_fallback_on_retryable_session_unavailable(&session, &bootstrapped) {
             debug_log(
@@ -402,6 +497,25 @@ fn bootstrap_museai_config_single(config: &Config) -> io::Result<Config> {
         }
     }
     apply_muse_session_metadata(&mut bootstrapped, &session);
+
+    // If `/api/session` revealed a migrated/different VM ID and we are forcing a refresh
+    // (or still lack a token), mint a VM-scoped hatch token bound to the newly resolved VM.
+    if is_valid_vm_id(&bootstrapped.museai_vm_id)
+        && bootstrapped.museai_vm_id != active_vm_id
+        && (force_refresh || bootstrapped.museai_access_token.is_empty())
+    {
+        let refreshed_addr = build_vm_address(&bootstrapped);
+        let body = build_hatch_token_body(&refreshed_addr, &bootstrapped.museai_vm_id, true);
+        fetch_hatch_token(
+            base_url,
+            &config.museai_cookie,
+            proxy_url,
+            body,
+            &mut bootstrapped,
+            true,
+        );
+    }
+
     if session.get("vm_state").and_then(|v| v.as_str()) != Some("RUNNING")
         && !bootstrapped.museai_vm_id.is_empty()
     {
@@ -473,7 +587,7 @@ fn bootstrap_museai_config_with_generation(
     force_refresh: bool,
 ) -> io::Result<(Config, bool)> {
     let Some((p, acc_id)) = pool.zip(account_id) else {
-        let bootstrapped = bootstrap_museai_config(config)?;
+        let bootstrapped = bootstrap_museai_config_with_options(config, force_refresh)?;
         return Ok((bootstrapped, false));
     };
 
@@ -499,7 +613,7 @@ fn bootstrap_museai_config_with_generation(
         }
     }
 
-    let bootstrapped = bootstrap_museai_config(config)?;
+    let bootstrapped = bootstrap_museai_config_with_options(config, force_refresh)?;
     p.update_session_cache_for_generation(acc_id, session_generation, &bootstrapped);
     Ok((bootstrapped, false))
 }

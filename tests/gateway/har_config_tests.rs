@@ -410,3 +410,74 @@ fn test_museai_wait_intent_contracts() {
         "video generation endpoint must request artifact wait"
     );
 }
+
+#[test]
+fn har_handler_sanitized_new_vm_clears_stale_previous_account_cookie_and_enables_token_only_bootstrap(
+) {
+    let dir = test_har_dir("sanitized_vm_switch");
+    let env_path = dir.join(".env");
+    std::fs::write(
+        &env_path,
+        "GW_MUSEAI_VM_ID=old-account-a-vm\nGW_MUSEAI_COOKIE=\"hatch_sess=expired-account-a-cookie\"\n",
+    )
+    .unwrap();
+
+    let mut current = test_config();
+    current.museai_base_url = "http://127.0.0.1:1".into();
+    current.museai_vm_id = "old-account-a-vm".into();
+    current.museai_ws_url = "wss://old-account-a-vm.metaaivm.com/".into();
+    current.museai_cookie = "hatch_sess=expired-account-a-cookie".into();
+    let store = toolcase_gateway::config::ConfigStore::new(current, env_path.clone());
+
+    let sanitized_har = serde_json::json!({
+        "log": {
+            "entries": [
+                {
+                    "request": { "url": "https://muse.ai/api/auth/check", "headers": [] },
+                    "response": { "content": { "text": "{\"ok\":true,\"access_token\":\"ABRA_NEW_ACCOUNT_B_TOK\"}" } }
+                },
+                {
+                    "request": { "url": "https://muse.ai/api/session?vm_state=live", "headers": [] },
+                    "response": { "content": { "text": "{\"status\":\"assigned\",\"vm_id\":\"5519984b-6b65-4014-8929-86b54a86f23c\",\"endpoint_url\":\"wss://5519984b-6b65-4014-8929-86b54a86f23c.metaaivm.com/\"}" } }
+                }
+            ]
+        }
+    });
+
+    let (status, body) = har_handler_response(&sanitized_har.to_string(), &store);
+    assert_eq!(status, 200, "body: {body}");
+    let report: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert!(
+        report["warning"]
+            .as_str()
+            .is_some_and(|w| w.contains("sanitized HAR")),
+        "must warn about sanitized HAR: {body}"
+    );
+    assert!(
+        !report["kept"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|k| k == "cookie"),
+        "stale Account A cookie must not be kept when switching to Account B VM"
+    );
+
+    let snap = store.snapshot();
+    assert!(snap.museai_cookie.is_empty());
+    assert_eq!(snap.museai_vm_id, "5519984b-6b65-4014-8929-86b54a86f23c");
+    assert_eq!(snap.museai_access_token, "ABRA_NEW_ACCOUNT_B_TOK");
+
+    let persisted_env = std::fs::read_to_string(&env_path).unwrap();
+    assert!(
+        !persisted_env.contains("expired-account-a-cookie"),
+        "stale cookie must be removed from .env: {persisted_env}"
+    );
+
+    // Token-only fast-path must bootstrap cleanly without calling cookie REST endpoints.
+    let mut check_cfg = (*snap).clone();
+    check_cfg.museai_base_url = "http://127.0.0.1:1".into();
+    let bootstrapped = toolcase_gateway::museai::bootstrap_museai_config(&check_cfg)
+        .expect("token-only bootstrap must succeed");
+    assert_eq!(bootstrapped.museai_access_token, "ABRA_NEW_ACCOUNT_B_TOK");
+    let _ = std::fs::remove_dir_all(&dir);
+}

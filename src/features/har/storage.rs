@@ -35,6 +35,14 @@ fn format_env_assignment(key: &str, raw_value: &str) -> String {
 }
 
 pub fn persist_muse_env(path: &Path, fields: &[(&str, &str)]) -> io::Result<()> {
+    persist_muse_env_with_removed(path, fields, &[])
+}
+
+pub fn persist_muse_env_with_removed(
+    path: &Path,
+    fields: &[(&str, &str)],
+    removed_keys: &[&str],
+) -> io::Result<()> {
     const MANAGED: [&str; 6] = [
         "GW_MUSEAI_WS_URL",
         "GW_MUSEAI_BASE_URL",
@@ -50,7 +58,7 @@ pub fn persist_muse_env(path: &Path, fields: &[(&str, &str)]) -> io::Result<()> 
         .map(|(k, v)| (*k, *v))
         .collect();
 
-    if managed.is_empty() {
+    if managed.is_empty() && removed_keys.is_empty() {
         return Ok(());
     }
 
@@ -67,6 +75,9 @@ pub fn persist_muse_env(path: &Path, fields: &[(&str, &str)]) -> io::Result<()> 
     let mut kept: Vec<String> = Vec::with_capacity(lines.len());
     for line in lines {
         if let Some(bare) = parse_env_line_key(&line).filter(|k| MANAGED.contains(k)) {
+            if removed_keys.contains(&bare) {
+                continue;
+            }
             if !managed.contains_key(bare) {
                 kept_in_place.insert(bare.to_string());
                 kept.push(line);
@@ -88,7 +99,7 @@ pub fn persist_muse_env(path: &Path, fields: &[(&str, &str)]) -> io::Result<()> 
     if !content.is_empty() && !content.ends_with('\n') {
         content.push('\n');
     }
-    if content.is_empty() {
+    if content.is_empty() && !path.exists() {
         return Ok(());
     }
 

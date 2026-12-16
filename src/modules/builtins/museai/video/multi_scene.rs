@@ -80,8 +80,7 @@ fn acquire_multiscene_permit(parent_job_id: &str) -> MultiScenePermit<'static> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     loop {
-        let limit = effective_multiscene_concurrency_limit();
-        if *guard < limit {
+        if *guard < effective_multiscene_concurrency_limit() {
             *guard += 1;
             return MultiScenePermit { gate };
         }
@@ -139,20 +138,14 @@ pub(crate) fn try_cache_remote_clip(raw_url: &str, clip_job_id: &str, config: &C
         ArtifactWait::Video,
     )
     .is_ok();
-    let proxy = if static_proxy_ok && !media_cfg.museai_proxy_url.trim().is_empty() {
-        Some(media_cfg.museai_proxy_url.as_str())
-    } else {
-        None
-    };
+    let proxy = (static_proxy_ok && !media_cfg.museai_proxy_url.trim().is_empty())
+        .then_some(media_cfg.museai_proxy_url.as_str());
     let bytes = if proxy.is_some() && media_direct_bypass_enabled() {
         download_clip_with_proxy(raw_url, None).or_else(|| download_clip_with_proxy(raw_url, proxy))
     } else {
         download_clip_with_proxy(raw_url, proxy)
     };
-    let Some(bytes) = bytes else {
-        return false;
-    };
-    super::media::save_video_media(clip_job_id, &bytes).is_ok()
+    bytes.is_some_and(|b| super::media::save_video_media(clip_job_id, &b).is_ok())
 }
 
 fn build_clip_attachments(
@@ -373,14 +366,10 @@ fn persist_completed_parent_job(
     }
 
     if let Err(e) = super::super::lifecycle::save_video_job(&record) {
-        crate::runtime::logger::log_message(
-            "ERROR",
-            "museai_video",
-            &format!(
-                "Failed to persist multi-scene video job {}: {e}",
-                req.allocated_job_id
-            ),
-        );
+        log_warn(&format!(
+            "Failed to persist multi-scene job {}: {e}",
+            req.allocated_job_id
+        ));
     }
 
     let mut out = serde_json::json!({
@@ -407,13 +396,11 @@ fn persist_completed_parent_job(
 
 fn parse_clip_completion(
     completion: &str,
-    scene_index: usize,
-    total_scenes: usize,
 ) -> Result<(String, Option<String>), (io::ErrorKind, String)> {
     let completion_json: serde_json::Value = serde_json::from_str(completion).map_err(|e| {
         (
             io::ErrorKind::InvalidData,
-            format!("Scene {scene_index}/{total_scenes} returned invalid completion JSON: {e}"),
+            format!("returned invalid completion JSON: {e}"),
         )
     })?;
 
@@ -435,15 +422,21 @@ fn parse_clip_completion(
 
     let raw_video_url = extract_url_from_text(content);
     if raw_video_url.is_empty() {
+        if crate::providers::museai::chat::is_muse_quota_or_rate_limit_text(content) {
+            let r = crate::providers::museai::chat::summarize_muse_assistant_reason(content);
+            let msg = if r.is_empty() {
+                "Muse account quota or rate limit reached during video generation".to_string()
+            } else {
+                format!("Muse account quota or rate limit reached during video generation: {r}")
+            };
+            return Err((io::ErrorKind::WouldBlock, msg));
+        }
         let reason = if crate::providers::museai::chat::explicit_video_refusal(content) {
             format!("Muse video generation was declined: {content}")
         } else {
             "Muse video generation completed without a supported public HTTPS artifact".to_string()
         };
-        return Err((
-            io::ErrorKind::Unsupported,
-            format!("Scene {scene_index}/{total_scenes} failed: {reason}"),
-        ));
+        return Err((io::ErrorKind::Unsupported, reason));
     }
 
     Ok((raw_video_url, thread_id))
@@ -515,8 +508,6 @@ fn is_non_retryable_scene_io_error(err: &io::Error) -> bool {
 fn execute_single_scene_attempt<F>(
     clip_payload: &[u8],
     config: &Config,
-    scene_index: usize,
-    total_scenes: usize,
     request_completion: &F,
 ) -> Result<(String, Option<String>), (io::Error, bool)>
 where
@@ -527,9 +518,9 @@ where
             let non_retryable = is_non_retryable_scene_io_error(&e);
             (e, non_retryable)
         })?;
-    parse_clip_completion(&completion, scene_index, total_scenes).map_err(|(kind, msg)| {
-        let non_retryable =
-            kind == io::ErrorKind::InvalidInput || msg.to_ascii_lowercase().contains("declined");
+    parse_clip_completion(&completion).map_err(|(kind, msg)| {
+        let non_retryable = kind == io::ErrorKind::InvalidInput
+            || crate::providers::museai::chat::is_content_policy_refusal(&msg);
         (io::Error::new(kind, msg), non_retryable)
     })
 }
@@ -545,21 +536,22 @@ where
     F: Fn(&[u8], &Config, ArtifactWait) -> io::Result<String>,
 {
     const MAX_SCENE_ATTEMPTS: usize = 2;
+    let mut first_specific_err: Option<io::Error> = None;
     let mut last_err = io::Error::other("scene execution did not run");
     for attempt in 1..=MAX_SCENE_ATTEMPTS {
-        match execute_single_scene_attempt(
-            clip_payload,
-            config,
-            scene_index,
-            total_scenes,
-            request_completion,
-        ) {
+        match execute_single_scene_attempt(clip_payload, config, request_completion) {
             Ok(parsed) => return Ok(parsed),
             Err((err, non_retryable)) => {
-                last_err = err;
+                if err.to_string().to_ascii_lowercase().contains("cooldown") {
+                    if let Some(root) = first_specific_err {
+                        return Err(root);
+                    }
+                }
                 if non_retryable || attempt == MAX_SCENE_ATTEMPTS {
+                    last_err = err;
                     break;
                 }
+                first_specific_err = Some(err);
                 log_warn(&format!(
                     "Scene {scene_index}/{total_scenes} attempt {attempt} failed transiently; retrying scene once"
                 ));
@@ -569,6 +561,15 @@ where
     Err(last_err)
 }
 
+fn format_scene_failure_once(scene_index: usize, total_scenes: usize, raw_err: &str) -> String {
+    let prefix = format!("Scene {scene_index}/{total_scenes} failed: ");
+    let mut body = raw_err.trim();
+    while let Some(rest) = body.strip_prefix(&prefix) {
+        body = rest.trim();
+    }
+    format!("{prefix}{body}")
+}
+
 fn fail_scene_and_notify_webhook(
     req: &ValidatedVideoRequest,
     manifest: &mut MultiSceneManifest,
@@ -576,11 +577,8 @@ fn fail_scene_and_notify_webhook(
     scene_index: usize,
     last_thread_id: Option<&str>,
     err: &io::Error,
-) {
-    let err_msg = format!(
-        "Scene {scene_index}/{} failed: {err}",
-        manifest.total_scenes
-    );
+) -> String {
+    let err_msg = format_scene_failure_once(scene_index, manifest.total_scenes, &err.to_string());
     let (parent_status, approval_status) = classify_scene_error(err);
     record_scene_failure(
         manifest,
@@ -601,6 +599,7 @@ fn fail_scene_and_notify_webhook(
             "error_message": err_msg
         }),
     );
+    err_msg
 }
 
 fn resolve_scene_clip_artifact(
@@ -730,7 +729,7 @@ where
         ) {
             Ok(parsed) => parsed,
             Err(e) => {
-                fail_scene_and_notify_webhook(
+                let formatted = fail_scene_and_notify_webhook(
                     &req,
                     &mut manifest,
                     idx,
@@ -738,7 +737,17 @@ where
                     last_thread_id.as_deref(),
                     &e,
                 );
-                return Err(e);
+                if e.get_ref()
+                    .and_then(
+                        <dyn std::error::Error + Send + Sync>::downcast_ref::<
+                            crate::providers::museai::MuseApprovalRequired,
+                        >,
+                    )
+                    .is_some()
+                {
+                    return Err(e);
+                }
+                return Err(io::Error::new(e.kind(), formatted));
             }
         };
         if tid.is_some() {

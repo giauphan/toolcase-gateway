@@ -330,3 +330,132 @@ pub fn explicit_video_refusal(text: &str) -> bool {
         || text.contains("do not have");
     mentions_video_action && mentions_inability
 }
+
+/// Detects Muse account/VM quota, usage-limit, credit exhaustion, or rate-limit responses.
+pub fn is_muse_quota_or_rate_limit_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    const DIRECT_PHRASES: &[&str] = &[
+        "rate limit",
+        "rate_limit",
+        "rate-limit",
+        "usage limit",
+        "daily limit",
+        "generation limit",
+        "video limit",
+        "image limit",
+        "quota exceeded",
+        "video quota",
+        "video_quota",
+        "out of credits",
+        "no credits remaining",
+        "credits exhausted",
+        "budget exhausted",
+        "too many requests",
+        "too many videos",
+        "too many images",
+        "reached your limit",
+        "reached the limit",
+        "reached your daily",
+        "hit your limit",
+        "hit the limit",
+        "exceeded your limit",
+        "limit for video",
+        "limit for generating",
+        "limit for creating",
+        "maximum number of videos",
+        "maximum number of generations",
+        "temporarily limited",
+    ];
+    if DIRECT_PHRASES.iter().any(|p| lower.contains(p)) {
+        return true;
+    }
+    let has_limit_noun =
+        lower.contains("quota") || lower.contains("limit") || lower.contains("capacity");
+    let has_retry_later = lower.contains("try again later")
+        || lower.contains("try again tomorrow")
+        || lower.contains("try again in ")
+        || lower.contains("come back tomorrow")
+        || lower.contains("wait before generating");
+    has_limit_noun && has_retry_later
+}
+
+/// Detects structured JSON error/status envelopes signaling rate limit or quota exhaustion.
+pub fn is_muse_quota_or_rate_limit_json(val: &serde_json::Value) -> bool {
+    fn check(v: &serde_json::Value, depth: usize) -> bool {
+        if depth > 4 {
+            return false;
+        }
+        match v {
+            serde_json::Value::Number(n) => n.as_u64() == Some(429),
+            serde_json::Value::String(s) => {
+                let l = s.to_ascii_lowercase();
+                matches!(
+                    l.as_str(),
+                    "rate_limited"
+                        | "rate_limit_exceeded"
+                        | "rate_limit_error"
+                        | "quota_exceeded"
+                        | "vm_limit"
+                        | "capacity_unavailable"
+                        | "429"
+                ) || is_muse_quota_or_rate_limit_text(&l)
+            }
+            serde_json::Value::Object(map) => {
+                for key in [
+                    "code",
+                    "error_code",
+                    "reason",
+                    "kind",
+                    "status",
+                    "http_status",
+                    "httpStatus",
+                    "error",
+                    "message",
+                    "detail",
+                    "payload",
+                ] {
+                    if let Some(child) = map.get(key) {
+                        if check(child, depth + 1) {
+                            return true;
+                        }
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+    check(val, 0)
+}
+
+/// Detects prompt-level safety/content-policy refusals that should not rotate across accounts.
+pub fn is_content_policy_refusal(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    const POLICY_MARKERS: &[&str] = &[
+        "content policy",
+        "safety policy",
+        "safety guidelines",
+        "community guidelines",
+        "usage policy",
+        "violates our",
+        "against our guidelines",
+        "against our policy",
+        "inappropriate content",
+        "harmful content",
+        "explicit content",
+    ];
+    POLICY_MARKERS.iter().any(|m| lower.contains(m))
+}
+
+/// Produces a compact, sanitized 1-line diagnostic snippet from an assistant text response.
+pub fn summarize_muse_assistant_reason(text: &str) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return String::new();
+    }
+    let clean = crate::providers::museai::media::sanitize_api_error(&collapsed);
+    match clean.char_indices().nth(180) {
+        Some((idx, _)) => format!("{}…", &clean[..idx]),
+        None => clean,
+    }
+}

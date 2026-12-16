@@ -97,6 +97,8 @@ pub fn safe_ws_url(value: &str) -> String {
     }
 }
 
+pub const SANITIZED_HAR_COOKIE_WARNING: &str = "HAR contains no Cookie headers (exported as sanitized HAR). Direct access_token mode works until token expiry; export HAR 'with sensitive data' in DevTools to enable automatic token refresh.";
+
 #[derive(Debug, Clone)]
 pub struct ApplyReport {
     pub applied: Vec<AppliedField>,
@@ -104,6 +106,7 @@ pub struct ApplyReport {
     pub kept: Vec<&'static str>,
     pub env: EnvReport,
     pub account: Option<String>,
+    pub warning: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -123,7 +126,8 @@ pub enum EnvReport {
 impl serde::Serialize for ApplyReport {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let field_count = if self.account.is_some() { 5 } else { 4 };
+        let field_count =
+            4 + usize::from(self.account.is_some()) + usize::from(self.warning.is_some());
         let mut s = serializer.serialize_struct("ApplyReport", field_count)?;
         s.serialize_field("applied", &self.applied)?;
         s.serialize_field("config", &self.config)?;
@@ -131,6 +135,9 @@ impl serde::Serialize for ApplyReport {
         s.serialize_field("env", &self.env)?;
         if let Some(account) = &self.account {
             s.serialize_field("account", account)?;
+        }
+        if let Some(warning) = &self.warning {
+            s.serialize_field("warning", warning)?;
         }
         s.end()
     }

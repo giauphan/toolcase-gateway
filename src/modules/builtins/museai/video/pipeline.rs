@@ -312,13 +312,22 @@ where
 
     let raw_video_url = extract_url_from_text(content);
     if raw_video_url.is_empty() {
-        if req.existing_job.is_none() {
-            let err_msg = if crate::providers::museai::chat::explicit_video_refusal(content) {
-                format!("Muse video generation was declined: {content}")
+        let is_quota = crate::providers::museai::chat::is_muse_quota_or_rate_limit_text(content);
+        let err_msg = if is_quota {
+            let reason = crate::providers::museai::chat::summarize_muse_assistant_reason(content);
+            if reason.is_empty() {
+                "Muse account quota or rate limit reached during video generation".to_string()
             } else {
-                "Muse video generation completed without a supported public HTTPS artifact"
-                    .to_string()
-            };
+                format!(
+                    "Muse account quota or rate limit reached during video generation: {reason}"
+                )
+            }
+        } else if crate::providers::museai::chat::explicit_video_refusal(content) {
+            format!("Muse video generation was declined: {content}")
+        } else {
+            "Muse video generation completed without a supported public HTTPS artifact".to_string()
+        };
+        if req.existing_job.is_none() {
             if let Err(update_err) = super::super::lifecycle::update_video_job_with_error(
                 &req.allocated_job_id,
                 "failed",
@@ -338,8 +347,12 @@ where
             }
         }
         return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "Muse video generation completed without a supported public HTTPS artifact",
+            if is_quota {
+                io::ErrorKind::WouldBlock
+            } else {
+                io::ErrorKind::Unsupported
+            },
+            err_msg,
         ));
     }
 

@@ -1,5 +1,5 @@
 use super::debug_log;
-use super::parser::parse_assistant_content_from_json;
+use super::parser::{is_muse_quota_or_rate_limit_json, parse_assistant_content_from_json};
 use crate::providers::museai::MuseApprovalRequired;
 use std::io;
 use uuid::Uuid;
@@ -150,10 +150,24 @@ impl MuseChatStream {
             }
         }
 
+        if status == Some("rate_limited") {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Muse account quota or rate limit exceeded (rate_limited)",
+            ));
+        }
+
         if record.get("error").is_some_and(|error| !error.is_null())
             || record.get("ok").and_then(|value| value.as_bool()) == Some(false)
             || matches!(status, Some("failed" | "error" | "cancelled"))
         {
+            if is_muse_quota_or_rate_limit_json(record) || is_muse_quota_or_rate_limit_json(payload)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "Muse account quota or rate limit exceeded (rate_limited)",
+                ));
+            }
             return Err(io::Error::other(
                 "Muse chat rejected or failed (private details suppressed)",
             ));
