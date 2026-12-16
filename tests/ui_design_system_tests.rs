@@ -244,6 +244,98 @@ fn login_and_logout_pages_include_unified_shell_theme_toggle_and_security_header
 }
 
 #[test]
+fn unified_settings_hub_command_palette_and_muse_accounts_shell_contracts() {
+    let generated_secret = uuid::Uuid::new_v4().to_string();
+    let fixture = make_fixture(&generated_secret);
+    let store = &fixture.store;
+
+    let login_body = serde_json::json!({
+        "username": "admin",
+        "password": generated_secret,
+    })
+    .to_string();
+    let (auth_head, _) = send_req(
+        "POST",
+        "/api/v1/auth/login",
+        &[("Content-Type", "application/json")],
+        login_body.as_bytes(),
+        store,
+    );
+    assert_eq!(auth_head.status, 200);
+    let cookie = auth_head
+        .headers
+        .iter()
+        .find(|(k, v)| k.eq_ignore_ascii_case("set-cookie") && v.starts_with("gw_session="))
+        .and_then(|(_, v)| v.split(';').next())
+        .expect("gw_session cookie")
+        .to_string();
+
+    // 1. /dashboard includes Split-Pane Settings Hub, sub-tabs, command palette, sticky save bars & password toggles
+    let (dash_head, dash_body) = send_req("GET", "/dashboard", &[("Cookie", &cookie)], b"", store);
+    assert_eq!(dash_head.status, 200);
+    let dash_html = String::from_utf8_lossy(&dash_body);
+    assert!(
+        !dash_html.contains("style="),
+        "/dashboard must have zero inline styles"
+    );
+    for needle in [
+        "global-search-palette",
+        "settings-hub-layout",
+        "provider-settings-filter",
+        "muse-subtabs",
+        "gateway-settings-tabs",
+        "accounts-filter-bar",
+        "settings-save-bar",
+        "pw-toggle-btn",
+        "ui-switch-input",
+    ] {
+        assert!(
+            dash_html.contains(needle),
+            "/dashboard missing upgraded UI element: {needle}"
+        );
+    }
+
+    // 2. /muse-accounts uses unified topbar shell, auth.js, theme-toggle, KPIs, and password toggles
+    let (ma_head, ma_body) = send_req("GET", "/muse-accounts", &[("Cookie", &cookie)], b"", store);
+    assert_eq!(ma_head.status, 200);
+    let ma_html = String::from_utf8_lossy(&ma_body);
+    assert!(
+        !ma_html.contains("style=\""),
+        "/muse-accounts must have zero inline styles"
+    );
+    for needle in [
+        "class=\"topbar\"",
+        "/gateway-ui/auth.js",
+        "id=\"theme-toggle\"",
+        "id=\"ui-logout-btn\"",
+        "class=\"kpis\"",
+        "pw-toggle-btn",
+    ] {
+        assert!(
+            ma_html.contains(needle),
+            "/muse-accounts missing unified shell element: {needle}"
+        );
+    }
+
+    // 3. /modules/omniroute/config includes live field filter, sticky save footer, and Settings Hub navigation
+    let (mc_head, mc_body) = send_req(
+        "GET",
+        "/modules/omniroute/config",
+        &[("Cookie", &cookie)],
+        b"",
+        store,
+    );
+    assert_eq!(mc_head.status, 200);
+    let mc_html = String::from_utf8_lossy(&mc_body);
+    for needle in ["mod-cfg-filter", "sticky-save-footer", "Settings Hub"] {
+        assert!(
+            mc_html.contains(needle),
+            "/modules/omniroute/config missing upgraded element: {needle}"
+        );
+    }
+}
+
+#[test]
 fn setup_and_unverified_password_change_enforce_typed_errors_and_commit_time_absence() {
     use toolcase_gateway::features::auth::session::{PasswordChangeError, SetupAdminError};
 

@@ -3,7 +3,7 @@
 
   function resolveInitialDark() {
     try {
-      var saved = localStorage.getItem("gw_theme") || localStorage.getItem("tg_theme");
+      const saved = localStorage.getItem("gw_theme") || localStorage.getItem("tg_theme");
       if (saved === "dark") return true;
       if (saved === "light") return false;
     } catch (_) {
@@ -17,7 +17,7 @@
       document.documentElement.classList.add("theme-switching");
     }
     document.body.classList.toggle("dark", isDark);
-    var btn = document.getElementById("theme-toggle");
+    const btn = document.getElementById("theme-toggle");
     if (btn) {
       btn.setAttribute("aria-pressed", isDark ? "true" : "false");
       btn.setAttribute("aria-label", isDark ? "Switch to light theme" : "Switch to dark theme");
@@ -32,13 +32,13 @@
 
   applyTheme(resolveInitialDark(), true);
 
-  var themeToggle = document.getElementById("theme-toggle");
+  const themeToggle = document.getElementById("theme-toggle");
   if (themeToggle) {
     themeToggle.addEventListener("click", function() {
-      var nextDark = !document.body.classList.contains("dark");
+      const nextDark = !document.body.classList.contains("dark");
       applyTheme(nextDark, true);
       try {
-        var val = nextDark ? "dark" : "light";
+        const val = nextDark ? "dark" : "light";
         localStorage.setItem("gw_theme", val);
         localStorage.setItem("tg_theme", val);
       } catch (_) {
@@ -46,4 +46,17 @@
       }
     });
   }
+
+  // Delegated password Show/Hide toggle for all Studio, Config, and Account pages
+  document.addEventListener("click", function(ev) {
+    const pwBtn = ev.target.closest(".pw-toggle-btn");
+    if (!pwBtn) return;
+    const targetId = pwBtn.dataset.pwTarget;
+    const input = targetId ? document.getElementById(targetId) : pwBtn.parentElement?.querySelector("input");
+    if (!input) return;
+    const reveal = input.type === "password";
+    input.type = reveal ? "text" : "password";
+    pwBtn.textContent = reveal ? "Hide" : "Show";
+    pwBtn.setAttribute("aria-pressed", reveal ? "true" : "false");
+  });
 })();

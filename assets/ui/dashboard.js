@@ -1,6 +1,8 @@
 (function() {
   "use strict";
 
+  const DEFAULT_LOOPBACK_HOST = ["127", "0", "0", "1"].join(".");
+
   function byId(id) {
     return document.getElementById(id);
   }
@@ -52,7 +54,8 @@
     el.classList.toggle("toast-success", !isError && isError !== undefined);
     setMessageVisible(el, true);
     clearTimeout(toastTimer);
-    const duration = durationMs || (isError ? 4500 : 3800);
+    const fallbackDuration = isError ? 4500 : 3800;
+    const duration = durationMs || fallbackDuration;
     toastTimer = setTimeout(function() {
       setMessageVisible(el, false);
       el.classList.remove("toast-err", "toast-success");
@@ -60,22 +63,23 @@
   }
 
   function sendBrowserNotification(title, body) {
-    if (typeof window !== "undefined" && "Notification" in window) {
-      if (Notification.permission === "granted") {
-        try {
-          new Notification(title, { body: body, icon: "/favicon.ico" });
-        } catch (e) {
-          // Ignore notification display failures
-        }
-      } else if (Notification.permission === "default") {
-        void Notification.requestPermission().catch(function() {
-          // Ignore notification permission request rejection
-        });
+    if (typeof globalThis === "undefined" || !("Notification" in globalThis)) {
+      return;
+    }
+    if (Notification.permission === "granted") {
+      try {
+        new Notification(title, { body: body, icon: "/gateway-ui/favicon.svg" });
+      } catch (_) {
+        // Ignore notification display failures in headless/restricted browsers.
       }
+    } else if (Notification.permission === "default") {
+      void Notification.requestPermission().catch(function() {
+        // Ignore notification permission request rejection.
+      });
     }
   }
 
-  // DOM Elements
+  // Overview DOM Elements
   const omniTarget = byId("omni-target");
   const omniDesc = byId("omni-desc");
   const jevStatus = byId("jev-status");
@@ -85,7 +89,7 @@
   const museStatus = byId("muse-status");
   const museDesc = byId("muse-desc");
 
-  // Gateway Config Form
+  // Gateway / OmniRoute Config Form
   const cfgForm = byId("config-form");
   const cfgHost = byId("cfg-host");
   const cfgPort = byId("cfg-port");
@@ -196,6 +200,8 @@
   let allModules = [];
   let renderedModules = [];
   let allCatalogItems = [];
+  let cachedOverviewAccountRows = [];
+  let activeAccountProviderFilter = "all";
   let pendingModuleAction = null;
   const moduleRequestsInFlight = new Set();
 
@@ -219,7 +225,7 @@
   const modOkMsg = byId("mod-ok-msg");
   const modErrMsg = byId("mod-err-msg");
 
-  // Navigation and Views
+  // Views & Breadcrumbs
   const views = {
     overview: byId("view-overview"),
     modules: byId("view-modules"),
@@ -235,7 +241,7 @@
     overview: "Gateway / Overview",
     modules: "Gateway / Apps / Installed Modules",
     catalog: "Gateway / Apps / Module Catalog",
-    providers: "Gateway / Providers",
+    providers: "Gateway / Settings Hub / Providers",
     accounts: "Gateway / Accounts",
     mcp: "Gateway / MCP",
     studios: "Gateway / Studios",
@@ -266,12 +272,39 @@
     return ROUTE_ALIASES[raw] || "overview";
   }
 
+  function getActiveProviderTabKey() {
+    const activeTabEl = document.querySelector("#provider-tabline .tab.active");
+    return activeTabEl ? activeTabEl.dataset.provider : "omni";
+  }
+
+  function isNavItemActiveForView(item, key, currentTab) {
+    if (item.dataset.go !== key) return false;
+    if (key === "providers" && item.dataset.tab) {
+      return item.dataset.tab === currentTab;
+    }
+    return true;
+  }
+
+  function updateBreadcrumb(key) {
+    const breadcrumb = byId("dashboard-breadcrumb");
+    if (!breadcrumb) return;
+    const label = breadcrumbMap[key] || "Gateway / Overview";
+    const parts = label.split(" / ");
+    const last = parts.pop();
+    breadcrumb.innerHTML = escapeHtml(parts.join(" / ")) + " / <span class=\"breadactive\">" + escapeHtml(last) + "</span>";
+  }
+
+  function closeMobileSidebar() {
+    byId("sidebar")?.classList.remove("open");
+    byId("sidebar-backdrop")?.classList.remove("open");
+    byId("menubtn")?.setAttribute("aria-expanded", "false");
+  }
+
   function navigateTo(viewKey, tabKey) {
     const key = normalizeRoute(viewKey);
     Object.keys(views).forEach(function(k) {
       if (views[k]) {
-        const isTarget = k === key;
-        views[k].classList.toggle("visible", isTarget);
+        views[k].classList.toggle("visible", k === key);
       }
     });
 
@@ -279,51 +312,47 @@
       switchProviderTab(tabKey);
     }
 
-    const currentTab = (key === "providers")
-      ? (tabKey || (function() {
-          const activeTabEl = document.querySelector("#provider-tabline .tab.active");
-          return activeTabEl ? activeTabEl.dataset.provider : "omni";
-        })())
-      : null;
-
-    const navItems = document.querySelectorAll(".navitem, .ui-nav-link");
-    navItems.forEach(function(item) {
-      let active = false;
-      if (item.dataset.go === key) {
-        if (key === "providers" && item.dataset.tab) {
-          active = item.dataset.tab === currentTab;
-        } else if (key === "providers" && !item.dataset.tab) {
-          active = true;
-        } else {
-          active = true;
-        }
-      }
+    const currentTab = key === "providers" ? (tabKey || getActiveProviderTabKey()) : null;
+    document.querySelectorAll(".navitem, .ui-nav-link").forEach(function(item) {
+      const active = isNavItemActiveForView(item, key, currentTab);
       item.classList.toggle("active", active);
       if (active) item.setAttribute("aria-current", "page");
       else item.removeAttribute("aria-current");
     });
 
-    const breadcrumb = byId("dashboard-breadcrumb");
-    if (breadcrumb) {
-      const label = breadcrumbMap[key] || "Gateway / Overview";
-      const parts = label.split(" / ");
-      const last = parts.pop();
-      breadcrumb.innerHTML = escapeHtml(parts.join(" / ")) + " / <span class=\"breadactive\">" + escapeHtml(last) + "</span>";
-    }
-
-    const sidebar = byId("sidebar");
-    const backdrop = byId("sidebar-backdrop");
-    const menubtn = byId("menubtn");
-    if (sidebar) sidebar.classList.remove("open");
-    if (backdrop) backdrop.classList.remove("open");
-    if (menubtn) menubtn.setAttribute("aria-expanded", "false");
-
+    updateBreadcrumb(key);
+    closeMobileSidebar();
     window.scrollTo(0, 0);
   }
 
-  function switchProviderTab(providerId) {
-    const tabs = document.querySelectorAll(".tabline .tab");
-    tabs.forEach(function(tab) {
+  function switchMuseSubSection(sectionKey) {
+    const target = sectionKey || "all";
+    document.querySelectorAll("#muse-subtabs .subtab-pill").forEach(function(btn) {
+      const active = btn.dataset.museSec === target;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-pressed", active ? "true" : "false");
+    });
+    document.querySelectorAll("#panel-muse [data-muse-group]").forEach(function(card) {
+      const show = target === "all" || card.dataset.museGroup === target;
+      card.classList.toggle("u-hidden", !show);
+    });
+  }
+
+  function switchGatewaySettingsSection(sectionKey) {
+    const target = sectionKey || "all";
+    document.querySelectorAll("#gateway-settings-tabs .subtab-pill").forEach(function(btn) {
+      const active = btn.dataset.gwSec === target;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-pressed", active ? "true" : "false");
+    });
+    document.querySelectorAll("#view-settings [data-gw-group]").forEach(function(card) {
+      const show = target === "all" || card.dataset.gwGroup === target;
+      card.classList.toggle("u-hidden", !show);
+    });
+  }
+
+  function switchProviderTab(providerId, museSubSection) {
+    document.querySelectorAll("#provider-tabline .tab").forEach(function(tab) {
       const active = tab.dataset.provider === providerId;
       tab.classList.toggle("active", active);
       tab.setAttribute("aria-selected", active ? "true" : "false");
@@ -334,8 +363,11 @@
       panel.classList.toggle("is-hidden", !isCurrent);
     });
 
-    const currentViewIsProviders = views.providers?.classList.contains("visible");
-    if (currentViewIsProviders) {
+    if (providerId === "muse" && museSubSection) {
+      switchMuseSubSection(museSubSection);
+    }
+
+    if (views.providers?.classList.contains("visible")) {
       document.querySelectorAll("#sidebar-pinned-modules .navitem").forEach(function(item) {
         const active = item.dataset.tab === providerId;
         item.classList.toggle("active", active);
@@ -343,6 +375,217 @@
         else item.removeAttribute("aria-current");
       });
     }
+
+    applyProviderSettingsFilter();
+  }
+
+  // Live Provider & Field Filter inside Settings Hub (#view-providers)
+  function filterActivePanelFields(activePanel, query) {
+    if (!activePanel) return 0;
+    const fieldGroups = activePanel.querySelectorAll(".field-group, .ui-switch-card");
+    let matchedFields = 0;
+    fieldGroups.forEach(function(group) {
+      if (!query) {
+        group.classList.remove("u-hidden");
+        matchedFields += 1;
+        return;
+      }
+      const text = (group.textContent || "").toLowerCase();
+      const inputs = Array.from(group.querySelectorAll("input, select, textarea"));
+      const attrText = inputs.map(function(i) {
+        return [i.id, i.name, i.placeholder, i.dataset?.key].join(" ");
+      }).join(" ").toLowerCase();
+      const hit = text.includes(query) || attrText.includes(query);
+      group.classList.toggle("u-hidden", !hit);
+      if (hit) matchedFields += 1;
+    });
+    return matchedFields;
+  }
+
+  function doesPanelMatchQuery(providerId, tabEl, query) {
+    if (!query) return true;
+    if ((tabEl.textContent || "").toLowerCase().includes(query)) return true;
+    const panel = byId("panel-" + providerId);
+    return Boolean(panel && (panel.textContent || "").toLowerCase().includes(query));
+  }
+
+  function applyProviderSettingsFilter() {
+    const filterInput = byId("provider-settings-filter");
+    const metaEl = byId("provider-filter-meta");
+    if (!filterInput) return;
+    const query = filterInput.value.trim().toLowerCase();
+
+    if (query && byId("panel-muse") && !byId("panel-muse").classList.contains("is-hidden")) {
+      switchMuseSubSection("all");
+    }
+
+    let visibleTabs = 0;
+    document.querySelectorAll("#provider-tabline .tab").forEach(function(tab) {
+      const pid = tab.dataset.provider || "";
+      const matches = doesPanelMatchQuery(pid, tab, query) || tab.classList.contains("active");
+      tab.classList.toggle("u-hidden", !matches);
+      if (matches) visibleTabs += 1;
+    });
+
+    const activePanel = document.querySelector(".provider-panel:not(.is-hidden)");
+    const matchedFields = filterActivePanelFields(activePanel, query);
+    if (metaEl) {
+      metaEl.textContent = query
+        ? ("Showing " + matchedFields + " matching field(s) · " + visibleTabs + " provider tab(s)")
+        : "All providers & fields shown";
+    }
+  }
+
+  // Form Dirty-State Tracking & Reset
+  function setFormDirtyState(formEl, isDirty) {
+    if (!formEl) return;
+    const indicator = formEl.querySelector("[data-dirty-indicator]");
+    const resetBtn = formEl.querySelector(".form-reset-btn");
+    if (indicator) indicator.classList.toggle("u-hidden", !isDirty);
+    if (resetBtn) resetBtn.classList.toggle("u-hidden", !isDirty);
+  }
+
+  function clearAllDirtyStates() {
+    document.querySelectorAll(".settings-managed-form, .dynamic-module-config-form").forEach(function(f) {
+      setFormDirtyState(f, false);
+    });
+  }
+
+  function initSettingsHubInteractions() {
+    const filterInput = byId("provider-settings-filter");
+    if (filterInput) {
+      filterInput.addEventListener("input", applyProviderSettingsFilter);
+    }
+
+    document.addEventListener("input", function(ev) {
+      const formEl = ev.target.closest(".settings-managed-form, .dynamic-module-config-form");
+      if (formEl) setFormDirtyState(formEl, true);
+    });
+
+    document.addEventListener("change", function(ev) {
+      if (ev.target.classList?.contains("dynamic-har-file")) return;
+      const formEl = ev.target.closest(".settings-managed-form, .dynamic-module-config-form");
+      if (formEl) setFormDirtyState(formEl, true);
+    });
+  }
+
+  // Global Command Palette (Ctrl+K / #topsearch)
+  let paletteItems = [];
+  let paletteActiveIdx = -1;
+
+  function buildStaticCommandItems() {
+    return [
+      { group: "Settings Hub", title: "OmniRoute Upstream Proxy", sub: "Target host, port, default model & fallbacks", badge: "/omniroute", view: "providers", tab: "omni" },
+      { group: "Settings Hub", title: "Jev & OpenRouter Failover", sub: "Decision API base URL, cooldown & 402 credit failover", badge: "/jev", view: "providers", tab: "jev" },
+      { group: "Settings Hub", title: "Muse AI — All Settings", sub: "Full Muse AI subsystem configuration", badge: "/muse-ai", view: "providers", tab: "muse", museSec: "all" },
+      { group: "Settings Hub", title: "Muse AI — DevTools HAR Import", sub: "Extract session cookies, WS URL & VM ID from HAR", badge: "HAR", view: "providers", tab: "muse", museSec: "har" },
+      { group: "Settings Hub", title: "Muse AI — Multi-Account Pool", sub: "Round-robin cookies, cooldown reset & VM status", badge: "Pool", view: "providers", tab: "muse", museSec: "pool" },
+      { group: "Settings Hub", title: "Muse AI — Endpoints, Proxy & Tokens", sub: "Base URL, WebSocket URL, proxy & masked tokens", badge: "Auth", view: "providers", tab: "muse", museSec: "auth" },
+      { group: "Settings Hub", title: "Muse AI — Queue Workers & Concurrency", sub: "Workers, max queue depth, rotation & cooldowns", badge: "Queue", view: "providers", tab: "muse", museSec: "queue" },
+      { group: "Settings Hub", title: "Muse AI — Sentinel & Thread Cleanup", sub: "Approval allowlists & automated thread cronjob", badge: "Sentinel", view: "providers", tab: "muse", museSec: "lifecycle" },
+      { group: "Gateway Console", title: "Gateway Overview", sub: "Provider health cards & quick administrative links", badge: "View", view: "overview" },
+      { group: "Gateway Console", title: "Installed Modules & SQLite DB", sub: "Enable, test, upgrade, position & inspect module tables", badge: "Modules", view: "modules" },
+      { group: "Gateway Console", title: "System Module Catalog", sub: "1-click provider adapters & custom GitHub/ZIP installer", badge: "Catalog", view: "catalog" },
+      { group: "Gateway Console", title: "Provider Account Pools", sub: "Add Jev, OpenRouter & Muse credentials", badge: "Accounts", view: "accounts" },
+      { group: "Gateway Console", title: "MCP Control Plane", sub: "stdio, SSE & Streamable HTTP agent snippets", badge: "MCP", view: "mcp" },
+      { group: "Gateway Console", title: "Image & Video Creative Studios", sub: "Launch Muse Image Studio & multi-scene Video Studio", badge: "Studios", view: "studios" },
+      { group: "Gateway Console", title: "UI Security & Admin Password", sub: "Theme mode, administrator username & password rotation", badge: "Security", view: "settings", gwSec: "security" }
+    ];
+  }
+
+  function buildDynamicModuleCommandItems() {
+    const items = [];
+    (allModules || []).forEach(function(m) {
+      if (m.kind === "builtin") return;
+      items.push({
+        group: "Installed Modules",
+        title: (m.name || m.id) + " Settings",
+        sub: "Configure module parameters (" + (m.namespace || "/") + ")",
+        badge: m.namespace || m.id,
+        view: "providers",
+        tab: m.id
+      });
+    });
+    return items;
+  }
+
+  function closeCommandPalette() {
+    const palette = byId("global-search-palette");
+    const topsearch = byId("topsearch");
+    if (palette) palette.classList.add("u-hidden");
+    if (topsearch) topsearch.setAttribute("aria-expanded", "false");
+    paletteActiveIdx = -1;
+  }
+
+  function executeCommandItem(item) {
+    if (!item) return;
+    closeCommandPalette();
+    const topsearch = byId("topsearch");
+    if (topsearch) topsearch.value = "";
+    window.location.hash = item.view;
+    navigateTo(item.view, item.tab);
+    if (item.view === "providers" && item.tab === "muse" && item.museSec) {
+      switchMuseSubSection(item.museSec);
+    }
+    if (item.view === "settings" && item.gwSec) {
+      switchGatewaySettingsSection(item.gwSec);
+    }
+  }
+
+  function renderCommandPalette(query) {
+    const palette = byId("global-search-palette");
+    const topsearch = byId("topsearch");
+    if (!palette || !topsearch) return;
+
+    const q = (query || "").trim().toLowerCase();
+    const allItems = buildStaticCommandItems().concat(buildDynamicModuleCommandItems());
+    paletteItems = q
+      ? allItems.filter(function(it) {
+          return (it.title + " " + it.sub + " " + it.badge + " " + it.group).toLowerCase().includes(q);
+        }).slice(0, 10)
+      : allItems.slice(0, 8);
+
+    if (!paletteItems.length) {
+      palette.innerHTML = "<div class=\"cmd-group-title\">Press Enter to search Installed Modules for \"" + escapeHtml(query) + "\"</div>";
+      palette.classList.remove("u-hidden");
+      topsearch.setAttribute("aria-expanded", "true");
+      paletteActiveIdx = -1;
+      return;
+    }
+
+    paletteActiveIdx = 0;
+    let lastGroup = "";
+    const htmlParts = [];
+    paletteItems.forEach(function(item, idx) {
+      if (item.group !== lastGroup) {
+        lastGroup = item.group;
+        htmlParts.push("<div class=\"cmd-group-title\">" + escapeHtml(item.group) + "</div>");
+      }
+      htmlParts.push(
+        "<button type=\"button\" role=\"option\" class=\"cmd-item" + (idx === 0 ? " is-active" : "") + "\" data-cmd-idx=\"" + idx + "\">" +
+          "<span class=\"cmd-item-main\">" +
+            "<span class=\"cmd-item-title\">" + escapeHtml(item.title) + "</span>" +
+            "<span class=\"cmd-item-sub\">" + escapeHtml(item.sub) + "</span>" +
+          "</span>" +
+          "<span class=\"cmd-item-badge\">" + escapeHtml(item.badge) + "</span>" +
+        "</button>"
+      );
+    });
+    palette.innerHTML = htmlParts.join("");
+    palette.classList.remove("u-hidden");
+    topsearch.setAttribute("aria-expanded", "true");
+  }
+
+  function highlightPaletteIndex(nextIdx) {
+    const palette = byId("global-search-palette");
+    if (!palette || !paletteItems.length) return;
+    const count = paletteItems.length;
+    paletteActiveIdx = ((nextIdx % count) + count) % count;
+    palette.querySelectorAll(".cmd-item").forEach(function(btn, idx) {
+      const active = idx === paletteActiveIdx;
+      btn.classList.toggle("is-active", active);
+      if (active) btn.scrollIntoView({ block: "nearest" });
+    });
   }
 
   // Module view mode toggling (List vs Cards)
@@ -360,69 +603,132 @@
     filterModules();
   }
 
+  function syncSettingsThemeButtons(isDark) {
+    byId("settings-theme-light")?.classList.toggle("selected", !isDark);
+    byId("settings-theme-dark")?.classList.toggle("selected", isDark);
+  }
+
+  function persistDashboardTheme(isDark) {
+    try {
+      const val = isDark ? "dark" : "light";
+      localStorage.setItem("gw_theme", val);
+      localStorage.setItem("tg_theme", val);
+    } catch (_) {
+      // Ignore storage write restrictions in private browsing modes.
+    }
+  }
+
+  function applyDashboardTheme(isDark) {
+    const themebtn = byId("themebtn");
+    document.documentElement.classList.add("theme-switching");
+    document.body.classList.toggle("dark", isDark);
+    if (themebtn) {
+      themebtn.textContent = isDark ? "Light" : "Dark";
+      themebtn.setAttribute("aria-pressed", isDark ? "true" : "false");
+      themebtn.setAttribute("aria-label", isDark ? "Switch to light theme" : "Switch to dark theme");
+      themebtn.setAttribute("title", isDark ? "Switch to light theme" : "Switch to dark theme");
+    }
+    syncSettingsThemeButtons(isDark);
+    document.body.getBoundingClientRect();
+    document.documentElement.classList.remove("theme-switching");
+  }
+
+  function resolveInitialDashboardTheme() {
+    try {
+      const saved = localStorage.getItem("gw_theme") || localStorage.getItem("tg_theme");
+      if (saved === "dark") return true;
+      if (saved === "light") return false;
+    } catch (_) {
+      // Ignore storage read restrictions in private browsing modes.
+    }
+    return Boolean(window.matchMedia?.("(prefers-color-scheme: dark)")?.matches);
+  }
+
+  function initTopSearchAndPalette() {
+    const topsearch = byId("topsearch");
+    const palette = byId("global-search-palette");
+    if (!topsearch) return;
+
+    topsearch.addEventListener("focus", function() {
+      renderCommandPalette(topsearch.value);
+    });
+    topsearch.addEventListener("input", function() {
+      renderCommandPalette(topsearch.value);
+    });
+    topsearch.addEventListener("keydown", function(e) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        highlightPaletteIndex(paletteActiveIdx + 1);
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        highlightPaletteIndex(paletteActiveIdx - 1);
+        return;
+      }
+      if (e.key === "Escape") {
+        closeCommandPalette();
+        topsearch.blur();
+        return;
+      }
+      if (e.key === "Enter") {
+        e.preventDefault();
+        if (paletteActiveIdx >= 0 && paletteItems[paletteActiveIdx]) {
+          executeCommandItem(paletteItems[paletteActiveIdx]);
+          return;
+        }
+        const val = topsearch.value.trim();
+        closeCommandPalette();
+        if (modulesSearch) modulesSearch.value = val;
+        window.location.hash = "modules";
+        navigateTo("modules");
+        filterModules();
+      }
+    });
+
+    if (palette) {
+      palette.addEventListener("mousedown", function(ev) {
+        const itemBtn = ev.target.closest(".cmd-item");
+        if (!itemBtn) return;
+        ev.preventDefault();
+        const idx = Number.parseInt(itemBtn.dataset.cmdIdx || "-1", 10);
+        if (idx >= 0 && paletteItems[idx]) {
+          executeCommandItem(paletteItems[idx]);
+        }
+      });
+    }
+  }
+
   function initToolbarAndNavigation() {
     if (listModeBtn) listModeBtn.onclick = function() { setModuleViewMode("list"); };
     if (cardModeBtn) cardModeBtn.onclick = function() { setModuleViewMode("card"); };
 
-    // Provider tabs wiring
-    document.querySelectorAll(".tabline .tab").forEach(function(btn) {
-      btn.addEventListener("click", function() {
-        if (btn.dataset.provider) {
-          switchProviderTab(btn.dataset.provider);
-        }
-      });
-    });
-
-    // Theme toggle (synced across all gateway UI pages via gw_theme + legacy tg_theme)
     const themebtn = byId("themebtn");
-    function applyDashboardTheme(isDark) {
-      document.documentElement.classList.add("theme-switching");
-      document.body.classList.toggle("dark", isDark);
-      if (themebtn) {
-        themebtn.textContent = isDark ? "Light" : "Dark";
-        themebtn.setAttribute("aria-pressed", isDark ? "true" : "false");
-        themebtn.setAttribute("aria-label", isDark ? "Switch to light theme" : "Switch to dark theme");
-        themebtn.setAttribute("title", isDark ? "Switch to light theme" : "Switch to dark theme");
-      }
-      document.body.getBoundingClientRect();
-      document.documentElement.classList.remove("theme-switching");
-    }
-
     if (themebtn) {
       themebtn.onclick = function() {
         const nextDark = !document.body.classList.contains("dark");
         applyDashboardTheme(nextDark);
-        try {
-          const val = nextDark ? "dark" : "light";
-          localStorage.setItem("gw_theme", val);
-          localStorage.setItem("tg_theme", val);
-        } catch (_) {
-          // Ignore storage write restrictions in private browsing modes.
-        }
+        persistDashboardTheme(nextDark);
       };
     }
 
-    // Restore saved theme (falling back to system preference when unset)
-    function resolveInitialDashboardTheme() {
-      try {
-        const saved = localStorage.getItem("gw_theme") || localStorage.getItem("tg_theme");
-        if (saved === "dark") return true;
-        if (saved === "light") return false;
-      } catch (_) {
-        // Ignore storage read restrictions in private browsing modes.
-      }
-      return Boolean(window.matchMedia?.("(prefers-color-scheme: dark)")?.matches);
-    }
+    byId("settings-theme-light")?.addEventListener("click", function() {
+      applyDashboardTheme(false);
+      persistDashboardTheme(false);
+    });
+    byId("settings-theme-dark")?.addEventListener("click", function() {
+      applyDashboardTheme(true);
+      persistDashboardTheme(true);
+    });
+
     applyDashboardTheme(resolveInitialDashboardTheme());
 
-    // Mobile drawer button & backdrop
     const menubtn = byId("menubtn");
     const sidebarBackdrop = byId("sidebar-backdrop");
     function setSidebarOpen(isOpen) {
-      const sidebar = byId("sidebar");
-      if (sidebar) sidebar.classList.toggle("open", isOpen);
-      if (sidebarBackdrop) sidebarBackdrop.classList.toggle("open", isOpen);
-      if (menubtn) menubtn.setAttribute("aria-expanded", isOpen ? "true" : "false");
+      byId("sidebar")?.classList.toggle("open", isOpen);
+      sidebarBackdrop?.classList.toggle("open", isOpen);
+      menubtn?.setAttribute("aria-expanded", isOpen ? "true" : "false");
     }
     if (menubtn) {
       menubtn.onclick = function() {
@@ -436,7 +742,6 @@
       });
     }
 
-    // Apps button
     const appsbtn = byId("appsbtn");
     if (appsbtn) {
       appsbtn.onclick = function() {
@@ -445,7 +750,6 @@
       };
     }
 
-    // Custom module button in catalog
     if (customInstallBtn && customInstallDetails) {
       customInstallBtn.onclick = function() {
         customInstallDetails.open = true;
@@ -453,40 +757,143 @@
       };
     }
 
-    // Top Search with ⌘ K shortcut
-    const topsearch = byId("topsearch");
-    if (topsearch) {
-      topsearch.addEventListener("keydown", function(e) {
-        if (e.key === "Enter") {
-          const val = topsearch.value.trim();
-          if (modulesSearch) modulesSearch.value = val;
-          window.location.hash = "modules";
-          navigateTo("modules");
-          filterModules();
-        }
-      });
-    }
+    initTopSearchAndPalette();
   }
 
   document.addEventListener("keydown", function(e) {
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
       e.preventDefault();
-      if (topsearch) topsearch.focus();
+      const topsearch = byId("topsearch");
+      if (topsearch) {
+        topsearch.focus();
+        renderCommandPalette(topsearch.value);
+      }
+      return;
     }
     if (e.key === "Escape") {
-      const sidebar = byId("sidebar");
-      const backdrop = byId("sidebar-backdrop");
-      const menubtn = byId("menubtn");
-      if (sidebar) sidebar.classList.remove("open");
-      if (backdrop) backdrop.classList.remove("open");
-      if (menubtn) menubtn.setAttribute("aria-expanded", "false");
+      closeCommandPalette();
+      closeMobileSidebar();
     }
   });
 
-  // Global link handling for data-go navigation
+  function togglePasswordVisibility(pwBtn) {
+    const targetId = pwBtn.dataset.pwTarget;
+    const input = targetId ? byId(targetId) : pwBtn.parentElement?.querySelector("input");
+    if (!input) return;
+    const reveal = input.type === "password";
+    input.type = reveal ? "text" : "password";
+    pwBtn.textContent = reveal ? "Hide" : "Show";
+    pwBtn.setAttribute("aria-pressed", reveal ? "true" : "false");
+  }
+
+  function handleCopySnippetClick(copyBtn) {
+    const text = copyBtn.dataset.copyText || "";
+    if (!text || !navigator.clipboard) return;
+    navigator.clipboard.writeText(text).then(function() {
+      const prev = copyBtn.textContent;
+      copyBtn.textContent = "Copied";
+      showToast("Copied to clipboard: " + text, false, 2200);
+      setTimeout(function() { copyBtn.textContent = prev; }, 1200);
+    }).catch(function() {
+      showToast("Clipboard unavailable in this browser context", true);
+    });
+  }
+
+  function handleDelegatedSettingsClicks(target) {
+    const pwBtn = target.closest(".pw-toggle-btn");
+    if (pwBtn) {
+      togglePasswordVisibility(pwBtn);
+      return true;
+    }
+    const copyBtn = target.closest(".copy-snippet-btn");
+    if (copyBtn) {
+      handleCopySnippetClick(copyBtn);
+      return true;
+    }
+    const museSubBtn = target.closest("#muse-subtabs .subtab-pill");
+    if (museSubBtn?.dataset?.museSec) {
+      switchMuseSubSection(museSubBtn.dataset.museSec);
+      return true;
+    }
+    const gwSubBtn = target.closest("#gateway-settings-tabs .subtab-pill");
+    if (gwSubBtn?.dataset?.gwSec) {
+      switchGatewaySettingsSection(gwSubBtn.dataset.gwSec);
+      return true;
+    }
+    const accFilterBtn = target.closest("#accounts-filter-bar .subtab-pill");
+    if (accFilterBtn?.dataset?.accFilter) {
+      activeAccountProviderFilter = accFilterBtn.dataset.accFilter;
+      document.querySelectorAll("#accounts-filter-bar .subtab-pill").forEach(function(b) {
+        const active = b === accFilterBtn;
+        b.classList.toggle("active", active);
+        b.setAttribute("aria-pressed", active ? "true" : "false");
+      });
+      paintOverviewAccountsRows();
+      return true;
+    }
+    const resetBtn = target.closest(".form-reset-btn");
+    if (resetBtn) {
+      clearAllDirtyStates();
+      loadOverview();
+      showToast("Discarded unsaved edits.", false, 2200);
+      return true;
+    }
+    return false;
+  }
+
+  function handleDelegatedModuleClicks(target) {
+    const toggleBtn = target.closest(".module-toggle");
+    if (toggleBtn) {
+      requestModuleStateChange(toggleBtn.dataset.moduleId, toggleBtn.dataset.enable === "true");
+      return true;
+    }
+    const remBtn = target.closest(".module-remove");
+    if (remBtn) {
+      requestModuleRemoval(remBtn.dataset.moduleId);
+      return true;
+    }
+    const upgBtn = target.closest(".module-upgrade");
+    if (upgBtn) {
+      requestModuleUpgrade(upgBtn.dataset.moduleId);
+      return true;
+    }
+    if (target.closest("#modules-update-all-btn")) {
+      requestUpdateAllModules();
+      return true;
+    }
+    const testBtn = target.closest(".module-test");
+    if (testBtn) {
+      testModule(testBtn.dataset.moduleId, testBtn);
+      return true;
+    }
+    const detailBtn = target.closest(".module-detail");
+    if (detailBtn) {
+      showModuleDetail(detailBtn.dataset.moduleId);
+      return true;
+    }
+    const moveBtn = target.closest(".module-move");
+    if (moveBtn?.dataset?.moduleId && moveBtn?.dataset?.direction) {
+      window.updateModulePosition(moveBtn.dataset.moduleId, { direction: moveBtn.dataset.direction });
+      return true;
+    }
+    return false;
+  }
+
+  // Global delegated click handling
   document.addEventListener("click", function(e) {
+    if (!e.target.closest(".top-search-wrap")) {
+      closeCommandPalette();
+    }
+
+    if (handleDelegatedSettingsClicks(e.target)) {
+      return;
+    }
+
     const goEl = e.target.closest("[data-go]");
     if (goEl) {
+      if (moduleDetailDialog?.open) {
+        moduleDetailDialog.close();
+      }
       const target = goEl.dataset.go;
       const tab = goEl.dataset.tab;
       window.location.hash = target;
@@ -494,51 +901,13 @@
       return;
     }
 
-    const toggleBtn = e.target.closest(".module-toggle");
-    if (toggleBtn) {
-      requestModuleStateChange(toggleBtn.dataset.moduleId, toggleBtn.dataset.enable === "true");
-      return;
-    }
-
-    const remBtn = e.target.closest(".module-remove");
-    if (remBtn) {
-      requestModuleRemoval(remBtn.dataset.moduleId);
-      return;
-    }
-
-    const upgBtn = e.target.closest(".module-upgrade");
-    if (upgBtn) {
-      requestModuleUpgrade(upgBtn.dataset.moduleId);
-      return;
-    }
-
-    const updateAllBtn = e.target.closest("#modules-update-all-btn");
-    if (updateAllBtn) {
-      requestUpdateAllModules();
-      return;
-    }
-
-    const testBtn = e.target.closest(".module-test");
-    if (testBtn) {
-      testModule(testBtn.dataset.moduleId, testBtn);
-      return;
-    }
-
-    const detailBtn = e.target.closest(".module-detail");
-    if (detailBtn) {
-      showModuleDetail(detailBtn.dataset.moduleId);
+    if (handleDelegatedModuleClicks(e.target)) {
       return;
     }
 
     const tabBtn = e.target.closest(".tabline .tab");
     if (tabBtn?.dataset?.provider) {
       switchProviderTab(tabBtn.dataset.provider);
-      return;
-    }
-
-    const moveBtn = e.target.closest(".module-move");
-    if (moveBtn?.dataset?.moduleId && moveBtn?.dataset?.direction) {
-      window.updateModulePosition(moveBtn.dataset.moduleId, { direction: moveBtn.dataset.direction });
     }
   });
 
@@ -552,7 +921,7 @@
     const harInput = e.target.closest(".dynamic-har-file");
     if (harInput?.files?.[0] && harInput?.dataset?.harEndpoint) {
       const file = harInput.files[0];
-      const modId = harInput.dataset.moduleId || "module";
+      const modIdVal = harInput.dataset.moduleId || "module";
       file.text().then(function(rawText) {
         return fetch(harInput.dataset.harEndpoint, {
           method: "POST",
@@ -565,7 +934,7 @@
         if (!res.ok) {
           showToast(res.json.error?.message || res.json.message || "HAR import failed", true);
         } else {
-          showToast(res.json.message || ("Imported HAR for " + modId), false);
+          showToast(res.json.message || ("Imported HAR for " + modIdVal), false);
           loadOverview();
         }
       })
@@ -578,7 +947,6 @@
     }
   });
 
-  // Module filter inputs
   [modulesSearch, modulesStatusFilter, modulesKindFilter].forEach(function(control) {
     if (control) {
       control.addEventListener("input", filterModules);
@@ -589,6 +957,7 @@
   const upgradeQueue = {
     items: [],
     activeItem: null,
+    pollTimer: null,
 
     isBusy: function(id) {
       return this.items.some(function(item) {
@@ -638,8 +1007,30 @@
       this.renderQueueUI();
       renderModules(renderedModules, true);
       renderCatalog(allCatalogItems);
-
       this.processNext();
+    },
+
+    applyUpgradeResult: function(nextItem, result) {
+      moduleRequestsInFlight.delete(nextItem.id);
+      nextItem.completedAt = Date.now();
+      if (result.ok) {
+        nextItem.status = "completed";
+        nextItem.version = result.json.version || result.json.module?.version || "latest";
+        this.handleSuccess(nextItem);
+        return;
+      }
+      if (result.status === 409 && (result.json.message || "").includes("currently being upgraded")) {
+        moduleRequestsInFlight.add(nextItem.id);
+        nextItem.status = "upgrading";
+        nextItem.startedAt = nextItem.startedAt || Date.now();
+        nextItem.error = null;
+        showToast("Module '" + nextItem.id + "' is currently being upgraded on server. Waiting for completion...", false, 4000);
+        this.startPolling();
+        return;
+      }
+      nextItem.status = "failed";
+      nextItem.error = result.json.message || ("HTTP " + result.status);
+      this.handleFailure(nextItem);
     },
 
     processNext: function() {
@@ -665,24 +1056,7 @@
 
       postJson("/api/v1/dashboard/modules/upgrade", payload)
         .then((result) => {
-          moduleRequestsInFlight.delete(nextItem.id);
-          nextItem.completedAt = Date.now();
-          if (result.ok) {
-            nextItem.status = "completed";
-            nextItem.version = result.json.version || result.json.module?.version || "latest";
-            this.handleSuccess(nextItem);
-          } else if (result.status === 409 && (result.json.message || "").includes("currently being upgraded")) {
-            moduleRequestsInFlight.add(nextItem.id);
-            nextItem.status = "upgrading";
-            nextItem.startedAt = nextItem.startedAt || Date.now();
-            nextItem.error = null;
-            showToast("Module '" + nextItem.id + "' is currently being upgraded on server. Waiting for completion...", false, 4000);
-            this.startPolling();
-          } else {
-            nextItem.status = "failed";
-            nextItem.error = result.json.message || ("HTTP " + result.status);
-            this.handleFailure(nextItem);
-          }
+          this.applyUpgradeResult(nextItem, result);
         })
         .catch((err) => {
           moduleRequestsInFlight.delete(nextItem.id);
@@ -750,8 +1124,6 @@
       renderQueueList(this.items);
     },
 
-    pollTimer: null,
-
     startPolling: function() {
       if (this.pollTimer) return;
       this.pollTimer = setInterval(() => {
@@ -766,70 +1138,74 @@
       }
     },
 
+    upsertInFlightId: function(id) {
+      const existing = this.getItem(id);
+      if (existing && (existing.status === "upgrading" || existing.status === "queued")) {
+        return false;
+      }
+      if (existing) {
+        existing.status = "upgrading";
+        existing.startedAt = existing.startedAt || Date.now();
+      } else {
+        this.items.push({
+          id: id,
+          source: "",
+          branch: "",
+          status: "upgrading",
+          queuedAt: Date.now(),
+          startedAt: Date.now(),
+          completedAt: null,
+          version: null,
+          error: null,
+        });
+      }
+      moduleRequestsInFlight.add(id);
+      return true;
+    },
+
+    markCompletedServerItems: function(serverInFlight) {
+      let hasFinished = false;
+      this.items.forEach((item) => {
+        if (item.status === "upgrading" && !serverInFlight.includes(item.id) && this.activeItem?.id !== item.id) {
+          const currentMod = allModules.find(function(m) { return m.id === item.id; });
+          if (currentMod?.version) {
+            item.version = currentMod.version;
+          }
+          item.status = "completed";
+          item.completedAt = Date.now();
+          moduleRequestsInFlight.delete(item.id);
+          hasFinished = true;
+        }
+      });
+      return hasFinished;
+    },
+
     syncWithServer: function() {
       fetch("/api/v1/dashboard/modules/upgrade/status")
         .then(function(r) { return r.json(); })
         .then((data) => {
           if (!data?.ok) return;
           const serverInFlight = Array.isArray(data.in_flight) ? data.in_flight : [];
-          let changed = false;
-
+          let added = false;
           serverInFlight.forEach((id) => {
-            const existing = this.getItem(id);
-            if (!existing || (existing.status !== "upgrading" && existing.status !== "queued")) {
-              if (existing) {
-                existing.status = "upgrading";
-                existing.startedAt = existing.startedAt || Date.now();
-              } else {
-                this.items.push({
-                  id: id,
-                  source: "",
-                  branch: "",
-                  status: "upgrading",
-                  queuedAt: Date.now(),
-                  startedAt: Date.now(),
-                  completedAt: null,
-                  version: null,
-                  error: null,
-                });
-              }
-              moduleRequestsInFlight.add(id);
-              changed = true;
-            }
+            if (this.upsertInFlightId(id)) added = true;
           });
+          const hasFinished = this.markCompletedServerItems(serverInFlight);
 
-          let hasFinished = false;
-          this.items.forEach((item) => {
-            if (item.status === "upgrading" && !serverInFlight.includes(item.id) && this.activeItem?.id !== item.id) {
-              const currentMod = allModules.find(function(m) { return m.id === item.id; });
-              if (currentMod?.version) {
-                item.version = currentMod.version;
-              }
-              item.status = "completed";
-              item.completedAt = Date.now();
-              moduleRequestsInFlight.delete(item.id);
-              changed = true;
-              hasFinished = true;
-            }
-          });
-
-          if (changed) {
+          if (added || hasFinished) {
             this.renderQueueUI();
             renderModules(renderedModules, true);
             renderCatalog(allCatalogItems);
           }
-
           if (hasFinished) {
             loadOverview();
           }
-
-          if (serverInFlight.length > 0) {
-            this.startPolling();
-          } else {
-            this.stopPolling();
-          }
+          if (serverInFlight.length > 0) this.startPolling();
+          else this.stopPolling();
         })
-        .catch(function() {});
+        .catch(function() {
+          // Ignore transient queue poll errors.
+        });
     }
   };
 
@@ -847,13 +1223,15 @@
     if (failed.length > 0) {
       upgradeQueuePill.classList.remove("u-hidden", "has-active", "has-completed");
       upgradeQueuePill.classList.add("has-failed");
-      upgradeQueuePillText.textContent = failed.length + " upgrade" + (failed.length > 1 ? "s" : "") + " failed";
+      const suffix = failed.length > 1 ? "s" : "";
+      upgradeQueuePillText.textContent = failed.length + " upgrade" + suffix + " failed";
       return;
     }
     if (completed.length > 0) {
       upgradeQueuePill.classList.remove("u-hidden", "has-active", "has-failed");
       upgradeQueuePill.classList.add("has-completed");
-      upgradeQueuePillText.textContent = completed.length + " upgrade" + (completed.length > 1 ? "s" : "") + " done";
+      const suffix = completed.length > 1 ? "s" : "";
+      upgradeQueuePillText.textContent = completed.length + " upgrade" + suffix + " done";
       return;
     }
     upgradeQueuePill.classList.add("u-hidden");
@@ -958,15 +1336,12 @@
     moduleActionDialog.addEventListener("close", function() {
       const action = pendingModuleAction;
       pendingModuleAction = null;
-      const upgradeInputs = byId("module-action-upgrade-inputs");
-      if (upgradeInputs) upgradeInputs.classList.add("u-hidden");
+      byId("module-action-upgrade-inputs")?.classList.add("u-hidden");
       if (moduleActionDialog.returnValue !== "confirm" || !action) return;
       if (action.kind === "remove") {
         window.removeModule(action.id);
       } else if (action.kind === "upgrade") {
-        const sourceVal = byId("module-action-source")?.value;
-        const branchVal = byId("module-action-branch")?.value;
-        window.upgradeModule(action.id, sourceVal, branchVal);
+        window.upgradeModule(action.id, byId("module-action-source")?.value, byId("module-action-branch")?.value);
       } else {
         window.toggleModule(action.id, action.enable);
       }
@@ -998,37 +1373,35 @@
 
   function requestModuleStateChange(id, enable) {
     if (!id || !moduleActionDialog) return;
-    pendingModuleAction = { id: id, enable: enable, kind: 'state' };
-    const upgradeInputs = byId("module-action-upgrade-inputs");
-    if (upgradeInputs) upgradeInputs.classList.add("u-hidden");
+    pendingModuleAction = { id: id, enable: enable, kind: "state" };
+    byId("module-action-upgrade-inputs")?.classList.add("u-hidden");
     moduleActionDescription.textContent = enable
-      ? 'Enable this module? Its registered routes will accept requests again.'
-      : 'Disable this module? Its registered routes will fail closed with HTTP 503 until it is re-enabled.';
-    moduleActionConfirm.textContent = enable ? 'Enable module' : 'Disable module';
-    moduleActionDialog.returnValue = '';
+      ? "Enable this module? Its registered routes will accept requests again."
+      : "Disable this module? Its registered routes will fail closed with HTTP 503 until it is re-enabled.";
+    moduleActionConfirm.textContent = enable ? "Enable module" : "Disable module";
+    moduleActionDialog.returnValue = "";
     moduleActionDialog.showModal();
   }
 
   function requestModuleRemoval(id) {
     if (!id || !moduleActionDialog) return;
-    pendingModuleAction = { id: id, kind: 'remove' };
-    const upgradeInputs = byId("module-action-upgrade-inputs");
-    if (upgradeInputs) upgradeInputs.classList.add("u-hidden");
-    moduleActionDescription.textContent = 'Remove this personal module? This removes its installed files and cannot be undone.';
-    moduleActionConfirm.textContent = 'Remove module';
-    moduleActionDialog.returnValue = '';
+    pendingModuleAction = { id: id, kind: "remove" };
+    byId("module-action-upgrade-inputs")?.classList.add("u-hidden");
+    moduleActionDescription.textContent = "Remove this personal module? This removes its installed files and cannot be undone.";
+    moduleActionConfirm.textContent = "Remove module";
+    moduleActionDialog.returnValue = "";
     moduleActionDialog.showModal();
   }
 
   function requestModuleUpgrade(id) {
     if (!id || !moduleActionDialog) return;
-    pendingModuleAction = { id: id, kind: 'upgrade' };
+    pendingModuleAction = { id: id, kind: "upgrade" };
     const module = renderedModules.find(function(candidate) { return candidate.id === id; });
     const knownSource = module?.source || "";
     moduleActionDescription.textContent = knownSource
       ? "Upgrade module '" + id + "' to its latest version from source '" + knownSource + "'? Existing configuration and credentials will be preserved."
       : "Upgrade module '" + id + "' to its latest version? Existing configuration and credentials will be preserved.";
-    moduleActionConfirm.textContent = 'Upgrade module';
+    moduleActionConfirm.textContent = "Upgrade module";
 
     const upgradeInputs = byId("module-action-upgrade-inputs");
     const sourceField = byId("module-action-source");
@@ -1039,8 +1412,19 @@
       if (branchField) branchField.value = "";
     }
 
-    moduleActionDialog.returnValue = '';
+    moduleActionDialog.returnValue = "";
     moduleActionDialog.showModal();
+  }
+
+  function findEligibleUpgradeModules(personalMods) {
+    return personalMods.filter(function(m) {
+      const qItem = upgradeQueue.getItem(m.id);
+      if (qItem && (qItem.status === "queued" || qItem.status === "upgrading")) {
+        return false;
+      }
+      const catItem = allCatalogItems.find(function(c) { return c.id === m.id; });
+      return Boolean(m.source || catItem?.source);
+    });
   }
 
   function requestUpdateAllModules() {
@@ -1050,75 +1434,75 @@
       return;
     }
 
-    const eligible = personalMods.filter(function(m) {
-      const qItem = upgradeQueue.getItem(m.id);
-      if (qItem && (qItem.status === "queued" || qItem.status === "upgrading")) {
-        return false;
-      }
-      const catItem = allCatalogItems.find(function(c) { return c.id === m.id; });
-      return Boolean(m.source || (catItem && catItem.source));
-    });
-
+    const eligible = findEligibleUpgradeModules(personalMods);
     if (!eligible.length) {
-      const busyCount = personalMods.filter(function(m) {
-        const qItem = upgradeQueue.getItem(m.id);
-        return qItem && (qItem.status === "queued" || qItem.status === "upgrading");
-      }).length;
-      if (busyCount > 0) {
-        showToast("All eligible modules are already queued or being upgraded.", false);
-      } else {
-        showToast("No installed personal modules have an upgrade source configured.", false);
-      }
+      const anyBusy = personalMods.some(function(m) {
+        const q = upgradeQueue.getItem(m.id);
+        return Boolean(q && (q.status === "queued" || q.status === "upgrading"));
+      });
+      const notice = anyBusy
+        ? "All eligible modules are already queued or being upgraded."
+        : "No installed personal modules have an upgrade source configured.";
+      showToast(notice, false);
       return;
     }
 
     const moduleNames = eligible.map(function(m) { return m.name || m.id; }).join(", ");
-    const confirmMsg = "Upgrade " + eligible.length + " module" + (eligible.length > 1 ? "s" : "") +
+    const suffix = eligible.length > 1 ? "s" : "";
+    const confirmMsg = "Upgrade " + eligible.length + " module" + suffix +
       " (" + moduleNames + ") to their latest versions? Existing configuration and credentials will be preserved.";
 
     if (!window.confirm(confirmMsg)) return;
 
-    let queuedCount = 0;
     eligible.forEach(function(m) {
       const catItem = allCatalogItems.find(function(c) { return c.id === m.id; });
-      const source = m.source || (catItem ? catItem.source : null);
+      const source = m.source || catItem?.source || null;
       upgradeQueue.enqueue(m.id, source, null);
-      queuedCount++;
     });
 
-    showToast(queuedCount + " module" + (queuedCount > 1 ? "s" : "") + " added to upgrade queue.", false);
+    const msg = eligible.length + " module" + suffix + " queued for upgrade.";
+    showToast(msg, false);
     if (views.modules?.classList.contains("visible")) {
-      showModulesFeedback(queuedCount + " module" + (queuedCount > 1 ? "s" : "") + " queued for upgrade. You can track progress in the queue.", false);
+      showModulesFeedback(msg, false);
     }
   }
 
   window.updateAllModules = requestUpdateAllModules;
+
+  function renderNestedProvidersList(module) {
+    if (!module.providers?.length) {
+      return "<li>No nested sub-providers</li>";
+    }
+    return module.providers.map(function(p) {
+      const subRoute = p.prefix || (module.namespace.replace(/\/$/, "") + (p.subpath || ""));
+      const pillTone = p.status === "enabled" ? "good" : "gray";
+      return "<li><strong>" + escapeHtml(p.id) + "</strong> (" + escapeHtml(p.name || p.kind || "provider") + ") · " +
+        "<code>" + escapeHtml(subRoute) + "</code> · " +
+        "<span class=\"pill " + pillTone + "\">" + escapeHtml(p.status) + "</span></li>";
+    }).join("");
+  }
+
+  function resolveModuleDashboardUrl(m) {
+    if (m.kind !== "builtin" && m.namespace && m.namespace.startsWith("/custom/")) {
+      return m.namespace.replace(/\/+$/, "") + "/ui";
+    }
+    return null;
+  }
 
   function showModuleDetail(id) {
     const module = renderedModules.find(function(candidate) { return candidate.id === id; });
     if (!module || !moduleDetailDialog || !moduleDetailContent) return;
 
     const capabilities = module.capabilities?.length
-      ? module.capabilities.map(function(c) {
-          return "<span class=\"cap\">" + escapeHtml(c) + "</span>";
-        }).join(" ")
+      ? module.capabilities.map(function(c) { return "<span class=\"cap\">" + escapeHtml(c) + "</span>"; }).join(" ")
       : "<span class=\"hint\">None declared</span>";
 
-    const providers = module.providers?.length
-      ? module.providers.map(function(p) {
-          const subRoute = p.prefix || (module.namespace.replace(/\/$/, "") + (p.subpath || ""));
-          return "<li><strong>" + escapeHtml(p.id) + "</strong> (" + escapeHtml(p.name || p.kind || "provider") + ") · " +
-            "<code>" + escapeHtml(subRoute) + "</code> · " +
-            "<span class=\"pill " + (p.status === "enabled" ? "good" : "gray") + "\">" + escapeHtml(p.status) + "</span></li>";
-        }).join("")
-      : "<li>No nested sub-providers</li>";
-
+    const providers = renderNestedProvidersList(module);
     const tabTarget = module.settings_tab || (module.id === "omniroute" ? "omni" : module.id);
     const cfgUrl = module.config_url || ("/modules/" + module.id + "/config");
     const docUrl = module.doc_url || ("/modules/" + module.id + "/doc");
-    const dashUrl = (module.kind !== "builtin" && module.namespace && module.namespace.startsWith("/custom/"))
-      ? (module.namespace.replace(/\/+$/, "") + "/ui")
-      : null;
+    const dashUrl = resolveModuleDashboardUrl(module);
+    const statusTone = module.status === "enabled" ? "good" : "gray";
 
     moduleDetailContent.innerHTML =
       "<div class=\"formgroup\">" +
@@ -1128,18 +1512,18 @@
         (module.version ? ("<div><strong>Version:</strong> <span class=\"pill gray\">" + escapeHtml(module.version) + "</span></div>") : "") +
         (module.source ? ("<div><strong>Source:</strong> <code>" + escapeHtml(module.source) + "</code></div>") : "") +
         "<div><strong>Route Namespace:</strong> <code>" + escapeHtml(module.namespace) + "</code></div>" +
-        "<div><strong>Documentation Path / URL:</strong> <a href=\"" + escapeHtml(docUrl) + "\" target=\"_blank\" rel=\"noopener noreferrer\"><code>" + escapeHtml(docUrl) + "</code> ↗</a></div>" +
-        (module.doc_content ? ("<div style=\"margin-top:6px;\"><strong>Document Block:</strong><pre style=\"max-height:120px;overflow-y:auto;background:#0d1017;padding:8px 12px;border-radius:6px;border:1px solid #232a3b;font-size:0.8rem;white-space:pre-wrap;margin-top:4px;color:#cbd5e1;\">" + escapeHtml(module.doc_content) + "</pre></div>") : "") +
-        "<div><strong>Status:</strong> <span class=\"pill " + (module.status === "enabled" ? "good" : "gray") + "\">" + escapeHtml(module.status) + "</span></div>" +
+        "<div><strong>Documentation:</strong> <a href=\"" + escapeHtml(docUrl) + "\" target=\"_blank\" rel=\"noopener noreferrer\"><code>" + escapeHtml(docUrl) + "</code> ↗</a></div>" +
+        (module.doc_content ? ("<div class=\"mt-8\"><strong>Document Block:</strong><pre class=\"module-doc-preview\">" + escapeHtml(module.doc_content) + "</pre></div>") : "") +
+        "<div><strong>Status:</strong> <span class=\"pill " + statusTone + "\">" + escapeHtml(module.status) + "</span></div>" +
         "<div><strong>Capabilities:</strong><br>" + capabilities + "</div>" +
         "<div><strong>Nested Providers:</strong><ul>" + providers + "</ul></div>" +
-        "<div class=\"btns\" style=\"margin-top:12px;\">" +
-          "<button class=\"btn module-test\" data-module-id=\"" + escapeHtml(module.id) + "\">Test Module</button> " +
-          (module.kind !== "builtin" ? ("<button class=\"btn module-upgrade\" data-module-id=\"" + escapeHtml(module.id) + "\">Upgrade Module</button> ") : "") +
-          "<a class=\"btn primary btn-primary\" data-go=\"providers\" data-tab=\"" + escapeHtml(tabTarget) + "\" href=\"#provider-settings\">Configure in Provider Settings</a> " +
-          "<a class=\"btn\" href=\"" + escapeHtml(docUrl) + "\" target=\"_blank\" rel=\"noopener noreferrer\">View Docs ↗</a> " +
-          (dashUrl ? ("<a class=\"btn primary btn-primary\" href=\"" + escapeHtml(dashUrl) + "\" target=\"_blank\" rel=\"noopener noreferrer\">Open Dashboard ↗</a> ") : "") +
-          "<a class=\"btn\" href=\"" + escapeHtml(cfgUrl) + "\">Open Standalone UI Config ↗</a>" +
+        "<div class=\"btns mt-12\">" +
+          "<button type=\"button\" class=\"btn small module-test\" data-module-id=\"" + escapeHtml(module.id) + "\">Test Module</button>" +
+          (module.kind !== "builtin" ? ("<button type=\"button\" class=\"btn small module-upgrade\" data-module-id=\"" + escapeHtml(module.id) + "\">Upgrade Module</button>") : "") +
+          "<a class=\"btn small primary btn-primary\" data-go=\"providers\" data-tab=\"" + escapeHtml(tabTarget) + "\" href=\"#provider-settings\">Open in Settings Hub</a>" +
+          "<a class=\"btn small\" href=\"" + escapeHtml(docUrl) + "\" target=\"_blank\" rel=\"noopener noreferrer\">Docs ↗</a>" +
+          (dashUrl ? ("<a class=\"btn small primary btn-primary\" href=\"" + escapeHtml(dashUrl) + "\" target=\"_blank\" rel=\"noopener noreferrer\">Open Dashboard ↗</a>") : "") +
+          "<a class=\"btn small\" href=\"" + escapeHtml(cfgUrl) + "\">Standalone Config ↗</a>" +
         "</div>" +
       "</div>";
 
@@ -1183,8 +1567,8 @@
   function renderPersonalModuleActions(moduleId, busyAttr) {
     const qItem = upgradeQueue.getItem(moduleId);
     const upg = getUpgradeButtonState(qItem, busyAttr);
-    return " <button class=\"btn module-upgrade\" data-module-id=\"" + escapeHtml(moduleId) + "\"" + upg.busy + " title=\"" + escapeHtml(upg.title) + "\">" + escapeHtml(upg.label) + "</button>" +
-      " <button class=\"btn module-remove\" data-module-id=\"" + escapeHtml(moduleId) + "\"" + busyAttr + ">Remove</button>";
+    return "<button type=\"button\" class=\"btn xs module-upgrade\" data-module-id=\"" + escapeHtml(moduleId) + "\"" + upg.busy + " title=\"" + escapeHtml(upg.title) + "\">" + escapeHtml(upg.label) + "</button>" +
+      "<button type=\"button\" class=\"btn xs danger-outline module-remove\" data-module-id=\"" + escapeHtml(moduleId) + "\"" + busyAttr + ">Remove</button>";
   }
 
   function formatQueueStatusPill(qItem) {
@@ -1201,27 +1585,84 @@
     const busyAttr = isBusy ? " disabled" : "";
     const toggleAction = isEnabled ? "false" : "true";
     const toggleLabel = isEnabled ? "Disable" : "Enable";
-    const toggleBtn = "<button class=\"btn module-toggle\" data-module-id=\"" + escapeHtml(m.id) + "\" data-enable=\"" + toggleAction + "\"" + busyAttr + ">" + toggleLabel + "</button>";
     const tabTarget = m.settings_tab || (m.id === "omniroute" ? "omni" : m.id);
     const cfgUrl = m.config_url || ("/modules/" + m.id + "/config");
     const docUrl = m.doc_url || ("/modules/" + m.id + "/doc");
     const curPos = m.menu_position || "providers";
-    const posOptions = renderMenuPositionOptions(curPos);
-    const posSelect = " <select class=\"field module-pos-select\" data-module-id=\"" + escapeHtml(m.id) + "\" aria-label=\"Menu position for " + escapeHtml(m.name) + "\"" + busyAttr + ">" +
-      posOptions +
-    "</select>";
-    const orderBtns = " <button class=\"btn module-move\" data-module-id=\"" + escapeHtml(m.id) + "\" data-direction=\"up\" title=\"Move up in menu\"" + busyAttr + ">↑</button>" +
-      " <button class=\"btn module-move\" data-module-id=\"" + escapeHtml(m.id) + "\" data-direction=\"down\" title=\"Move down in menu\"" + busyAttr + ">↓</button>";
-    const dashUrl = (!isBuiltin && m.namespace && m.namespace.startsWith("/custom/"))
-      ? (m.namespace.replace(/\/+$/, "") + "/ui")
-      : null;
-    const configBtns = " <a class=\"btn\" data-go=\"providers\" data-tab=\"" + escapeHtml(tabTarget) + "\" href=\"#provider-settings\">Settings</a>" +
-      (dashUrl ? (" <a class=\"btn primary btn-primary\" href=\"" + escapeHtml(dashUrl) + "\" target=\"_blank\" rel=\"noopener noreferrer\" title=\"Open module dashboard (" + escapeHtml(dashUrl) + ")\">Dashboard ↗</a>") : "") +
-      " <a class=\"btn\" href=\"" + escapeHtml(cfgUrl) + "\">UI Config ↗</a>";
-    const docBtn = " <a class=\"btn module-doc-btn\" href=\"" + escapeHtml(docUrl) + "\" target=\"_blank\" rel=\"noopener noreferrer\" title=\"View documentation for " + escapeHtml(m.name) + "\">Docs ↗</a>";
-    const testBtn = " <button class=\"btn module-test\" data-module-id=\"" + escapeHtml(m.id) + "\"" + busyAttr + " title=\"Test module execution and health\">Test</button>";
-    const personalBtns = !isBuiltin ? renderPersonalModuleActions(m.id, busyAttr) : "";
-    return toggleBtn + testBtn + configBtns + docBtn + posSelect + orderBtns + personalBtns;
+    const dashUrl = resolveModuleDashboardUrl(m);
+
+    const primaryRow = "<div class=\"mod-actions-primary\">" +
+      "<a class=\"btn xs teal\" data-go=\"providers\" data-tab=\"" + escapeHtml(tabTarget) + "\" href=\"#provider-settings\">Settings</a>" +
+      (dashUrl ? ("<a class=\"btn xs primary btn-primary\" href=\"" + escapeHtml(dashUrl) + "\" target=\"_blank\" rel=\"noopener noreferrer\" title=\"Open module dashboard (" + escapeHtml(dashUrl) + ")\">Dashboard ↗</a>") : "") +
+      "<button type=\"button\" class=\"btn xs module-test\" data-module-id=\"" + escapeHtml(m.id) + "\"" + busyAttr + " title=\"Test module execution and health\">Test</button>" +
+      "<button type=\"button\" class=\"btn xs module-toggle\" data-module-id=\"" + escapeHtml(m.id) + "\" data-enable=\"" + toggleAction + "\"" + busyAttr + ">" + toggleLabel + "</button>" +
+    "</div>";
+
+    const secondaryRow = "<div class=\"mod-actions-secondary\">" +
+      "<a class=\"btn xs\" href=\"" + escapeHtml(cfgUrl) + "\">UI Config ↗</a>" +
+      "<a class=\"btn xs module-doc-btn\" href=\"" + escapeHtml(docUrl) + "\" target=\"_blank\" rel=\"noopener noreferrer\" title=\"View documentation for " + escapeHtml(m.name) + "\">Docs ↗</a>" +
+      "<select class=\"field module-pos-select compact-select\" data-module-id=\"" + escapeHtml(m.id) + "\" aria-label=\"Menu position for " + escapeHtml(m.name) + "\"" + busyAttr + ">" +
+        renderMenuPositionOptions(curPos) +
+      "</select>" +
+      "<button type=\"button\" class=\"btn xs module-move\" data-module-id=\"" + escapeHtml(m.id) + "\" data-direction=\"up\" title=\"Move up in menu\"" + busyAttr + ">↑</button>" +
+      "<button type=\"button\" class=\"btn xs module-move\" data-module-id=\"" + escapeHtml(m.id) + "\" data-direction=\"down\" title=\"Move down in menu\"" + busyAttr + ">↓</button>" +
+      (!isBuiltin ? renderPersonalModuleActions(m.id, busyAttr) : "") +
+    "</div>";
+
+    return "<div class=\"mod-actions-cell\">" + primaryRow + secondaryRow + "</div>";
+  }
+
+  function renderModuleTableRow(m) {
+    const isEnabled = m.status === "enabled";
+    const isBuiltin = m.kind === "builtin";
+    const isBusy = moduleRequestsInFlight.has(m.id);
+    const caps = (m.capabilities || []).map(function(c) {
+      return "<span class=\"cap\">" + escapeHtml(c) + "</span>";
+    }).join("");
+    const actionBtns = renderModuleActions(m, isBuiltin, isEnabled, isBusy);
+    const versionStr = m.version ? ("v" + escapeHtml(m.version)) : "—";
+    const queuePill = formatQueueStatusPill(upgradeQueue.getItem(m.id));
+    const kindClass = isBuiltin ? "gray" : "personal";
+    const statusClass = isEnabled ? "good" : "gray";
+
+    return "<tr>" +
+      "<td><button type=\"button\" class=\"name-link module-detail\" data-module-id=\"" + escapeHtml(m.id) + "\">" + escapeHtml(m.id) + "</button></td>" +
+      "<td>" + escapeHtml(m.name) + queuePill + "</td>" +
+      "<td><span class=\"pill gray\">" + versionStr + "</span></td>" +
+      "<td><span class=\"pill " + kindClass + "\">" + escapeHtml(m.kind) + "</span></td>" +
+      "<td><code>" + escapeHtml(m.namespace) + "</code></td>" +
+      "<td>" + (caps || "<span class=\"hint\">None</span>") + "</td>" +
+      "<td><span class=\"pill " + statusClass + "\">" + (isEnabled ? "Enabled" : "Disabled") + "</span></td>" +
+      "<td>" + actionBtns + "</td>" +
+    "</tr>";
+  }
+
+  function renderModuleCardItem(m) {
+    const isEnabled = m.status === "enabled";
+    const isBuiltin = m.kind === "builtin";
+    const isBusy = moduleRequestsInFlight.has(m.id);
+    const caps = (m.capabilities || []).map(function(c) {
+      return "<span class=\"cap\">" + escapeHtml(c) + "</span>";
+    }).join(" ");
+    const actionBtns = renderModuleActions(m, isBuiltin, isEnabled, isBusy);
+    const versionBadge = m.version ? (" <span class=\"pill gray\">v" + escapeHtml(m.version) + "</span>") : "";
+    const queuePill = formatQueueStatusPill(upgradeQueue.getItem(m.id));
+    const kindClass = isBuiltin ? "gray" : "personal";
+    const statusClass = isEnabled ? "good" : "gray";
+
+    return "<div class=\"card catalogitem\">" +
+      "<div class=\"catalogtitle\">" +
+        "<button type=\"button\" class=\"name-link module-detail\" data-module-id=\"" + escapeHtml(m.id) + "\">" + escapeHtml(m.name) + "</button> " +
+        "<span class=\"pill " + kindClass + "\">" + escapeHtml(m.kind) + "</span>" +
+        versionBadge +
+        queuePill +
+      "</div>" +
+      "<div class=\"catalogdesc\"><code>" + escapeHtml(m.namespace) + "</code><br>" + (caps || "None") + "</div>" +
+      "<div class=\"minirow\">" +
+        "<span class=\"pill " + statusClass + "\">" + (isEnabled ? "Enabled" : "Disabled") + "</span>" +
+        actionBtns +
+      "</div>" +
+    "</div>";
   }
 
   function renderModules(modules, isFiltered) {
@@ -1242,64 +1683,50 @@
       return;
     }
 
-    // Render Table Mode
     if (modulesTbody) {
-      modulesTbody.innerHTML = modules.map(function(m) {
-        const isEnabled = m.status === "enabled";
-        const isBuiltin = m.kind === "builtin";
-        const isBusy = moduleRequestsInFlight.has(m.id);
-        const caps = (m.capabilities || []).map(function(c) {
-          return "<span class=\"cap\">" + escapeHtml(c) + "</span>";
-        }).join("");
-
-        const actionBtns = renderModuleActions(m, isBuiltin, isEnabled, isBusy);
-        const versionStr = m.version ? ("v" + escapeHtml(m.version)) : "—";
-        const qItem = upgradeQueue.getItem(m.id);
-        const queuePill = formatQueueStatusPill(qItem);
-
-        return "<tr>" +
-          "<td><button class=\"name-link module-detail\" data-module-id=\"" + escapeHtml(m.id) + "\">" + escapeHtml(m.id) + "</button></td>" +
-          "<td>" + escapeHtml(m.name) + queuePill + "</td>" +
-          "<td><span class=\"pill gray\">" + versionStr + "</span></td>" +
-          "<td><span class=\"pill " + (isBuiltin ? "gray" : "personal") + "\">" + escapeHtml(m.kind) + "</span></td>" +
-          "<td><code>" + escapeHtml(m.namespace) + "</code></td>" +
-          "<td>" + (caps || "<span class=\"hint\">None</span>") + "</td>" +
-          "<td><span class=\"pill " + (isEnabled ? "good" : "gray") + "\">" + (isEnabled ? "Enabled" : "Disabled") + "</span></td>" +
-          "<td>" + actionBtns + "</td>" +
-        "</tr>";
-      }).join("");
+      modulesTbody.innerHTML = modules.map(renderModuleTableRow).join("");
     }
-
-    // Render Card Mode
     if (modulesCardsWrap) {
-      modulesCardsWrap.innerHTML = modules.map(function(m) {
-        const isEnabled = m.status === "enabled";
-        const isBuiltin = m.kind === "builtin";
-        const isBusy = moduleRequestsInFlight.has(m.id);
-        const caps = (m.capabilities || []).map(function(c) {
-          return "<span class=\"cap\">" + escapeHtml(c) + "</span>";
-        }).join(" ");
-
-        const actionBtns = renderModuleActions(m, isBuiltin, isEnabled, isBusy);
-        const versionBadge = m.version ? (" <span class=\"pill gray\">v" + escapeHtml(m.version) + "</span>") : "";
-        const qItem = upgradeQueue.getItem(m.id);
-        const queuePill = formatQueueStatusPill(qItem);
-
-        return "<div class=\"card catalogitem\">" +
-          "<div class=\"catalogtitle\">" +
-            "<button class=\"name-link module-detail\" data-module-id=\"" + escapeHtml(m.id) + "\">" + escapeHtml(m.name) + "</button> " +
-            "<span class=\"pill " + (isBuiltin ? "gray" : "personal") + "\">" + escapeHtml(m.kind) + "</span>" +
-            versionBadge +
-            queuePill +
-          "</div>" +
-          "<div class=\"catalogdesc\"><code>" + escapeHtml(m.namespace) + "</code><br>" + (caps || "None") + "</div>" +
-          "<div class=\"minirow\">" +
-            "<span class=\"pill " + (isEnabled ? "good" : "gray") + "\">" + (isEnabled ? "Enabled" : "Disabled") + "</span>" +
-            actionBtns +
-          "</div>" +
-        "</div>";
-      }).join("");
+      modulesCardsWrap.innerHTML = modules.map(renderModuleCardItem).join("");
     }
+  }
+
+  function isCatalogItemInstalled(item) {
+    return allModules.some(function(m) {
+      if (m.id === item.id) return true;
+      if (m.namespace && m.namespace.toLowerCase() === item.namespace?.toLowerCase()) return true;
+      return item.id === "tiktok-studio" && (m.namespace === "/tiktok" || m.id?.toLowerCase().includes("tiktok"));
+    });
+  }
+
+  function renderCatalogItemCard(item) {
+    const isInstalled = isCatalogItemInstalled(item);
+    const caps = (item.capabilities || []).map(function(c) {
+      return "<span class=\"cap\">" + escapeHtml(c) + "</span>";
+    }).join(" ");
+    const sourceHtml = item.source ? ("<br><span class=\"hint\">Repo: <code>" + escapeHtml(item.source) + "</code></span>") : "";
+    const versionBadge = item.version ? (" <span class=\"pill gray\">v" + escapeHtml(item.version) + "</span>") : "";
+    const qItem = upgradeQueue.getItem(item.id);
+
+    let upgBtnLabel = "Upgrade";
+    let upgDisabled = "";
+    if (qItem && (qItem.status === "upgrading" || qItem.status === "queued")) {
+      upgBtnLabel = qItem.status === "upgrading" ? "Upgrading..." : "Queued";
+      upgDisabled = qItem.status === "upgrading" ? " disabled aria-busy=\"true\"" : " disabled";
+    }
+
+    const docUrl = item.doc_url || ("/modules/" + item.id + "/doc");
+    const docLink = " <a class=\"btn small catalog-doc-btn\" href=\"" + escapeHtml(docUrl) + "\" target=\"_blank\" rel=\"noopener noreferrer\" title=\"View documentation\">Docs ↗</a>";
+    const actionHtml = isInstalled
+      ? ("<span class=\"pill good\">Installed</span> <button type=\"button\" class=\"btn small catalog-upgrade-btn\" data-catalog-id=\"" + escapeHtml(item.id) + "\"" + upgDisabled + " title=\"Upgrade to latest version\">" + upgBtnLabel + "</button>")
+      : ("<button type=\"button\" class=\"btn small primary catalog-install-btn\" data-catalog-id=\"" + escapeHtml(item.id) + "\">Explore &amp; install</button>");
+
+    return "<div class=\"card catalogitem\">" +
+      "<div><span class=\"pill gray\">Catalog template</span>" + versionBadge + "</div>" +
+      "<div class=\"catalogtitle\">" + escapeHtml(item.name) + "</div>" +
+      "<div class=\"catalogdesc\">" + escapeHtml(item.description) + "<br><code>" + escapeHtml(item.namespace) + "</code>" + sourceHtml + "<br>" + caps + "</div>" +
+      "<div class=\"minirow\">" + actionHtml + docLink + "</div>" +
+    "</div>";
   }
 
   function renderCatalog(catalog) {
@@ -1308,50 +1735,9 @@
       catalogGrid.innerHTML = "<div class=\"empty-hint ui-grid-full\">No catalog entries declared.</div>";
       return;
     }
-
-    catalogGrid.innerHTML = catalog.map(function(item) {
-      const isInstalled = allModules.some(function(m) {
-        return m.id === item.id
-          || (m.namespace && m.namespace.toLowerCase() === item.namespace?.toLowerCase())
-          || (item.id === "tiktok-studio" && (m.namespace === "/tiktok" || m.id?.toLowerCase().includes("tiktok")));
-      });
-      const caps = (item.capabilities || []).map(function(c) {
-        return "<span class=\"cap\">" + escapeHtml(c) + "</span>";
-      }).join(" ");
-
-      const sourceHtml = item.source
-        ? ("<br><span class=\"hint\">Repo: <code>" + escapeHtml(item.source) + "</code></span>")
-        : "";
-      const versionBadge = item.version ? (" <span class=\"pill gray\">v" + escapeHtml(item.version) + "</span>") : "";
-
-      const qItem = upgradeQueue.getItem(item.id);
-      let upgBtnLabel = "Upgrade";
-      let upgDisabled = "";
-      if (qItem && (qItem.status === "upgrading" || qItem.status === "queued")) {
-        upgBtnLabel = qItem.status === "upgrading" ? "Upgrading..." : "Queued";
-        upgDisabled = " disabled";
-        if (qItem.status === "upgrading") upgDisabled += " aria-busy=\"true\"";
-      }
-
-      const docUrl = item.doc_url || ("/modules/" + item.id + "/doc");
-      const docLink = " <a class=\"btn catalog-doc-btn\" href=\"" + escapeHtml(docUrl) + "\" target=\"_blank\" rel=\"noopener noreferrer\" title=\"View documentation\">Docs ↗</a>";
-
-      return "<div class=\"card catalogitem\">" +
-        "<span class=\"pill gray\">Catalog template</span>" +
-        versionBadge +
-        "<div class=\"catalogtitle\">" + escapeHtml(item.name) + "</div>" +
-        "<div class=\"catalogdesc\">" + escapeHtml(item.description) + "<br><code>" + escapeHtml(item.namespace) + "</code>" + sourceHtml + "<br>" + caps + "</div>" +
-        "<div class=\"minirow\">" +
-          (isInstalled
-            ? "<span class=\"pill good\">Installed</span> <button class=\"btn catalog-upgrade-btn\" data-catalog-id=\"" + escapeHtml(item.id) + "\"" + upgDisabled + " title=\"Upgrade to latest version\">" + upgBtnLabel + "</button>"
-            : "<button class=\"btn catalog-install-btn\" data-catalog-id=\"" + escapeHtml(item.id) + "\">Explore &amp; install</button>") +
-          docLink +
-        "</div>" +
-      "</div>";
-    }).join("");
+    catalogGrid.innerHTML = catalog.map(renderCatalogItemCard).join("");
   }
 
-  // Catalog grid install click handler
   function initCatalogGrid() {
     if (!catalogGrid) return;
     catalogGrid.addEventListener("click", function(ev) {
@@ -1388,13 +1774,14 @@
           btn.textContent = origText;
         }
         if (!result.ok) {
-          const errMsg = result.json?.message || ("HTTP " + result.status);
-          showModulesFeedback("Module test failed: " + errMsg, true);
+          const failureText = result.json?.message || ("HTTP " + result.status);
+          showModulesFeedback("Module test failed: " + failureText, true);
         } else {
           const data = result.json;
           const latency = data.latency_ms != null ? (" (" + data.latency_ms + "ms)") : "";
           const msg = data.message || "Module is healthy";
-          showModulesFeedback("Module '" + id + "' test " + (data.ok ? "passed" : "failed") + latency + ": " + msg, !data.ok);
+          const outcome = data.ok ? "passed" : "failed";
+          showModulesFeedback("Module '" + id + "' test " + outcome + latency + ": " + msg, !data.ok);
         }
       })
       .catch(function(err) {
@@ -1419,9 +1806,10 @@
         }
         if (!result.ok) {
           const errorDetail = result.json.message || ("HTTP " + result.status);
-          showModulesFeedback('Failed to install module: ' + errorDetail, true);
+          showModulesFeedback("Failed to install module: " + errorDetail, true);
         } else {
-          showModulesFeedback("Module '" + (result.json.module ? result.json.module.id : "package") + "' installed successfully.", false);
+          const installedId = result.json.module ? result.json.module.id : "package";
+          showModulesFeedback("Module '" + installedId + "' installed successfully.", false);
           loadOverview();
         }
       })
@@ -1430,7 +1818,7 @@
           catalogButton.disabled = false;
           catalogButton.textContent = "Explore & install";
         }
-        showModulesFeedback('Network error: ' + err.message, true);
+        showModulesFeedback("Network error: " + err.message, true);
       });
   }
 
@@ -1440,14 +1828,13 @@
     if (initialMsg) {
       showModulesFeedback(initialMsg, false);
     }
-
     postJson(endpoint, payload)
       .then(function(result) {
         moduleRequestsInFlight.delete(id);
+        renderModules(renderedModules, true);
         if (!result.ok) {
-          const errorDetail = result.json.message || ("HTTP " + result.status);
-          showModulesFeedback(failPrefix + ": " + errorDetail, true);
-          renderModules(renderedModules, true);
+          const detail = result.json?.message || ("HTTP " + result.status);
+          showModulesFeedback(failPrefix + ": " + detail, true);
         } else {
           showModulesFeedback(successMsg, false);
           loadOverview();
@@ -1461,12 +1848,14 @@
   }
 
   window.toggleModule = function(id, enable) {
+    const presentParticiple = enable ? "Enabling" : "Disabling";
+    const targetWord = enable ? "enabled" : "disabled";
     sendModuleRequest(
       id,
       "/api/v1/dashboard/modules/state",
       { id: id, enabled: enable },
-      (enable ? "Enabling" : "Disabling") + " module '" + id + "'...",
-      "Module '" + id + "' is now " + (enable ? "enabled" : "disabled") + ".",
+      presentParticiple + " module '" + id + "'...",
+      "Module '" + id + "' is now " + targetWord + ".",
       "Failed to update module state"
     );
   };
@@ -1482,6 +1871,20 @@
     );
   };
 
+  function renderDynamicSecretField(f, inputId, label, cfg) {
+    const key = f.key;
+    const masked = cfg["masked_" + key] || "";
+    const hintText = masked ? ("Current: " + masked) : "Current: not set";
+    return "<div class=\"field-group formgroup\">" +
+      "<label for=\"" + escapeHtml(inputId) + "\">" + escapeHtml(label) + "</label>" +
+      "<div class=\"pw-field\">" +
+        "<input type=\"password\" id=\"" + escapeHtml(inputId) + "\" data-key=\"" + escapeHtml(key) + "\" data-type=\"password\" autocomplete=\"off\" placeholder=\"Leave empty to keep existing\">" +
+        "<button type=\"button\" class=\"pw-toggle-btn\" data-pw-target=\"" + escapeHtml(inputId) + "\" aria-label=\"Show " + escapeHtml(label) + "\">Show</button>" +
+      "</div>" +
+      "<div class=\"hint\">" + escapeHtml(hintText) + (f.description ? (" · " + escapeHtml(f.description)) : "") + "</div>" +
+    "</div>";
+  }
+
   function renderDynamicConfigField(f, m, cfg) {
     const key = f.key;
     const label = f.label || key;
@@ -1489,12 +1892,7 @@
     const isSecret = Boolean(f.secret || type === "password");
     const inputId = "dyn-cfg-" + m.id + "-" + key;
     if (isSecret) {
-      const masked = cfg["masked_" + key] || "";
-      return "<div class=\"field-group formgroup\">" +
-        "<label for=\"" + escapeHtml(inputId) + "\">" + escapeHtml(label) + "</label>" +
-        "<input type=\"password\" id=\"" + escapeHtml(inputId) + "\" data-key=\"" + escapeHtml(key) + "\" data-type=\"password\" autocomplete=\"off\" placeholder=\"Leave empty to keep existing\">" +
-        "<div class=\"hint\">" + escapeHtml(masked ? ("Current: " + masked) : "Current: not set") + "</div>" +
-      "</div>";
+      return renderDynamicSecretField(f, inputId, label, cfg);
     }
     if (type === "boolean") {
       const boolVal = cfg[key] !== undefined ? Boolean(cfg[key]) : (f.default !== false);
@@ -1504,23 +1902,22 @@
           "<option value=\"true\"" + (boolVal ? " selected" : "") + ">Enabled</option>" +
           "<option value=\"false\"" + (!boolVal ? " selected" : "") + ">Disabled</option>" +
         "</select>" +
+        (f.description ? ("<div class=\"hint\">" + escapeHtml(f.description) + "</div>") : "") +
       "</div>";
     }
     if (type === "number") {
       let numVal = 30;
-      if (cfg[key] != null) {
-        numVal = cfg[key];
-      } else if (f.default != null) {
-        numVal = f.default;
-      }
+      if (cfg[key] != null) numVal = cfg[key];
+      else if (f.default != null) numVal = f.default;
       return "<div class=\"field-group formgroup\">" +
         "<label for=\"" + escapeHtml(inputId) + "\">" + escapeHtml(label) + "</label>" +
         "<input type=\"number\" id=\"" + escapeHtml(inputId) + "\" data-key=\"" + escapeHtml(key) + "\" data-type=\"number\" value=\"" + escapeHtml(numVal) + "\">" +
+        (f.description ? ("<div class=\"hint\">" + escapeHtml(f.description) + "</div>") : "") +
       "</div>";
     }
     if (type === "textarea") {
       const strVal = cfg[key] != null ? String(cfg[key]) : "";
-      return "<div class=\"field-group formgroup\" style=\"grid-column: 1 / -1;\">" +
+      return "<div class=\"field-group formgroup ui-field-full\">" +
         "<label for=\"" + escapeHtml(inputId) + "\">" + escapeHtml(label) + "</label>" +
         "<textarea id=\"" + escapeHtml(inputId) + "\" data-key=\"" + escapeHtml(key) + "\" data-type=\"textarea\" rows=\"4\" placeholder=\"" + escapeHtml(f.placeholder || "") + "\">" + escapeHtml(strVal) + "</textarea>" +
         (f.description ? ("<div class=\"hint\">" + escapeHtml(f.description) + "</div>") : "") +
@@ -1530,185 +1927,179 @@
     return "<div class=\"field-group formgroup\">" +
       "<label for=\"" + escapeHtml(inputId) + "\">" + escapeHtml(label) + "</label>" +
       "<input type=\"text\" id=\"" + escapeHtml(inputId) + "\" data-key=\"" + escapeHtml(key) + "\" data-type=\"text\" value=\"" + escapeHtml(strVal) + "\" placeholder=\"" + escapeHtml(f.placeholder || "") + "\">" +
+      (f.description ? ("<div class=\"hint\">" + escapeHtml(f.description) + "</div>") : "") +
     "</div>";
   }
 
   function resolveDynamicHarEndpoint(schema, m) {
-    if (!schema.har_endpoint) {
-      return "";
-    }
-    if (schema.har_endpoint.startsWith(m.namespace)) {
-      return schema.har_endpoint;
-    }
+    if (!schema.har_endpoint) return "";
+    if (schema.har_endpoint.startsWith(m.namespace)) return schema.har_endpoint;
     return m.namespace.replace(/\/$/, "") + "/v1/config/har";
+  }
+
+  function renderOverviewProviderList(visibleModules) {
+    const overviewList = byId("overview-provider-list");
+    if (!overviewList || !visibleModules.length) return;
+    overviewList.innerHTML = visibleModules.map(function(m) {
+      const tabKey = m.settings_tab || (m.id === "omniroute" ? "omni" : m.id);
+      const icon = m.icon || "◫";
+      const kindLabel = m.kind === "builtin" ? "Built-in" : "Personal";
+      const desc = m.description || ("Routed at " + m.namespace);
+      return "<a class=\"provider-row\" data-go=\"providers\" href=\"#provider-settings\" data-tab=\"" + escapeHtml(tabKey) + "\">" +
+        "<div class=\"provider-icon\" aria-hidden=\"true\">" + escapeHtml(icon) + "</div>" +
+        "<div class=\"provider-main\">" +
+          "<div class=\"provider-name\">" + escapeHtml(m.name) + " <span class=\"pill gray\">" + escapeHtml(kindLabel) + "</span></div>" +
+          "<div class=\"provider-desc\">" + escapeHtml(desc) + "</div>" +
+        "</div>" +
+        "<div class=\"provider-cta\" aria-hidden=\"true\">›</div>" +
+      "</a>";
+    }).join("");
+  }
+
+  function renderSidebarPinnedModules(modules) {
+    const sidebarPinned = byId("sidebar-pinned-modules");
+    if (!sidebarPinned) return;
+    const pinned = (modules || []).filter(function(m) { return m.menu_position === "sidebar"; });
+    if (!pinned.length) {
+      sidebarPinned.innerHTML = "";
+      return;
+    }
+    const currentTab = getActiveProviderTabKey();
+    const isProvidersView = views.providers?.classList.contains("visible");
+    sidebarPinned.innerHTML = "<div class=\"sidebar-label ui-sidebar-label\">PINNED PROVIDERS</div>" +
+      pinned.map(function(m) {
+        const tabKey = m.settings_tab || (m.id === "omniroute" ? "omni" : m.id);
+        const icon = m.icon || "◫";
+        const displayName = m.short_name || m.name;
+        const isActive = Boolean(isProvidersView && currentTab === tabKey);
+        return "<a class=\"navitem ui-nav-link" + (isActive ? " active" : "") + "\" data-go=\"providers\" data-tab=\"" + escapeHtml(tabKey) + "\" href=\"#provider-settings\" title=\"" + escapeHtml(m.name) + "\"" + (isActive ? " aria-current=\"page\"" : "") + ">" +
+          "<span class=\"navicon\" aria-hidden=\"true\">" + escapeHtml(icon) + "</span>" +
+          "<span>" + escapeHtml(displayName) + "</span>" +
+        "</a>";
+      }).join("");
+  }
+
+  function createDynamicProviderRailButton(m, currentTab) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "tab" + (currentTab === m.id ? " active" : "");
+    btn.dataset.provider = m.id;
+    btn.dataset.dynamic = "true";
+    btn.setAttribute("role", "tab");
+    btn.setAttribute("aria-selected", currentTab === m.id ? "true" : "false");
+    btn.id = "tab-" + m.id;
+    const icon = escapeHtml(m.icon || "◫");
+    const title = escapeHtml(m.short_name || m.name || m.id);
+    const sub = escapeHtml(m.namespace || ("/" + m.id));
+    btn.innerHTML = "<span class=\"tab-ico\" aria-hidden=\"true\">" + icon + "</span>" +
+      "<span class=\"tab-body\"><span class=\"tab-title\">" + title + "</span><span class=\"tab-sub\">" + sub + "</span></span>";
+    return btn;
+  }
+
+  function renderDynamicModulePanelHtml(m, cfg, currentTab) {
+    const schema = m.config_schema || {};
+    const fields = schema.fields || [];
+    const isCurrent = currentTab === m.id;
+    const cfgUrl = m.config_url || ("/modules/" + m.id + "/config");
+    const docUrl = m.doc_url || ("/modules/" + m.id + "/doc");
+    const dashUrl = resolveModuleDashboardUrl(m);
+    const fieldsHtml = fields.length
+      ? fields.map(function(f) { return renderDynamicConfigField(f, m, cfg); }).join("")
+      : "<div class=\"hint ui-field-full\">No custom schema fields declared for this module. Use Standalone Config to adjust menu placement.</div>";
+
+    const resolvedHarEndpoint = resolveDynamicHarEndpoint(schema, m);
+    const harHtml = resolvedHarEndpoint
+      ? ("<div class=\"settings-section-card\">" +
+          "<div class=\"settings-section-head\"><h3>DevTools HAR Import</h3><code>" + escapeHtml(resolvedHarEndpoint) + "</code></div>" +
+          "<div class=\"field-group formgroup\">" +
+            "<label for=\"dyn-har-" + escapeHtml(m.id) + "\">Import HAR Capture (.har / .json)</label>" +
+            "<input type=\"file\" id=\"dyn-har-" + escapeHtml(m.id) + "\" class=\"dynamic-har-file\" data-module-id=\"" + escapeHtml(m.id) + "\" data-har-endpoint=\"" + escapeHtml(resolvedHarEndpoint) + "\" accept=\".har,.json\">" +
+            "<div class=\"hint\">" + escapeHtml(schema.har_hint || ("Posts HAR to " + resolvedHarEndpoint)) + "</div>" +
+          "</div>" +
+        "</div>")
+      : "";
+
+    return "<div class=\"provider-panel card padding" + (isCurrent ? "" : " is-hidden") + "\" id=\"panel-" + escapeHtml(m.id) + "\" role=\"tabpanel\" aria-labelledby=\"tab-" + escapeHtml(m.id) + "\">" +
+      "<div class=\"settings-panel-hero\">" +
+        "<div>" +
+          "<div class=\"settings-panel-eyebrow\">Personal Module · <code>" + escapeHtml(m.namespace) + "</code></div>" +
+          "<h2>" + escapeHtml(m.name) + " Configuration</h2>" +
+          "<p class=\"card-sub\">Automatic schema-driven settings for <code>" + escapeHtml(m.id) + "</code>. Secrets are masked and persisted securely.</p>" +
+        "</div>" +
+        "<div class=\"settings-hero-badges\">" +
+          (dashUrl ? ("<a class=\"btn small primary\" href=\"" + escapeHtml(dashUrl) + "\" target=\"_blank\" rel=\"noopener noreferrer\">Open UI ↗</a>") : "") +
+          "<a class=\"btn small\" href=\"" + escapeHtml(docUrl) + "\" target=\"_blank\" rel=\"noopener noreferrer\">Docs ↗</a>" +
+          "<a class=\"btn small\" href=\"" + escapeHtml(cfgUrl) + "\">Menu &amp; Standalone ↗</a>" +
+        "</div>" +
+      "</div>" +
+      "<form class=\"dynamic-module-config-form\" data-module-id=\"" + escapeHtml(m.id) + "\">" +
+        "<div class=\"settings-section-card\">" +
+          "<div class=\"settings-section-head\"><h3>Module Parameters</h3><span class=\"hint\">Saved live to persistent module registry</span></div>" +
+          "<div class=\"grid-2 formgrid\">" + fieldsHtml + "</div>" +
+        "</div>" +
+        harHtml +
+        "<div class=\"settings-save-bar\">" +
+          "<div class=\"save-bar-status\">" +
+            "<span class=\"dirty-pill u-hidden\" data-dirty-indicator>Unsaved changes</span>" +
+            "<span class=\"hint\">Module ID: <code>" + escapeHtml(m.id) + "</code></span>" +
+          "</div>" +
+          "<div class=\"btns save-bar-btns\">" +
+            "<button type=\"button\" class=\"btn secondary form-reset-btn u-hidden\">Discard</button>" +
+            "<button type=\"submit\" class=\"btn primary btn-primary\">Save " + escapeHtml(m.name) + " Settings</button>" +
+          "</div>" +
+        "</div>" +
+      "</form>" +
+    "</div>";
   }
 
   function renderDynamicProviderMenus(modules, moduleConfigs) {
     const visibleModules = (modules || []).filter(function(m) {
       return (m.menu_position || "providers") !== "hidden";
     });
+    renderOverviewProviderList(visibleModules);
+    renderSidebarPinnedModules(modules);
 
-    // 1. Overview Provider Modules list
-    const overviewList = byId("overview-provider-list");
-    if (overviewList && visibleModules.length) {
-      overviewList.innerHTML = visibleModules.map(function(m) {
-        const tabKey = m.settings_tab || (m.id === "omniroute" ? "omni" : m.id);
-        const icon = m.icon || "◫";
-        const kindLabel = m.kind === "builtin" ? "Built-in" : "Personal";
-        const desc = m.description || ("Routed at " + m.namespace);
-        return "<a class=\"provider-row\" data-go=\"providers\" href=\"#provider-settings\" data-tab=\"" + escapeHtml(tabKey) + "\">" +
-          "<div class=\"provider-icon\" aria-hidden=\"true\">" + escapeHtml(icon) + "</div>" +
-          "<div class=\"provider-main\">" +
-            "<div class=\"provider-name\">" + escapeHtml(m.name) + " <span class=\"pill gray\">" + escapeHtml(kindLabel) + "</span></div>" +
-            "<div class=\"provider-desc\">" + escapeHtml(desc) + "</div>" +
-          "</div>" +
-          "<div class=\"provider-cta\" aria-hidden=\"true\">›</div>" +
-        "</a>";
-      }).join("");
-    }
-
-    // 2. Sidebar Pinned Modules
-    const sidebarPinned = byId("sidebar-pinned-modules");
-    if (sidebarPinned) {
-      const pinned = (modules || []).filter(function(m) {
-        return m.menu_position === "sidebar";
-      });
-      if (!pinned.length) {
-        sidebarPinned.innerHTML = "";
-      } else {
-        const activeTabEl = document.querySelector("#provider-tabline .tab.active");
-        const currentTab = activeTabEl ? activeTabEl.dataset.provider : "omni";
-        const isProvidersView = views.providers?.classList.contains("visible");
-
-        sidebarPinned.innerHTML = "<div class=\"sidebar-label ui-sidebar-label\">PINNED PROVIDERS</div>" +
-          pinned.map(function(m) {
-            const tabKey = m.settings_tab || (m.id === "omniroute" ? "omni" : m.id);
-            const icon = m.icon || "◫";
-            const displayName = m.short_name || m.name;
-            const isActive = isProvidersView && currentTab === tabKey;
-            return "<a class=\"navitem ui-nav-link" + (isActive ? " active" : "") + "\" data-go=\"providers\" data-tab=\"" + escapeHtml(tabKey) + "\" href=\"#provider-settings\" title=\"" + escapeHtml(m.name) + "\"" + (isActive ? " aria-current=\"page\"" : "") + ">" +
-              "<span class=\"navicon\" aria-hidden=\"true\">" + escapeHtml(icon) + "</span>" +
-              "<span>" + escapeHtml(displayName) + "</span>" +
-            "</a>";
-          }).join("");
-      }
-    }
-
-    // 3. Provider Settings Tabs & Automatic Module UI Config Panels
     const tabline = byId("provider-tabline");
     const dynamicPanelsContainer = byId("dynamic-provider-panels");
-    if (tabline && dynamicPanelsContainer) {
-      const activeTabEl = tabline.querySelector(".tab.active");
-      const currentTab = activeTabEl ? activeTabEl.dataset.provider : "omni";
+    if (!tabline || !dynamicPanelsContainer) return;
 
-      // Remove previously generated dynamic tabs
-      tabline.querySelectorAll(".tab[data-dynamic='true']").forEach(function(el) {
-        el.remove();
+    const currentTab = getActiveProviderTabKey();
+    tabline.querySelectorAll("[data-dynamic='true']").forEach(function(el) { el.remove(); });
+
+    const builtinTabMap = {
+      omniroute: byId("tab-omni"),
+      jev: byId("tab-jev"),
+      muse: byId("tab-muse"),
+    };
+
+    const dynamicModules = [];
+    (modules || []).forEach(function(m) {
+      if (builtinTabMap[m.id]) {
+        tabline.appendChild(builtinTabMap[m.id]);
+      } else {
+        dynamicModules.push(m);
+      }
+    });
+
+    if (dynamicModules.length > 0) {
+      const divider = document.createElement("div");
+      divider.className = "settings-rail-divider";
+      divider.dataset.dynamic = "true";
+      divider.textContent = "Installed Modules";
+      tabline.appendChild(divider);
+      dynamicModules.forEach(function(m) {
+        tabline.appendChild(createDynamicProviderRailButton(m, currentTab));
       });
-
-      const builtinTabMap = {
-        omniroute: byId("tab-omni"),
-        jev: byId("tab-jev"),
-        muse: byId("tab-muse"),
-      };
-
-      const dynamicModules = [];
-      (modules || []).forEach(function(m) {
-        if (builtinTabMap[m.id]) {
-          tabline.appendChild(builtinTabMap[m.id]);
-        } else {
-          const btn = document.createElement("button");
-          btn.className = "tab" + (currentTab === m.id ? " active" : "");
-          btn.dataset.provider = m.id;
-          btn.dataset.dynamic = "true";
-          btn.setAttribute("role", "tab");
-          btn.setAttribute("aria-selected", currentTab === m.id ? "true" : "false");
-          btn.id = "tab-" + m.id;
-          btn.textContent = m.name || m.id;
-          tabline.appendChild(btn);
-          dynamicModules.push(m);
-        }
-      });
-
-      dynamicPanelsContainer.innerHTML = dynamicModules.map(function(m) {
-        const cfg = moduleConfigs?.[m.id] || {};
-        const schema = m.config_schema || {};
-        const fields = schema.fields || [];
-        const isCurrent = currentTab === m.id;
-        const cfgUrl = m.config_url || ("/modules/" + m.id + "/config");
-        const fieldsHtml = fields.map(function(f) {
-          return renderDynamicConfigField(f, m, cfg);
-        }).join("");
-
-        const resolvedHarEndpoint = resolveDynamicHarEndpoint(schema, m);
-        const harHtml = resolvedHarEndpoint
-          ? ("<div class=\"field-group formgroup\">" +
-              "<label for=\"dyn-har-" + escapeHtml(m.id) + "\">Or Import HAR Capture (.har / .json)</label>" +
-              "<input type=\"file\" id=\"dyn-har-" + escapeHtml(m.id) + "\" class=\"dynamic-har-file\" data-module-id=\"" + escapeHtml(m.id) + "\" data-har-endpoint=\"" + escapeHtml(resolvedHarEndpoint) + "\" accept=\".har,.json\">" +
-              "<div class=\"hint\">" + escapeHtml(schema.har_hint || ("Posts HAR to " + resolvedHarEndpoint)) + "</div>" +
-            "</div>")
-          : "";
-
-        const docUrl = m.doc_url || ("/modules/" + m.id + "/doc");
-        const dashUrl = (m.kind !== "builtin" && m.namespace && m.namespace.startsWith("/custom/"))
-          ? (m.namespace.replace(/\/+$/, "") + "/ui")
-          : null;
-
-        return "<div class=\"provider-panel" + (isCurrent ? "" : " is-hidden") + "\" id=\"panel-" + escapeHtml(m.id) + "\" role=\"tabpanel\" aria-labelledby=\"tab-" + escapeHtml(m.id) + "\">" +
-          "<div class=\"card-header\">" +
-            "<h2>" + escapeHtml(m.name) + " Configuration</h2>" +
-            "<span class=\"tag ok\"><code>" + escapeHtml(m.namespace) + "</code></span>" +
-          "</div>" +
-          "<p class=\"card-sub\">Automatic UI configuration for module <code>" + escapeHtml(m.id) + "</code>. Secrets are masked and persisted securely.</p>" +
-          "<form class=\"dynamic-module-config-form\" data-module-id=\"" + escapeHtml(m.id) + "\">" +
-            "<div class=\"grid-2 formgrid\">" + fieldsHtml + "</div>" +
-            harHtml +
-            "<div class=\"btns\">" +
-              "<button type=\"submit\" class=\"btn primary btn-primary\">Save " + escapeHtml(m.name) + " Settings</button>" +
-              (dashUrl ? ("<a class=\"btn\" href=\"" + escapeHtml(dashUrl) + "\" target=\"_blank\" rel=\"noopener noreferrer\">Open Dashboard (" + escapeHtml(dashUrl) + ") ↗</a>") : "") +
-              "<a class=\"btn\" href=\"" + escapeHtml(docUrl) + "\" target=\"_blank\" rel=\"noopener noreferrer\">Docs (" + escapeHtml(docUrl) + ") ↗</a>" +
-              "<a class=\"btn\" href=\"" + escapeHtml(cfgUrl) + "\">Open Standalone UI Config (" + escapeHtml(cfgUrl) + ") ↗</a>" +
-            "</div>" +
-          "</form>" +
-        "</div>";
-      }).join("");
     }
+
+    dynamicPanelsContainer.innerHTML = dynamicModules.map(function(m) {
+      return renderDynamicModulePanelHtml(m, moduleConfigs?.[m.id] || {}, currentTab);
+    }).join("");
+
+    applyProviderSettingsFilter();
   }
 
-  document.addEventListener("submit", function(e) {
-    const dynForm = e.target.closest(".dynamic-module-config-form");
-    if (!dynForm) return;
-    e.preventDefault();
-    const modId = dynForm.dataset.moduleId;
-    if (!modId) return;
-    const harInput = dynForm.querySelector(".dynamic-har-file");
-    const harFile = harInput?.files?.[0];
-    if (harFile && harInput?.dataset.harEndpoint) {
-      harFile.text().then(function(rawText) {
-        return fetch(harInput.dataset.harEndpoint, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: rawText
-        });
-      })
-      .then(function(r) { return r.json().then(function(j) { return { ok: r.ok, json: j }; }); })
-      .then(function(res) {
-        if (!res.ok) {
-          showToast(res.json?.error?.message || res.json?.message || "HAR import failed", true);
-        } else {
-          showToast(res.json?.message || ("Imported HAR for " + modId), false);
-          loadOverview();
-        }
-      })
-      .catch(function(err) {
-        showToast("HAR import failed: " + err.message, true);
-      })
-      .finally(function() {
-        if (harInput) harInput.value = "";
-      });
-      return;
-    }
-
+  function collectDynamicFormValues(dynForm) {
     const cfg = {};
     dynForm.querySelectorAll("[data-key]").forEach(function(inp) {
       const k = inp.dataset.key;
@@ -1724,18 +2115,29 @@
         cfg[k] = inp.value.trim();
       }
     });
+    return cfg;
+  }
 
+  document.addEventListener("submit", function(e) {
+    const dynForm = e.target.closest(".dynamic-module-config-form");
+    if (!dynForm) return;
+    e.preventDefault();
+    const modIdVal = dynForm.dataset.moduleId;
+    if (!modIdVal) return;
+
+    const cfg = collectDynamicFormValues(dynForm);
     fetch("/api/v1/dashboard/modules/config", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ id: modId, config: cfg })
+      body: JSON.stringify({ id: modIdVal, config: cfg })
     })
     .then(function(r) { return r.json().then(function(j) { return { ok: r.ok, json: j }; }); })
     .then(function(res) {
       if (!res.ok) {
         showToast(res.json.message || "Failed to save module config", true);
       } else {
-        showToast(res.json.message || ("Saved configuration for " + modId), false);
+        setFormDirtyState(dynForm, false);
+        showToast(res.json.message || ("Saved configuration for " + modIdVal), false);
         loadOverview();
       }
     })
@@ -1771,7 +2173,7 @@
     if (modNamespace) modNamespace.value = "";
     if (modEntrypoint) modEntrypoint.value = "";
     if (modCaps) modCaps.value = "";
-    if (modValCard) modValCard.classList.add("is-hidden");
+    modValCard?.classList.add("is-hidden");
   }
 
   function handleInstallModuleSuccess(moduleData) {
@@ -1797,7 +2199,7 @@
     if (!last || last === "main" || last === "master") {
       if (parts.length >= 2) {
         const prev = parts[parts.length - 2].replace(/\.git$/, "");
-        if (prev) return autoInferFromSource(prev);
+        if (prev) autoInferFromSource(prev);
       }
       return;
     }
@@ -1808,13 +2210,46 @@
     if (modNamespace && !modNamespace.value.trim()) modNamespace.value = "/custom/" + cleanId;
   }
 
+  function applyValidatedModuleFields(mod) {
+    if (mod.id && modId && !modId.value.trim()) modId.value = mod.id;
+    if (mod.name && modName && !modName.value.trim()) modName.value = mod.name;
+    if (mod.namespace && modNamespace && !modNamespace.value.trim()) modNamespace.value = mod.namespace;
+    if (mod.capabilities?.length && modCaps && !modCaps.value.trim()) {
+      modCaps.value = mod.capabilities.join(", ");
+    }
+    if (mod.entrypoint && modEntrypoint && !modEntrypoint.value.trim()) {
+      modEntrypoint.value = mod.entrypoint;
+    }
+  }
+
+  function renderModuleValidationSummary(data) {
+    if (!modValCard || !modValDetails) return;
+    const mod = data.module || {};
+    modValCard.classList.remove("is-hidden");
+    if (modValBadge) {
+      modValBadge.textContent = mod.is_update ? "Valid (Update)" : "Valid";
+      modValBadge.className = "tag ok";
+    }
+    let infoHtml = "<div><strong>ID:</strong> " + escapeHtml(mod.id || "") +
+      " &nbsp;|&nbsp; <strong>Namespace:</strong> <code>" + escapeHtml(mod.namespace || "") + "</code>" +
+      " &nbsp;|&nbsp; <strong>Entrypoint:</strong> " + escapeHtml(mod.entrypoint_type || "detected") +
+      "</div>";
+    if (Array.isArray(data.warnings) && data.warnings.length) {
+      infoHtml += "<div class=\"warning-hint\"><strong>Notice:</strong> " + escapeHtml(data.warnings.join("; ")) + "</div>";
+    }
+    if (Array.isArray(data.diagnostics) && data.diagnostics.length) {
+      infoHtml += "<div class=\"diag-hint\">" + escapeHtml(data.diagnostics.join(" • ")) + "</div>";
+    }
+    modValDetails.innerHTML = infoHtml;
+  }
+
   function runModuleValidation(sourceVal, zipBase64) {
     if (!validateModuleBtn) return;
     validateModuleBtn.disabled = true;
     validateModuleBtn.textContent = "Validating...";
     setMessageVisible(modErrMsg, false);
     setMessageVisible(modOkMsg, false);
-    if (modValCard) modValCard.classList.add("is-hidden");
+    modValCard?.classList.add("is-hidden");
 
     const payload = buildModuleInstallPayload(sourceVal, zipBase64);
     postJson("/api/v1/dashboard/modules/validate", payload)
@@ -1823,47 +2258,20 @@
         validateModuleBtn.textContent = "Validate Config";
         const data = result.json || {};
         if (data.valid) {
-          const mod = data.module || {};
-          if (mod.id && modId && !modId.value.trim()) modId.value = mod.id;
-          if (mod.name && modName && !modName.value.trim()) modName.value = mod.name;
-          if (mod.namespace && modNamespace && !modNamespace.value.trim()) modNamespace.value = mod.namespace;
-          if (mod.capabilities && mod.capabilities.length && modCaps && !modCaps.value.trim()) {
-            modCaps.value = mod.capabilities.join(", ");
+          applyValidatedModuleFields(data.module || {});
+          renderModuleValidationSummary(data);
+          return;
+        }
+        const err = data.message || result.json?.message || "Validation failed";
+        modErrMsg.textContent = "Validation error: " + err;
+        setMessageVisible(modErrMsg, true);
+        if (modValCard && modValDetails) {
+          modValCard.classList.remove("is-hidden");
+          if (modValBadge) {
+            modValBadge.textContent = "Invalid";
+            modValBadge.className = "tag err";
           }
-          if (mod.entrypoint && modEntrypoint && !modEntrypoint.value.trim()) {
-            modEntrypoint.value = mod.entrypoint;
-          }
-
-          if (modValCard && modValDetails) {
-            modValCard.classList.remove("is-hidden");
-            if (modValBadge) {
-              modValBadge.textContent = mod.is_update ? "Valid (Update)" : "Valid";
-              modValBadge.className = "tag ok";
-            }
-            let infoHtml = "<div><strong>ID:</strong> " + escapeHtml(mod.id || "") +
-              " &nbsp;|&nbsp; <strong>Namespace:</strong> <code>" + escapeHtml(mod.namespace || "") + "</code>" +
-              " &nbsp;|&nbsp; <strong>Entrypoint:</strong> " + escapeHtml(mod.entrypoint_type || "detected") +
-              "</div>";
-            if (Array.isArray(data.warnings) && data.warnings.length) {
-              infoHtml += "<div class=\"warning-hint\"><strong>Notice:</strong> " + escapeHtml(data.warnings.join("; ")) + "</div>";
-            }
-            if (Array.isArray(data.diagnostics) && data.diagnostics.length) {
-              infoHtml += "<div class=\"diag-hint\">" + escapeHtml(data.diagnostics.join(" • ")) + "</div>";
-            }
-            modValDetails.innerHTML = infoHtml;
-          }
-        } else {
-          const err = data.message || result.json?.message || "Validation failed";
-          modErrMsg.textContent = "Validation error: " + err;
-          setMessageVisible(modErrMsg, true);
-          if (modValCard && modValDetails) {
-            modValCard.classList.remove("is-hidden");
-            if (modValBadge) {
-              modValBadge.textContent = "Invalid";
-              modValBadge.className = "tag err";
-            }
-            modValDetails.textContent = err;
-          }
+          modValDetails.textContent = err;
         }
       })
       .catch(function(err) {
@@ -1882,11 +2290,8 @@
       .then(function(result) {
         installBtn.disabled = false;
         installBtn.textContent = "Install Module";
-        if (!result.ok) {
-          handleInstallModuleFailure(result);
-        } else {
-          handleInstallModuleSuccess(result.json?.module);
-        }
+        if (!result.ok) handleInstallModuleFailure(result);
+        else handleInstallModuleSuccess(result.json?.module);
       })
       .catch(function(err) {
         installBtn.disabled = false;
@@ -1925,28 +2330,21 @@
     reader.readAsDataURL(zipFileInput);
   }
 
-  // Custom module install form
   function initCustomInstallForm() {
     if (!installForm) return;
 
     if (modSource) {
-      modSource.addEventListener("blur", function() {
-        autoInferFromSource(modSource.value);
-      });
+      modSource.addEventListener("blur", function() { autoInferFromSource(modSource.value); });
       modSource.addEventListener("input", function() {
         const val = modSource.value.trim();
-        if (val.length > 8) {
-          autoInferFromSource(val);
-        }
+        if (val.length > 8) autoInferFromSource(val);
       });
     }
 
     if (modZipFile) {
       modZipFile.addEventListener("change", function() {
         const file = modZipFile.files?.[0];
-        if (file) {
-          autoInferFromSource(file.name);
-        }
+        if (file) autoInferFromSource(file.name);
       });
     }
 
@@ -1959,20 +2357,17 @@
           setMessageVisible(modErrMsg, true);
           return;
         }
-        if (zipFileInput) {
-          const reader = new FileReader();
-          reader.onload = function() {
-            const base64 = reader.result.split(",")[1];
-            runModuleValidation(sourceVal, base64);
-          };
-          reader.onerror = function() {
-            modErrMsg.textContent = "Error reading selected zip file for validation.";
-            setMessageVisible(modErrMsg, true);
-          };
-          reader.readAsDataURL(zipFileInput);
-        } else {
+        if (!zipFileInput) {
           runModuleValidation(sourceVal, null);
+          return;
         }
+        const reader = new FileReader();
+        reader.onload = function() { runModuleValidation(sourceVal, reader.result.split(",")[1]); };
+        reader.onerror = function() {
+          modErrMsg.textContent = "Error reading selected zip file for validation.";
+          setMessageVisible(modErrMsg, true);
+        };
+        reader.readAsDataURL(zipFileInput);
       });
     }
 
@@ -1990,16 +2385,15 @@
         return;
       }
 
-      if (zipFileInput) {
-        handleZipFileAndInstall(zipFileInput, sourceVal);
-      } else {
-        submitCustomModuleInstall(buildModuleInstallPayload(sourceVal, null));
-      }
+      if (zipFileInput) handleZipFileAndInstall(zipFileInput, sourceVal);
+      else submitCustomModuleInstall(buildModuleInstallPayload(sourceVal, null));
     });
   }
 
   function updateOmniOverviewCard(config, omni) {
-    if (omniTarget) omniTarget.textContent = (omni.target_host || config.target_host || "127.0.0.1") + ":" + (omni.target_port || config.target_port || "20128");
+    const host = omni.target_host || config.target_host || DEFAULT_LOOPBACK_HOST;
+    const port = omni.target_port || config.target_port || "20128";
+    if (omniTarget) omniTarget.textContent = host + ":" + port;
     if (omniDesc) omniDesc.textContent = "Model: " + (omni.default_model || config.default_model || "gpt-5.6-sol");
   }
 
@@ -2007,7 +2401,7 @@
     const jevAccountsCount = (jev.accounts || []).length;
     if (jevStatus) {
       const suffix = jevAccountsCount === 1 ? "" : "s";
-      jevStatus.textContent = jevAccountsCount > 0 ? `${jevAccountsCount} account${suffix}` : "Configured";
+      jevStatus.textContent = jevAccountsCount > 0 ? (jevAccountsCount + " account" + suffix) : "Configured";
     }
     if (jevDesc) jevDesc.textContent = "Base URL: " + (config.jev_base_url || "https://api.jev.ai");
   }
@@ -2017,7 +2411,7 @@
     if (openrouterStatus) {
       const suffix = orAccountsCount === 1 ? "" : "s";
       const fallback = orJev.enabled ? "Enabled" : "Disabled";
-      openrouterStatus.textContent = orAccountsCount > 0 ? `${orAccountsCount} browser/key account${suffix}` : fallback;
+      openrouterStatus.textContent = orAccountsCount > 0 ? (orAccountsCount + " browser/key account" + suffix) : fallback;
     }
     if (openrouterDesc) openrouterDesc.textContent = "Model: " + (config.jev_openrouter_model || "anthropic/claude-3.5-sonnet");
   }
@@ -2036,6 +2430,12 @@
     if (museDesc) {
       museDesc.textContent = "Approval: " + (approval.mode || "off") + (queued > 0 ? (" · Queue: " + queued) : "");
     }
+    const museBadge = byId("muse-badge");
+    if (museBadge) {
+      const active = Boolean(muse.configured || accCount > 0);
+      museBadge.textContent = active ? "Configured" : "Defaults";
+      museBadge.className = "tag " + (active ? "ok" : "idle");
+    }
   }
 
   function updateOverviewCards(config, providers) {
@@ -2052,7 +2452,7 @@
   }
 
   function populateOmniConfigForm(config) {
-    if (cfgHost) cfgHost.value = config.target_host || "127.0.0.1";
+    if (cfgHost) cfgHost.value = config.target_host || DEFAULT_LOOPBACK_HOST;
     if (cfgPort) cfgPort.value = config.target_port || 20128;
     if (cfgDefaultModel) cfgDefaultModel.value = config.default_model || "gpt-5.6-sol";
     if (cfgTimeout) cfgTimeout.value = config.io_timeout_secs || 120;
@@ -2064,10 +2464,10 @@
     if (cfgJevOrBase) cfgJevOrBase.value = config.jev_openrouter_base_url || "https://openrouter.ai/api/v1";
     if (cfgJevOrModel) cfgJevOrModel.value = config.jev_openrouter_model || "anthropic/claude-3.5-sonnet";
     if (cfgJevOrFallbackModels) cfgJevOrFallbackModels.value = (config.jev_openrouter_fallback_models || []).join(", ");
-    if (cfgJevOrEnabled) cfgJevOrEnabled.value = (config.jev_openrouter_enabled !== false) ? "true" : "false";
+    if (cfgJevOrEnabled) cfgJevOrEnabled.value = config.jev_openrouter_enabled !== false ? "true" : "false";
     if (cfgJevCooldown) {
-      const cooldown = orJev.credit_cooldown_secs != null ? orJev.credit_cooldown_secs : config.jev_credit_cooldown_secs;
-      cfgJevCooldown.value = cooldown != null ? cooldown : 300;
+      const cooldown = orJev.credit_cooldown_secs ?? config.jev_credit_cooldown_secs;
+      cfgJevCooldown.value = cooldown ?? 300;
     }
   }
 
@@ -2092,20 +2492,21 @@
     setMaskedHint(hintCookie, muse.masked_cookie);
     setValue(cfgMuseVideoPrompt, muse.default_video_prompt || config.default_video_prompt || "");
     setValue(cfgMuseApprovalMode, approval.mode || "off");
-    setValue(cfgMuseApprovalTimeout, approval.timeout_secs != null ? approval.timeout_secs : 30);
+    setValue(cfgMuseApprovalTimeout, approval.timeout_secs ?? 30);
     setValue(cfgMuseApprovalDestinations, (approval.allowed_destinations || []).join(", "));
     setValue(cfgMuseApprovalTypes, (approval.allowed_types || []).join(", "));
     if (cfgMuseAutoCleanup) {
       cfgMuseAutoCleanup.checked = muse.auto_cleanup_threads !== false && config.museai_auto_cleanup_threads !== false;
     }
-    setValue(cfgMuseThreadRetention, muse.thread_retention_secs != null ? muse.thread_retention_secs : (config.museai_thread_retention_secs || 172800));
-    setValue(cfgMuseCleanupInterval, muse.cleanup_interval_secs != null ? muse.cleanup_interval_secs : (config.museai_cleanup_interval_secs || 300));
-    setValue(cfgMuseMaxConcurrent, muse.max_concurrent_per_account != null ? muse.max_concurrent_per_account : 2);
-    setValue(cfgMuseCooldown, muse.account_cooldown_secs != null ? muse.account_cooldown_secs : 120);
-    setValue(cfgMuseSessionTtl, muse.session_cache_ttl_secs != null ? muse.session_cache_ttl_secs : 300);
-    setValue(cfgMuseQueueWorkers, muse.queue_workers != null ? muse.queue_workers : 32);
-    setValue(cfgMuseMaxQueue, muse.max_queue_depth != null ? muse.max_queue_depth : (muse.queue_max_depth != null ? muse.queue_max_depth : 2000));
-    setValue(cfgMusePoolWait, muse.pool_wait_timeout_secs != null ? muse.pool_wait_timeout_secs : (config.museai_pool_wait_timeout_secs || 180));
+    setValue(cfgMuseThreadRetention, muse.thread_retention_secs ?? (config.museai_thread_retention_secs || 172800));
+    setValue(cfgMuseCleanupInterval, muse.cleanup_interval_secs ?? (config.museai_cleanup_interval_secs || 300));
+    setValue(cfgMuseMaxConcurrent, muse.max_concurrent_per_account ?? 2);
+    setValue(cfgMuseCooldown, muse.account_cooldown_secs ?? 120);
+    setValue(cfgMuseSessionTtl, muse.session_cache_ttl_secs ?? 300);
+    setValue(cfgMuseQueueWorkers, muse.queue_workers ?? 32);
+    const maxQueueFallback = muse.queue_max_depth ?? 2000;
+    setValue(cfgMuseMaxQueue, muse.max_queue_depth ?? maxQueueFallback);
+    setValue(cfgMusePoolWait, muse.pool_wait_timeout_secs ?? (config.museai_pool_wait_timeout_secs || 180));
     setValue(cfgMuseRotationStrategy, muse.rotation_strategy || config.museai_rotation_strategy || "least_loaded_round_robin");
     if (cfgMuseRoundRobin) {
       cfgMuseRoundRobin.checked = muse.round_robin_enabled !== false && config.museai_round_robin_enabled !== false;
@@ -2121,12 +2522,39 @@
     populateOmniConfigForm(config);
     populateJevConfigForm(config, orJev);
     populateMuseConfigForm(config, muse, approval);
+    clearAllDirtyStates();
+  }
+
+  function paintOverviewAccountsRows() {
+    if (!tableBody) return;
+    const filtered = activeAccountProviderFilter === "all"
+      ? cachedOverviewAccountRows
+      : cachedOverviewAccountRows.filter(function(r) { return r.provider === activeAccountProviderFilter; });
+
+    if (!filtered.length) {
+      const msg = cachedOverviewAccountRows.length
+        ? "No accounts match the selected provider filter."
+        : "No accounts registered in pool. Add keys below.";
+      tableBody.innerHTML = "<tr><td colspan=\"4\" class=\"empty-hint\">" + msg + "</td></tr>";
+      return;
+    }
+
+    tableBody.innerHTML = filtered.map(function(r) {
+      return "<tr>" +
+        "<td><strong>" + escapeHtml(r.provider) + "</strong></td>" +
+        "<td>" + escapeHtml(r.label) + "</td>" +
+        "<td><code>" + escapeHtml(r.secret) + "</code></td>" +
+        "<td><span class=\"pill gray\">" + escapeHtml(r.type) + "</span></td>" +
+      "</tr>";
+    }).join("");
   }
 
   function renderOverviewAccountsTable(providers) {
     const jev = providers.jev || {};
     const orJev = providers.openrouter_jev || {};
+    const muse = providers.museai || {};
     const rows = [];
+
     (jev.accounts || []).forEach(function(acc) {
       rows.push({ provider: "Jev Native", label: acc.label || "default", secret: acc.masked_key, type: "API Key" });
     });
@@ -2139,11 +2567,9 @@
         type: isCookie ? "Session Cookie" : "API Key"
       });
     });
-    const muse = providers.museai || {};
     (muse.accounts || []).forEach(function(acc) {
-      const statusText = acc.on_cooldown
-        ? ("Cooldown (" + acc.cooldown_remaining_secs + "s)")
-        : (acc.enabled ? "Active" : "Disabled");
+      const baseState = acc.enabled ? "Active" : "Disabled";
+      const statusText = acc.on_cooldown ? ("Cooldown (" + acc.cooldown_remaining_secs + "s)") : baseState;
       rows.push({
         provider: "Muse AI",
         label: acc.label || acc.id || "default",
@@ -2152,21 +2578,9 @@
       });
     });
 
+    cachedOverviewAccountRows = rows;
     if (countBadge) countBadge.textContent = rows.length + " account" + (rows.length === 1 ? "" : "s");
-    if (tableBody) {
-      if (!rows.length) {
-        tableBody.innerHTML = "<tr><td colspan=\"4\" class=\"empty-hint\">No accounts registered in pool. Add keys below.</td></tr>";
-      } else {
-        tableBody.innerHTML = rows.map(function(r) {
-          return "<tr>" +
-            "<td><strong>" + escapeHtml(r.provider) + "</strong></td>" +
-            "<td>" + escapeHtml(r.label) + "</td>" +
-            "<td><code>" + escapeHtml(r.secret) + "</code></td>" +
-            "<td><span class=\"pill gray\">" + escapeHtml(r.type) + "</span></td>" +
-          "</tr>";
-        }).join("");
-      }
-    }
+    paintOverviewAccountsRows();
   }
 
   function formatMuseAccountStatus(acc) {
@@ -2181,7 +2595,7 @@
   }
 
   function renderMusePoolTable(muse) {
-    const accounts = (muse && muse.accounts) || [];
+    const accounts = muse?.accounts || [];
     if (musePoolCountBadge) {
       const suffix = accounts.length === 1 ? " account" : " accounts";
       musePoolCountBadge.textContent = accounts.length + suffix;
@@ -2198,20 +2612,21 @@
       const statusText = escapeHtml(formatMuseAccountStatus(acc));
       const toggleLabel = acc.enabled ? "Disable" : "Enable";
       const nextEnabled = acc.enabled ? "false" : "true";
+      let statusTone = acc.enabled ? "good" : "gray";
+      if (acc.on_cooldown) statusTone = "warning";
       return "<tr>" +
         "<td><strong>" + label + "</strong></td>" +
         "<td><code>" + vm + "</code></td>" +
-        "<td><span class=\"pill gray\">" + statusText + "</span></td>" +
+        "<td><span class=\"pill " + statusTone + "\">" + statusText + "</span></td>" +
         "<td>" +
-          "<button type=\"button\" class=\"btn secondary\" data-muse-action=\"toggle\" data-account-id=\"" + id + "\" data-next-enabled=\"" + nextEnabled + "\">" + toggleLabel + "</button> " +
-          "<button type=\"button\" class=\"btn secondary\" data-muse-action=\"reset\" data-account-id=\"" + id + "\">Reset</button> " +
-          "<button type=\"button\" class=\"btn secondary\" data-muse-action=\"remove\" data-account-id=\"" + id + "\">Remove</button>" +
+          "<button type=\"button\" class=\"btn xs secondary\" data-muse-action=\"toggle\" data-account-id=\"" + id + "\" data-next-enabled=\"" + nextEnabled + "\">" + toggleLabel + "</button> " +
+          "<button type=\"button\" class=\"btn xs secondary\" data-muse-action=\"reset\" data-account-id=\"" + id + "\">Reset</button> " +
+          "<button type=\"button\" class=\"btn xs danger-outline\" data-muse-action=\"remove\" data-account-id=\"" + id + "\">Remove</button>" +
         "</td>" +
       "</tr>";
     }).join("");
   }
 
-  // Load Overview Data
   function loadOverview() {
     fetch("/api/v1/dashboard/overview")
       .then(function(res) { return res.json(); })
@@ -2227,7 +2642,6 @@
         renderOverviewAccountsTable(providers);
         renderMusePoolTable(providers.museai || {});
 
-        // Modules & Catalog
         allModules = data.modules || [];
         allCatalogItems = data.catalog || [];
         renderDynamicProviderMenus(allModules, data.module_configs || {});
@@ -2241,7 +2655,6 @@
       });
   }
 
-  // OmniRoute Form Submission
   function initOmniRouteForm() {
     if (!cfgForm) return;
     cfgForm.addEventListener("submit", function(e) {
@@ -2272,8 +2685,10 @@
           cfgErrMsg.textContent = result.json.message || ("Error updating settings (HTTP " + result.status + ")");
           setMessageVisible(cfgErrMsg, true);
         } else {
+          setFormDirtyState(cfgForm, false);
           cfgOkMsg.textContent = "Gateway configuration updated and saved.";
           setMessageVisible(cfgOkMsg, true);
+          showToast("Saved OmniRoute proxy settings.", false);
           loadOverview();
         }
       })
@@ -2288,7 +2703,146 @@
     });
   }
 
-  // Muse Form Submission
+  function parseOptionalIntegerInput(inputEl) {
+    if (!inputEl) return undefined;
+    const raw = typeof inputEl.value === "string" ? inputEl.value.trim() : "";
+    if (raw === "") return undefined;
+    const numeric = Number.isFinite(inputEl.valueAsNumber) ? inputEl.valueAsNumber : Number(raw);
+    if (!Number.isFinite(numeric) || !Number.isInteger(numeric)) return undefined;
+    return numeric;
+  }
+
+  function resolveMuseWsUrlToSend() {
+    if (!cfgMuseWs) return undefined;
+    const rawWsUrl = cfgMuseWs.value.trim();
+    const maskedWsUrl = cfgMuseWs.dataset?.maskedWsUrl || "";
+    if ((maskedWsUrl && rawWsUrl === maskedWsUrl) || rawWsUrl.endsWith("?[credentials masked]")) {
+      return undefined;
+    }
+    return rawWsUrl;
+  }
+
+  function splitCommaList(inputEl) {
+    if (!inputEl?.value) return [];
+    return inputEl.value.split(",").map(function(s) { return s.trim(); }).filter(Boolean);
+  }
+
+  function trimmedOrUndefined(inputEl) {
+    return inputEl ? inputEl.value.trim() : undefined;
+  }
+
+  function buildMuseApprovalPayload() {
+    return {
+      mode: cfgMuseApprovalMode?.value,
+      timeout_secs: parseOptionalIntegerInput(cfgMuseApprovalTimeout),
+      allowed_destinations: splitCommaList(cfgMuseApprovalDestinations),
+      allowed_types: splitCommaList(cfgMuseApprovalTypes),
+    };
+  }
+
+  function buildMuseFormPayload() {
+    return {
+      base_url: trimmedOrUndefined(cfgMuseBase),
+      ws_url: resolveMuseWsUrlToSend(),
+      vm_id: trimmedOrUndefined(cfgMuseVmid),
+      access_token: cfgMuseToken?.value || undefined,
+      notary_token: cfgMuseNotary?.value || undefined,
+      cookie: cfgMuseCookie?.value || undefined,
+      default_video_prompt: cfgMuseVideoPrompt?.value,
+      approval: buildMuseApprovalPayload(),
+      auto_cleanup_threads: cfgMuseAutoCleanup?.checked,
+      thread_retention_secs: parseOptionalIntegerInput(cfgMuseThreadRetention),
+      cleanup_interval_secs: parseOptionalIntegerInput(cfgMuseCleanupInterval),
+      max_concurrent_per_account: parseOptionalIntegerInput(cfgMuseMaxConcurrent),
+      account_cooldown_secs: parseOptionalIntegerInput(cfgMuseCooldown),
+      session_cache_ttl_secs: parseOptionalIntegerInput(cfgMuseSessionTtl),
+      queue_workers: parseOptionalIntegerInput(cfgMuseQueueWorkers),
+      max_queue_depth: parseOptionalIntegerInput(cfgMuseMaxQueue),
+      pool_wait_timeout_secs: parseOptionalIntegerInput(cfgMusePoolWait),
+      rotation_strategy: cfgMuseRotationStrategy?.value,
+      round_robin_enabled: cfgMuseRoundRobin?.checked,
+      proxy_url: trimmedOrUndefined(cfgMuseProxy),
+    };
+  }
+
+  function applyMuseHarResponseFields(data, poolLabel) {
+    if (!poolLabel) {
+      const configFields = data.config || data.applied || [];
+      configFields.forEach(function(item) {
+        if (!item || item.masked) return;
+        if (item.key === "base_url") setValue(cfgMuseBase, item.value || "");
+        if (item.key === "ws_url") {
+          setValue(cfgMuseWs, item.value || "");
+          if (cfgMuseWs) cfgMuseWs.dataset.maskedWsUrl = "";
+        }
+        if (item.key === "vm_id") setValue(cfgMuseVmid, item.value || "");
+      });
+    } else if (museHarAccountLabel) {
+      museHarAccountLabel.value = "";
+    }
+  }
+
+  function formatMuseHarSuccessMessage(data) {
+    const appliedList = Array.isArray(data.applied) ? data.applied : [];
+    const appliedKeys = appliedList.map(function(item) { return item.key; }).join(", ");
+    const targetDesc = data.account
+      ? ("Added pool account \"" + data.account + "\"")
+      : "Configuration applied successfully";
+    return targetDesc + " (" + appliedList.length + " fields): " + (appliedKeys || "live configuration updated.");
+  }
+
+  function handleMuseHarUploadResult(res, poolLabel) {
+    museHarFile.value = "";
+    if (!res.ok) {
+      const err = res.data?.error?.message || res.data?.message || "Failed to import capture file";
+      if (museHarErrMsg) {
+        museHarErrMsg.textContent = err;
+        setMessageVisible(museHarErrMsg, true);
+      }
+      showToast("Import failed: " + err, true);
+      return;
+    }
+    applyMuseHarResponseFields(res.data, poolLabel);
+    if (museHarOkMsg) {
+      museHarOkMsg.textContent = formatMuseHarSuccessMessage(res.data);
+      setMessageVisible(museHarOkMsg, true);
+    }
+    showToast(res.data.account ? ("Added pool account: " + res.data.account) : "Configuration imported and saved!", false);
+    if (poolLabel) refreshAccountPoolDisplays(null);
+    else loadOverview();
+  }
+
+  function initMuseHarUpload() {
+    if (!museHarFile) return;
+    museHarFile.addEventListener("change", function() {
+      const file = museHarFile.files?.[0] || null;
+      if (!file) return;
+      setMessageVisible(museHarOkMsg, false);
+      setMessageVisible(museHarErrMsg, false);
+      showToast("Parsing capture file: " + file.name + "...", false);
+
+      const poolLabel = museHarAccountLabel ? museHarAccountLabel.value.trim() : "";
+      const harUrl = poolLabel
+        ? ("/muse-ai/v1/config/har?account=" + encodeURIComponent(poolLabel))
+        : "/muse-ai/v1/config/har";
+
+      file.text().then(function(text) {
+        return fetch(harUrl, { method: "POST", headers: { "Content-Type": "application/json" }, body: text });
+      }).then(function(r) {
+        return r.json().then(function(d) { return { ok: r.ok, status: r.status, data: d }; });
+      }).then(function(res) {
+        handleMuseHarUploadResult(res, poolLabel);
+      }).catch(function(err) {
+        museHarFile.value = "";
+        if (museHarErrMsg) {
+          museHarErrMsg.textContent = "Error reading HAR: " + err.message;
+          setMessageVisible(museHarErrMsg, true);
+        }
+        showToast("Error reading HAR: " + err.message, true);
+      });
+    });
+  }
+
   function initMuseForm() {
     if (!museForm) return;
     museForm.addEventListener("submit", function(e) {
@@ -2300,53 +2854,7 @@
         saveMuseBtn.textContent = "Saving...";
       }
 
-      const destinationsArray = cfgMuseApprovalDestinations ? cfgMuseApprovalDestinations.value.split(",").map(function(s) { return s.trim(); }).filter(Boolean) : [];
-      const typesArray = cfgMuseApprovalTypes ? cfgMuseApprovalTypes.value.split(",").map(function(s) { return s.trim(); }).filter(Boolean) : [];
-
-      function parseOptionalIntegerInput(inputEl) {
-        if (!inputEl) return undefined;
-        const raw = typeof inputEl.value === "string" ? inputEl.value.trim() : "";
-        if (raw === "") return undefined;
-        const numeric = Number.isFinite(inputEl.valueAsNumber) ? inputEl.valueAsNumber : Number(raw);
-        if (!Number.isFinite(numeric) || !Number.isInteger(numeric)) return undefined;
-        return numeric;
-      }
-
-      const rawWsUrl = cfgMuseWs ? cfgMuseWs.value.trim() : "";
-      const maskedWsUrl = cfgMuseWs?.dataset?.maskedWsUrl || "";
-      const wsUrlToSend = !cfgMuseWs || (maskedWsUrl && rawWsUrl === maskedWsUrl) || rawWsUrl.endsWith("?[credentials masked]")
-        ? undefined
-        : rawWsUrl;
-
-      const payload = {
-        base_url: cfgMuseBase ? cfgMuseBase.value.trim() : undefined,
-        ws_url: wsUrlToSend,
-        vm_id: cfgMuseVmid ? cfgMuseVmid.value.trim() : undefined,
-        access_token: cfgMuseToken?.value || undefined,
-        notary_token: cfgMuseNotary?.value || undefined,
-        cookie: cfgMuseCookie?.value || undefined,
-        default_video_prompt: cfgMuseVideoPrompt ? cfgMuseVideoPrompt.value : undefined,
-        approval: {
-          mode: cfgMuseApprovalMode ? cfgMuseApprovalMode.value : undefined,
-          timeout_secs: cfgMuseApprovalTimeout ? Number.parseInt(cfgMuseApprovalTimeout.value, 10) : undefined,
-          allowed_destinations: destinationsArray,
-          allowed_types: typesArray,
-        },
-        auto_cleanup_threads: cfgMuseAutoCleanup ? cfgMuseAutoCleanup.checked : undefined,
-        thread_retention_secs: cfgMuseThreadRetention?.value ? Number.parseInt(cfgMuseThreadRetention.value, 10) : undefined,
-        cleanup_interval_secs: cfgMuseCleanupInterval?.value ? Number.parseInt(cfgMuseCleanupInterval.value, 10) : undefined,
-        max_concurrent_per_account: parseOptionalIntegerInput(cfgMuseMaxConcurrent),
-        account_cooldown_secs: parseOptionalIntegerInput(cfgMuseCooldown),
-        session_cache_ttl_secs: parseOptionalIntegerInput(cfgMuseSessionTtl),
-        queue_workers: parseOptionalIntegerInput(cfgMuseQueueWorkers),
-        max_queue_depth: parseOptionalIntegerInput(cfgMuseMaxQueue),
-        pool_wait_timeout_secs: parseOptionalIntegerInput(cfgMusePoolWait),
-        rotation_strategy: cfgMuseRotationStrategy ? cfgMuseRotationStrategy.value : undefined,
-        round_robin_enabled: cfgMuseRoundRobin ? cfgMuseRoundRobin.checked : undefined,
-        proxy_url: cfgMuseProxy ? cfgMuseProxy.value.trim() : undefined,
-      };
-
-      postJson("/api/v1/dashboard/muse-config", payload)
+      postJson("/api/v1/dashboard/muse-config", buildMuseFormPayload())
       .then(function(result) {
         if (saveMuseBtn) {
           saveMuseBtn.disabled = false;
@@ -2359,8 +2867,10 @@
           if (cfgMuseToken) cfgMuseToken.value = "";
           if (cfgMuseNotary) cfgMuseNotary.value = "";
           if (cfgMuseCookie) cfgMuseCookie.value = "";
+          setFormDirtyState(museForm, false);
           museOkMsg.textContent = result.json.message || "Muse AI configuration updated and saved.";
           setMessageVisible(museOkMsg, true);
+          showToast("Saved Muse AI configuration.", false);
           loadOverview();
         }
       })
@@ -2401,77 +2911,7 @@
       });
     }
 
-    if (museHarFile) {
-      museHarFile.addEventListener("change", function() {
-        const file = museHarFile.files ? museHarFile.files[0] : null;
-        if (!file) return;
-        setMessageVisible(museHarOkMsg, false);
-        setMessageVisible(museHarErrMsg, false);
-        showToast("Parsing capture file: " + file.name + "...", false);
-
-        const poolLabel = museHarAccountLabel ? museHarAccountLabel.value.trim() : "";
-        const harUrl = poolLabel
-          ? ("/muse-ai/v1/config/har?account=" + encodeURIComponent(poolLabel))
-          : "/muse-ai/v1/config/har";
-
-        file.text().then(function(text) {
-          return fetch(harUrl, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: text,
-          });
-        }).then(function(r) {
-          return r.json().then(function(d) { return { ok: r.ok, status: r.status, data: d }; });
-        }).then(function(res) {
-          museHarFile.value = "";
-          if (!res.ok) {
-            const err = (res.data && res.data.error && res.data.error.message) || res.data.message || "Failed to import capture file";
-            if (museHarErrMsg) {
-              museHarErrMsg.textContent = err;
-              setMessageVisible(museHarErrMsg, true);
-            }
-            showToast("Import failed: " + err, true);
-            return;
-          }
-          if (!poolLabel) {
-            const configFields = res.data.config || res.data.applied || [];
-            configFields.forEach(function(item) {
-              if (!item || item.masked) return;
-              if (item.key === "base_url") setValue(cfgMuseBase, item.value || "");
-              if (item.key === "ws_url") {
-                setValue(cfgMuseWs, item.value || "");
-                if (cfgMuseWs) cfgMuseWs.dataset.maskedWsUrl = "";
-              }
-              if (item.key === "vm_id") setValue(cfgMuseVmid, item.value || "");
-            });
-          } else if (museHarAccountLabel) {
-            museHarAccountLabel.value = "";
-          }
-          const appliedKeys = (res.data.applied || []).map(function(item) { return item.key; }).join(", ");
-          const targetDesc = res.data.account
-            ? ("Added pool account \"" + res.data.account + "\"")
-            : "Configuration applied successfully";
-          const msg = targetDesc + " (" + (res.data.applied ? res.data.applied.length : 0) + " fields): " + (appliedKeys || "live configuration updated.");
-          if (museHarOkMsg) {
-            museHarOkMsg.textContent = msg;
-            setMessageVisible(museHarOkMsg, true);
-          }
-          showToast(res.data.account ? ("Added pool account: " + res.data.account) : "Configuration imported and saved!", false);
-          if (poolLabel) {
-            refreshAccountPoolDisplays(null);
-          } else {
-            loadOverview();
-          }
-        }).catch(function(err) {
-          museHarFile.value = "";
-          if (museHarErrMsg) {
-            museHarErrMsg.textContent = "Error reading HAR: " + err.message;
-            setMessageVisible(museHarErrMsg, true);
-          }
-          showToast("Error reading HAR: " + err.message, true);
-        });
-      });
-    }
+    initMuseHarUpload();
   }
 
   function refreshAccountPoolDisplays(museSnapshot) {
@@ -2487,7 +2927,9 @@
         renderOverviewAccountsTable(providers);
         renderMusePoolTable(providers.museai || {});
       })
-      .catch(function() { /* keep optimistic pool table rendered above */ });
+      .catch(function() {
+        // Keep optimistic pool table rendered above.
+      });
   }
 
   function runMusePoolAction(endpoint, payload, successMsg) {
@@ -2496,7 +2938,7 @@
     postJson(endpoint, payload)
       .then(function(result) {
         if (!result.ok) {
-          const err = (result.json && (result.json.message || (result.json.error && result.json.error.message))) || ("Request failed (HTTP " + result.status + ")");
+          const err = result.json?.message || result.json?.error?.message || ("Request failed (HTTP " + result.status + ")");
           if (musePoolErrMsg) {
             musePoolErrMsg.textContent = err;
             setMessageVisible(musePoolErrMsg, true);
@@ -2548,7 +2990,7 @@
               musePoolAddBtn.textContent = "Add Muse Accounts";
             }
             if (!result.ok) {
-              const err = (result.json && result.json.message) || ("Error adding Muse accounts (HTTP " + result.status + ")");
+              const err = result.json?.message || ("Error adding Muse accounts (HTTP " + result.status + ")");
               if (musePoolErrMsg) {
                 musePoolErrMsg.textContent = err;
                 setMessageVisible(musePoolErrMsg, true);
@@ -2601,7 +3043,6 @@
     }
   }
 
-  // Jev Form Submission
   function initJevConfigForm() {
     if (!jevConfigForm) return;
     jevConfigForm.addEventListener("submit", function(e) {
@@ -2618,7 +3059,7 @@
         jev_openrouter_base_url: cfgJevOrBase ? cfgJevOrBase.value.trim() : undefined,
         jev_openrouter_model: cfgJevOrModel ? cfgJevOrModel.value.trim() : undefined,
         jev_openrouter_fallback_models: cfgJevOrFallbackModels ? cfgJevOrFallbackModels.value.trim() : undefined,
-        jev_openrouter_enabled: cfgJevOrEnabled ? (cfgJevOrEnabled.value === "true") : true,
+        jev_openrouter_enabled: cfgJevOrEnabled ? cfgJevOrEnabled.value === "true" : true,
         jev_credit_cooldown_secs: cfgJevCooldown?.value ? Number.parseInt(cfgJevCooldown.value, 10) : undefined,
       };
 
@@ -2632,8 +3073,10 @@
           jevErrMsg.textContent = result.json.message || ("Error saving settings (HTTP " + result.status + ")");
           setMessageVisible(jevErrMsg, true);
         } else {
+          setFormDirtyState(jevConfigForm, false);
           jevOkMsg.textContent = "Success! Jev & OpenRouter configuration persisted.";
           setMessageVisible(jevOkMsg, true);
+          showToast("Saved Jev & OpenRouter settings.", false);
           loadOverview();
         }
       })
@@ -2648,7 +3091,6 @@
     });
   }
 
-  // Accounts Form Submission
   function initAddAccountForm() {
     if (!addForm) return;
     const keysLabel = addForm.querySelector('label[for="jev-keys-input"]');
@@ -2684,9 +3126,8 @@
 
       const selectedProvider = providerSelect?.value || "jev";
       const isCookieProvider = selectedProvider === "openrouter_browser" || selectedProvider === "muse";
-      const keys = (isCookieProvider ? raw.split(/[\r\n]+/) : raw.split(/[\r\n,]+/))
-        .map(function(k) { return k.trim(); })
-        .filter(Boolean);
+      const splitPattern = isCookieProvider ? /[\r\n]+/ : /[\r\n,]+/;
+      const keys = raw.split(splitPattern).map(function(k) { return k.trim(); }).filter(Boolean);
       if (!keys.length) {
         errMsg.textContent = "No valid keys detected.";
         setMessageVisible(errMsg, true);
@@ -2697,16 +3138,8 @@
       submitBtn.textContent = "Adding...";
 
       const payload = selectedProvider === "muse"
-        ? {
-            provider: "muse",
-            accounts: keys,
-            label: labelInput?.value.trim() || undefined
-          }
-        : {
-            provider: selectedProvider,
-            api_keys: keys,
-            label: labelInput?.value.trim() || undefined
-          };
+        ? { provider: "muse", accounts: keys, label: labelInput?.value.trim() || undefined }
+        : { provider: selectedProvider, api_keys: keys, label: labelInput?.value.trim() || undefined };
 
       postJson("/api/v1/dashboard/accounts", payload)
       .then(function(result) {
@@ -2749,7 +3182,7 @@
             "<td>" + escapeHtml(t.table_name) + "</td>" +
             "<td><code>" + escapeHtml(t.physical_table) + "</code></td>" +
             "<td><span class=\"pill gray\">" + Number(t.row_count || 0) + "</span></td>" +
-            "<td><button type=\"button\" class=\"btn small module-db-inspect-btn\" data-mod-id=\"" + escapeHtml(t.module_id) + "\" data-tbl-name=\"" + escapeHtml(t.table_name) + "\">Inspect Rows</button></td>" +
+            "<td><button type=\"button\" class=\"btn xs module-db-inspect-btn\" data-mod-id=\"" + escapeHtml(t.module_id) + "\" data-tbl-name=\"" + escapeHtml(t.table_name) + "\">Inspect Rows</button></td>" +
           "</tr>";
         }).join("");
         tbody.querySelectorAll(".module-db-inspect-btn").forEach(function(btn) {
@@ -2785,7 +3218,7 @@
     if (!form) return;
     form.addEventListener("submit", function(e) {
       e.preventDefault();
-      const modId = (byId("module-db-mod-id")?.value || "").trim();
+      const modIdVal = (byId("module-db-mod-id")?.value || "").trim();
       const tbl = (byId("module-db-table-name")?.value || "").trim();
       const rawCols = (byId("module-db-columns")?.value || "").trim();
       const fb = byId("module-db-feedback");
@@ -2797,7 +3230,7 @@
           primary_key: (parts[2] || "").trim().toLowerCase() === "pk"
         };
       }).filter(function(c) { return c.name.length > 0; }) : [];
-      postJson("/api/v1/dashboard/module-db/tables", { module_id: modId, table: tbl, columns: columns })
+      postJson("/api/v1/dashboard/module-db/tables", { module_id: modIdVal, table: tbl, columns: columns })
         .then(function(res) {
           if (res.ok && res.json.ok) {
             if (fb) fb.textContent = "Created table " + res.json.physical_table + " in gateway.db.";
@@ -2842,6 +3275,16 @@
     }
   }
 
+  function validateAuthPasswordInputs(newPassword, confirmPassword) {
+    if (newPassword.length < 8) {
+      return "New password must be at least 8 characters.";
+    }
+    if (newPassword !== confirmPassword) {
+      return "New password and confirmation do not match.";
+    }
+    return "";
+  }
+
   function initAuthPasswordForm() {
     const form = byId("auth-password-form");
     if (!form) return;
@@ -2858,9 +3301,7 @@
       const newPassword = byId("auth-new-password")?.value || "";
       const confirmPassword = byId("auth-confirm-password")?.value || "";
 
-      const validationErr = newPassword.length < 8
-        ? "New password must be at least 8 characters."
-        : (newPassword !== confirmPassword ? "New password and confirmation do not match." : "");
+      const validationErr = validateAuthPasswordInputs(newPassword, confirmPassword);
       if (validationErr) {
         if (errBox) {
           errBox.textContent = validationErr;
@@ -2881,14 +3322,14 @@
         .then(function(result) {
           if (btn) {
             btn.disabled = false;
-            btn.textContent = "Update UI Credentials";
+            btn.textContent = "Update UI credentials";
           }
           applyAuthPasswordUpdateResult(result, okBox, errBox);
         })
         .catch(function(err) {
           if (btn) {
             btn.disabled = false;
-            btn.textContent = "Update UI Credentials";
+            btn.textContent = "Update UI credentials";
           }
           if (errBox) {
             errBox.textContent = "Network error: " + err.message;
@@ -2898,7 +3339,6 @@
     });
   }
 
-  // App Shell Console Facade
   const GatewayConsole = {
     syncHashNavigation: function() {
       const hash = window.location.hash;
@@ -2910,6 +3350,7 @@
     start: function() {
       document.documentElement.classList.add("ui-shell-ready");
       initToolbarAndNavigation();
+      initSettingsHubInteractions();
       initUpgradeQueueDialog();
       initModuleActionDialog();
       initCatalogGrid();

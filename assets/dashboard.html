@@ -7,17 +7,17 @@
 <meta name="description" content="Toolcase Gateway management console for providers, installed modules, creative studios, and MCP control plane.">
 <title>Gateway Dashboard — Provider &amp; Pipeline Control</title>
 <link rel="icon" type="image/svg+xml" href="/gateway-ui/favicon.svg">
-<link rel="stylesheet" href="/gateway-ui/tokens.css?v=1">
-<link rel="stylesheet" href="/gateway-ui/dashboard.css?v=3">
-<script defer src="/gateway-ui/auth.js?v=2"></script>
-<script defer src="/gateway-ui/dashboard.js?v=3"></script>
+<link rel="stylesheet" href="/gateway-ui/tokens.css?v=4">
+<link rel="stylesheet" href="/gateway-ui/dashboard.css?v=4">
+<script defer src="/gateway-ui/auth.js?v=4"></script>
+<script defer src="/gateway-ui/dashboard.js?v=4"></script>
 </head>
 <body>
 <a class="ui-skip-link" href="#dashboard-main">Skip to main content</a>
 
 <div class="app">
   <header class="topbar nav-bar">
-    <button class="iconbtn mobile-only" id="menubtn" aria-label="Open navigation" aria-expanded="false">
+    <button class="iconbtn mobile-only" id="menubtn" type="button" aria-label="Open navigation" aria-expanded="false">
       <svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><line x1="4" y1="6" x2="20" y2="6"></line><line x1="4" y1="12" x2="20" y2="12"></line><line x1="4" y1="18" x2="20" y2="18"></line></svg>
     </button>
     <a class="brand" href="#overview">
@@ -31,11 +31,14 @@
       </span>
       <span class="brand-name">Gateway Dashboard</span>
     </a>
-    <button class="apps-button" id="appsbtn" type="button">Apps</button>
-    <div class="top-search" role="search" aria-label="Global search">
-      <svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><line x1="16.5" y1="16.5" x2="21" y2="21"></line></svg>
-      <input id="topsearch" aria-label="Search modules and settings" placeholder="Search modules, providers, settings" autocomplete="off">
-      <span class="kbd-shortcut" aria-hidden="true">Ctrl K</span>
+    <button class="apps-button" id="appsbtn" type="button" title="Browse 1-click system module catalog">Apps</button>
+    <div class="top-search-wrap">
+      <div class="top-search" role="search" aria-label="Global search and command jump">
+        <svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><line x1="16.5" y1="16.5" x2="21" y2="21"></line></svg>
+        <input id="topsearch" aria-label="Search modules, providers, and settings" placeholder="Jump to setting, provider, or module..." autocomplete="off" aria-controls="global-search-palette" aria-expanded="false">
+        <span class="kbd-shortcut" aria-hidden="true">Ctrl K</span>
+      </div>
+      <div id="global-search-palette" class="cmd-palette u-hidden" role="listbox" aria-label="Quick navigation results"></div>
     </div>
     <button id="upgrade-queue-pill" class="upgrade-queue-pill u-hidden" type="button" title="View module upgrade queue" aria-label="Module upgrade queue">
       <span class="queue-icon-spin" aria-hidden="true">⟳</span>
@@ -109,6 +112,7 @@
           <p class="sub">Monitor registered modules, manage provider failover policies, and inspect MCP control planes.</p>
         </div>
         <div class="actions">
+          <a class="btn" data-go="providers" href="#provider-settings">Configure providers</a>
           <a class="btn" data-go="modules" href="#modules-section">View modules</a>
           <a class="btn primary" data-go="catalog" href="#module-catalog">Install module</a>
         </div>
@@ -154,9 +158,9 @@
           <div class="cardheader">
             <div>
               <h2 id="hdr-provider-modules">Provider modules</h2>
-              <div class="hint">Core services registered in the gateway registry</div>
+              <div class="hint">Core services and active personal adapters registered in the gateway</div>
             </div>
-            <a class="link" data-go="providers" href="#provider-settings">View all →</a>
+            <a class="link" data-go="providers" href="#provider-settings">Open Settings Hub →</a>
           </div>
           <div class="provider-list" id="overview-provider-list">
             <a class="provider-row" data-go="providers" href="#provider-settings" data-tab="omni">
@@ -194,6 +198,10 @@
             <span>Zero async runtime overhead, fail-closed routing security, and complete agentic control via Model Context Protocol.</span>
           </div>
           <div class="quicklist">
+            <a class="quick" data-go="providers" data-tab="muse" href="#provider-settings">
+              <span>Configure Muse AI &amp; HAR Pool</span>
+              <span aria-hidden="true">↗</span>
+            </a>
             <a class="quick" data-go="modules" href="#modules-section">
               <span>Manage installed modules</span>
               <span aria-hidden="true">↗</span>
@@ -220,7 +228,7 @@
     <section class="view" id="view-modules" aria-labelledby="heading-modules">
       <div class="head">
         <div>
-          <h1 id="heading-modules">Installed Modules</h1>
+          <h1 id="heading-modules" class="ui-hero-title">Installed Modules</h1>
           <p class="sub">Governed by the central module registry. Built-in providers and dynamically installed personal modules with isolated namespaces.</p>
         </div>
         <div class="actions">
@@ -231,7 +239,7 @@
 
       <div class="card" id="modules-section">
         <div class="toolrow ui-module-toolbar" role="search" aria-label="Filter installed modules">
-          <label for="modules-search">Search modules</label>
+          <label for="modules-search">Search</label>
           <input class="field searchbox" id="modules-search" type="search" placeholder="Name, namespace, capability" autocomplete="off">
           <label for="modules-status-filter">Status</label>
           <select class="field" id="modules-status-filter">
@@ -265,14 +273,14 @@
           <table id="modules-table">
             <thead>
               <tr>
-                <th>Module ID</th>
-                <th>Name</th>
-                <th>Version</th>
-                <th>Kind</th>
-                <th>Namespace</th>
-                <th>Capabilities</th>
-                <th>Status</th>
-                <th>Action</th>
+                <th scope="col">Module ID</th>
+                <th scope="col">Name</th>
+                <th scope="col">Version</th>
+                <th scope="col">Kind</th>
+                <th scope="col">Namespace</th>
+                <th scope="col">Capabilities</th>
+                <th scope="col">Status</th>
+                <th scope="col">Quick Actions</th>
               </tr>
             </thead>
             <tbody id="modules-tbody">
@@ -290,9 +298,7 @@
           </table>
         </div>
 
-        <div class="catalog ui-catalog-grid" id="modules-cards-wrap" hidden>
-          <!-- Populated in card mode -->
-        </div>
+        <div class="catalog ui-catalog-grid" id="modules-cards-wrap" hidden></div>
       </div>
 
       <div class="card module-db-card" id="module-db-section">
@@ -319,11 +325,11 @@
           <table>
             <thead>
               <tr>
-                <th>Module ID</th>
-                <th>Table</th>
-                <th>SQLite Table</th>
-                <th>Rows</th>
-                <th>Action</th>
+                <th scope="col">Module ID</th>
+                <th scope="col">Table</th>
+                <th scope="col">SQLite Table</th>
+                <th scope="col">Rows</th>
+                <th scope="col">Action</th>
               </tr>
             </thead>
             <tbody id="module-db-tbody">
@@ -369,7 +375,7 @@
     <section class="view" id="view-catalog" aria-labelledby="heading-catalog">
       <div class="head">
         <div>
-          <h1 id="heading-catalog">Module Catalog</h1>
+          <h1 id="heading-catalog" class="ui-hero-title">Module Catalog</h1>
           <p class="sub">Discover pre-configured provider adapters or install a custom package with isolated namespace.</p>
         </div>
         <div class="actions">
@@ -386,7 +392,7 @@
           <span class="ui-catalog-caption">Standard provider adapters following platform module format</span>
         </div>
         <p class="ui-catalog-description">
-          Deploy pre-configured provider modules directly into your gateway routing tree. Click <strong>Install</strong> on any module below.
+          Deploy pre-configured provider modules directly into your gateway routing tree. Click <strong>Explore &amp; install</strong> on any module below.
         </p>
 
         <div id="catalog-grid" class="catalog grid-2 ui-catalog-grid">
@@ -456,159 +462,282 @@
       </div>
     </section>
 
-    <!-- VIEW 4: PROVIDERS CONFIGURATION -->
+    <!-- VIEW 4: PROVIDERS CONFIGURATION (UNIFIED SPLIT-PANE SETTINGS HUB) -->
     <section class="view" id="view-providers" aria-labelledby="heading-providers">
       <div class="head">
         <div>
-          <h1 id="heading-providers">Provider Settings</h1>
-          <p class="sub">Configure upstream proxy, failover sequence, and provider pipelines without schema cross-contamination.</p>
+          <h1 id="heading-providers" class="ui-hero-title">Provider &amp; Module Settings</h1>
+          <p class="sub">Unified split-pane workspace for built-in upstream routers, Muse pipelines, and installed personal modules.</p>
         </div>
         <div class="actions">
           <a class="btn" data-go="accounts" href="#accounts-settings">Manage account pool</a>
+          <a class="btn" data-go="settings" href="#settings-section">Gateway security</a>
         </div>
       </div>
 
-      <div class="card">
-        <div class="tabline" id="provider-tabline" role="tablist" aria-label="Provider configuration tabs">
-          <button class="tab active" data-provider="omni" role="tab" aria-selected="true" id="tab-omni">OmniRoute Proxy</button>
-          <button class="tab" data-provider="jev" role="tab" aria-selected="false" id="tab-jev">Jev &amp; OpenRouter</button>
-          <button class="tab" data-provider="muse" role="tab" aria-selected="false" id="tab-muse">Muse AI Subsystem Configuration</button>
-        </div>
+      <div class="settings-hub-layout" id="provider-settings">
+        <!-- LEFT STICKY VERTICAL SETTINGS NAVIGATOR -->
+        <aside class="settings-rail card" aria-label="Provider and module selector">
+          <div class="settings-rail-search">
+            <label class="sr-only" for="provider-settings-filter">Filter providers and setting fields</label>
+            <input
+              type="search"
+              id="provider-settings-filter"
+              class="field settings-filter-input"
+              placeholder="Filter providers or fields..."
+              autocomplete="off"
+            >
+            <div class="settings-filter-meta" id="provider-filter-meta">All providers &amp; fields shown</div>
+          </div>
 
-        <div class="padding" id="provider-panels-container">
+          <div class="settings-rail-group-title">Core Providers</div>
+          <div class="tabline settings-tabline" id="provider-tabline" role="tablist" aria-label="Provider configuration tabs">
+            <button class="tab active" type="button" data-provider="omni" role="tab" aria-selected="true" id="tab-omni">
+              <span class="tab-ico" aria-hidden="true">◎</span>
+              <span class="tab-body">
+                <span class="tab-title">OmniRoute Proxy</span>
+                <span class="tab-sub">/omniroute · OpenAI Router</span>
+              </span>
+            </button>
+            <button class="tab" type="button" data-provider="jev" role="tab" aria-selected="false" id="tab-jev">
+              <span class="tab-ico" aria-hidden="true">◇</span>
+              <span class="tab-body">
+                <span class="tab-title">Jev &amp; OpenRouter</span>
+                <span class="tab-sub">/jev · Credit Failover</span>
+              </span>
+            </button>
+            <button class="tab" type="button" data-provider="muse" role="tab" aria-selected="false" id="tab-muse">
+              <span class="tab-ico" aria-hidden="true">✦</span>
+              <span class="tab-body">
+                <span class="tab-title">Muse AI Subsystem Configuration</span>
+                <span class="tab-sub">/muse-ai · Pool &amp; Media</span>
+              </span>
+            </button>
+          </div>
+        </aside>
+
+        <!-- RIGHT FLUID SETTINGS CANVAS -->
+        <div class="settings-workspace" id="provider-panels-container">
           <!-- OMNIROUTE PANEL -->
-          <div class="provider-panel" id="panel-omni" role="tabpanel" aria-labelledby="tab-omni">
-            <div class="card-header">
-              <h2>OmniRoute Upstream Proxy</h2>
-              <span class="tag ok" id="storage-badge">Database Storage</span>
+          <div class="provider-panel card padding" id="panel-omni" role="tabpanel" aria-labelledby="tab-omni">
+            <div class="settings-panel-hero">
+              <div>
+                <div class="settings-panel-eyebrow">Built-in Core Router · <code>/omniroute</code></div>
+                <h2>OmniRoute Upstream Proxy</h2>
+                <p class="card-sub">Configure default model, upstream socket target, and automatic model fallback sequences.</p>
+              </div>
+              <div class="settings-hero-badges">
+                <span class="tag ok" id="storage-badge">Database Storage</span>
+                <a class="btn small" href="/ominroute/dashboard">OmniRoute UI ↗</a>
+              </div>
             </div>
-            <p class="card-sub">Configure default model, upstream socket target, and automatic model fallback sequences.</p>
-            <form id="config-form">
-              <div class="grid-2 formgrid">
-                <div class="field-group formgroup">
-                  <label for="cfg-host">Upstream Target Host</label>
-                  <input type="text" id="cfg-host" name="target_host" placeholder="127.0.0.1">
+
+            <form id="config-form" class="settings-managed-form" data-form-label="OmniRoute">
+              <div class="settings-section-card">
+                <div class="settings-section-head">
+                  <h3>1. Upstream Socket Target</h3>
+                  <span class="hint">Primary local or upstream OpenAI-compatible HTTP endpoint</span>
                 </div>
-                <div class="field-group formgroup">
-                  <label for="cfg-port">Upstream Target Port</label>
-                  <input type="number" id="cfg-port" name="target_port" placeholder="20128" min="1" max="65535">
-                </div>
-              </div>
-              <div class="grid-2 formgrid">
-                <div class="field-group formgroup">
-                  <label for="cfg-default-model">Default Upstream Model</label>
-                  <input type="text" id="cfg-default-model" name="default_model" placeholder="gpt-5.6-sol">
-                </div>
-                <div class="field-group formgroup">
-                  <label for="cfg-timeout">I/O Timeout (seconds)</label>
-                  <input type="number" id="cfg-timeout" name="io_timeout_secs" placeholder="120" min="0">
+                <div class="grid-2 formgrid">
+                  <div class="field-group formgroup">
+                    <label for="cfg-host">Upstream Target Host</label>
+                    <input type="text" id="cfg-host" name="target_host" placeholder="127.0.0.1">
+                  </div>
+                  <div class="field-group formgroup">
+                    <label for="cfg-port">Upstream Target Port</label>
+                    <input type="number" id="cfg-port" name="target_port" placeholder="20128" min="1" max="65535">
+                  </div>
                 </div>
               </div>
-              <div class="field-group formgroup">
-                <label for="cfg-fallbacks">Fallback Models (comma separated)</label>
-                <input type="text" id="cfg-fallbacks" name="fallbacks" placeholder="fail-try, gpt-4o">
-                <div class="hint">Candidates tried sequentially on retryable HTTP errors (401, 403, 429, 500, etc.).</div>
+
+              <div class="settings-section-card">
+                <div class="settings-section-head">
+                  <h3>2. Model Routing, Failover &amp; Timeouts</h3>
+                  <span class="hint">Sequential fallback retry chain on 401, 403, 429, and 5xx upstream errors</span>
+                </div>
+                <div class="grid-2 formgrid">
+                  <div class="field-group formgroup">
+                    <label for="cfg-default-model">Default Upstream Model</label>
+                    <input type="text" id="cfg-default-model" name="default_model" placeholder="gpt-5.6-sol">
+                  </div>
+                  <div class="field-group formgroup">
+                    <label for="cfg-timeout">I/O Timeout (seconds)</label>
+                    <input type="number" id="cfg-timeout" name="io_timeout_secs" placeholder="120" min="0">
+                  </div>
+                </div>
+                <div class="field-group formgroup">
+                  <label for="cfg-fallbacks">Fallback Models (comma separated)</label>
+                  <input type="text" id="cfg-fallbacks" name="fallbacks" placeholder="fail-try, gpt-4o">
+                  <div class="hint">Candidates tried sequentially on retryable HTTP errors (401, 403, 429, 500, etc.).</div>
+                </div>
               </div>
-              <div class="btns">
-                <button id="save-cfg-btn" type="submit" class="btn primary btn-primary">Save Gateway Settings</button>
-              </div>
+
               <div class="ok-box" id="cfg-ok-msg"></div>
               <div class="err-box" id="cfg-err-msg"></div>
+
+              <div class="settings-save-bar">
+                <div class="save-bar-status">
+                  <span class="dirty-pill u-hidden" data-dirty-indicator>Unsaved changes</span>
+                  <span class="hint">Persisted atomically to <code>gateway_config.json</code></span>
+                </div>
+                <div class="btns save-bar-btns">
+                  <button type="button" class="btn secondary form-reset-btn u-hidden" data-reset-form="config-form">Discard</button>
+                  <button id="save-cfg-btn" type="submit" class="btn primary btn-primary">Save Gateway Settings</button>
+                </div>
+              </div>
             </form>
           </div>
 
           <!-- JEV & OPENROUTER PANEL -->
-          <div class="provider-panel is-hidden" id="panel-jev" role="tabpanel" aria-labelledby="tab-jev">
-            <div class="card-header">
-              <h2>Jev &amp; OpenRouter Settings</h2>
-              <span class="tag idle" id="jev-storage-badge">Active</span>
+          <div class="provider-panel card padding is-hidden" id="panel-jev" role="tabpanel" aria-labelledby="tab-jev">
+            <div class="settings-panel-hero">
+              <div>
+                <div class="settings-panel-eyebrow">Built-in Decision Router · <code>/jev</code></div>
+                <h2>Jev &amp; OpenRouter Settings</h2>
+                <p class="card-sub">Configure Jev Decision endpoints and automatic OpenRouter credit failover parameters.</p>
+              </div>
+              <div class="settings-hero-badges">
+                <span class="tag idle" id="jev-storage-badge">Active</span>
+                <a class="btn small" data-go="accounts" href="#accounts-settings">Account Pool →</a>
+              </div>
             </div>
-            <p class="card-sub">Configure Jev Decision endpoints and automatic OpenRouter credit failover parameters.</p>
-            <form id="jev-config-form">
-              <div class="grid-2 formgrid">
-                <div class="field-group formgroup">
-                  <label for="cfg-jev-base">Jev Native Base URL</label>
-                  <input type="text" id="cfg-jev-base" placeholder="https://api.jev.ai">
+
+            <form id="jev-config-form" class="settings-managed-form" data-form-label="Jev &amp; OpenRouter">
+              <div class="settings-section-card">
+                <div class="settings-section-head">
+                  <h3>1. Native Jev Endpoint &amp; Cooldown</h3>
+                  <span class="hint">Primary decision endpoint and per-key exhaustion recovery timer</span>
                 </div>
-                <div class="field-group formgroup">
-                  <label for="cfg-jev-or-base">OpenRouter Base URL</label>
-                  <input type="text" id="cfg-jev-or-base" placeholder="https://openrouter.ai/api/v1">
-                </div>
-              </div>
-              <div class="grid-2 formgrid">
-                <div class="field-group formgroup">
-                  <label for="cfg-jev-or-model">OpenRouter Default Model</label>
-                  <input type="text" id="cfg-jev-or-model" placeholder="anthropic/claude-3.5-sonnet">
-                </div>
-                <div class="field-group formgroup">
-                  <label for="cfg-jev-or-fallbacks">OpenRouter Fallback Models (comma separated)</label>
-                  <input type="text" id="cfg-jev-or-fallbacks" placeholder="google/gemini-2.0-flash-001, openai/gpt-4o">
+                <div class="grid-2 formgrid">
+                  <div class="field-group formgroup">
+                    <label for="cfg-jev-base">Jev Native Base URL</label>
+                    <input type="text" id="cfg-jev-base" placeholder="https://api.jev.ai">
+                  </div>
+                  <div class="field-group formgroup">
+                    <label for="cfg-jev-cooldown">Credit Limit Cooldown (seconds)</label>
+                    <input type="number" id="cfg-jev-cooldown" placeholder="300" min="60">
+                  </div>
                 </div>
               </div>
-              <div class="grid-2 formgrid">
-                <div class="field-group formgroup">
-                  <label for="cfg-jev-cooldown">Credit Limit Cooldown (seconds)</label>
-                  <input type="number" id="cfg-jev-cooldown" placeholder="300" min="60">
+
+              <div class="settings-section-card">
+                <div class="settings-section-head">
+                  <h3>2. OpenRouter Automatic Failover</h3>
+                  <span class="hint">Seamless fallback routing when native Jev accounts return HTTP 402 or quota limits</span>
                 </div>
-                <div class="field-group formgroup">
-                  <label for="cfg-jev-or-enabled">OpenRouter Failover Enabled</label>
-                  <select id="cfg-jev-or-enabled">
-                    <option value="true">Enabled (Failover on 402/Limit)</option>
-                    <option value="false">Disabled</option>
-                  </select>
+                <div class="grid-2 formgrid">
+                  <div class="field-group formgroup">
+                    <label for="cfg-jev-or-enabled">OpenRouter Failover Mode</label>
+                    <select id="cfg-jev-or-enabled">
+                      <option value="true">Enabled (Failover on 402/Limit)</option>
+                      <option value="false">Disabled</option>
+                    </select>
+                  </div>
+                  <div class="field-group formgroup">
+                    <label for="cfg-jev-or-base">OpenRouter Base URL</label>
+                    <input type="text" id="cfg-jev-or-base" placeholder="https://openrouter.ai/api/v1">
+                  </div>
+                </div>
+                <div class="grid-2 formgrid">
+                  <div class="field-group formgroup">
+                    <label for="cfg-jev-or-model">OpenRouter Default Model</label>
+                    <input type="text" id="cfg-jev-or-model" placeholder="anthropic/claude-3.5-sonnet">
+                  </div>
+                  <div class="field-group formgroup">
+                    <label for="cfg-jev-or-fallbacks">OpenRouter Fallback Models (comma separated)</label>
+                    <input type="text" id="cfg-jev-or-fallbacks" placeholder="google/gemini-2.0-flash-001, openai/gpt-4o">
+                  </div>
                 </div>
               </div>
-              <div class="btns">
-                <button id="save-jev-btn" type="submit" class="btn primary btn-primary">Save Jev &amp; OpenRouter Settings</button>
-              </div>
+
               <div class="ok-box" id="jev-ok-msg"></div>
               <div class="err-box" id="jev-err-msg"></div>
+
+              <div class="settings-save-bar">
+                <div class="save-bar-status">
+                  <span class="dirty-pill u-hidden" data-dirty-indicator>Unsaved changes</span>
+                  <span class="hint">Applies live to Jev &amp; OpenRouter rotation pools</span>
+                </div>
+                <div class="btns save-bar-btns">
+                  <button type="button" class="btn secondary form-reset-btn u-hidden" data-reset-form="jev-config-form">Discard</button>
+                  <button id="save-jev-btn" type="submit" class="btn primary btn-primary">Save Jev &amp; OpenRouter Settings</button>
+                </div>
+              </div>
             </form>
           </div>
 
-          <!-- MUSE AI PANEL -->
-          <div class="provider-panel is-hidden" id="panel-muse" role="tabpanel" aria-labelledby="tab-muse">
-            <div class="card-header">
-              <h2>Muse AI Subsystem Configuration</h2>
-              <span class="tag idle" id="muse-badge">Defaults</span>
+          <!-- MUSE AI PANEL (WITH SUB-SECTION FILTER TABS) -->
+          <div class="provider-panel card padding is-hidden" id="panel-muse" role="tabpanel" aria-labelledby="tab-muse">
+            <div class="settings-panel-hero">
+              <div>
+                <div class="settings-panel-eyebrow">Built-in Creative Pipeline · <code>/muse-ai</code></div>
+                <h2>Muse AI Subsystem Configuration</h2>
+                <p class="card-sub">Manage HAR imports, multi-account pools, endpoints, multi-thread queue workers, and Sentinel policies. Leave secrets blank to retain existing.</p>
+              </div>
+              <div class="settings-hero-badges">
+                <span class="tag idle" id="muse-badge">Defaults</span>
+                <a class="btn small" href="/muse-accounts">Pool Manager ↗</a>
+                <a class="btn small" href="/muse-config">HAR Tool ↗</a>
+              </div>
             </div>
-            <p class="card-sub">Manage endpoints, target VM ID, credentials and Sentinel approval policies. Leave secrets blank to retain existing.</p>
 
-            <div class="card padding">
-              <div class="card-header">
-                <h3>DevTools HAR / Cookie Import</h3>
-                <span class="tag">Auto-Config</span>
+            <!-- SUB-SECTION PILL TABS FOR EFFORTLESS NAVIGATION -->
+            <div class="settings-subtabs" id="muse-subtabs" role="toolbar" aria-label="Filter Muse AI setting categories">
+              <button type="button" class="subtab-pill active" data-muse-sec="all" aria-pressed="true">All Sections</button>
+              <button type="button" class="subtab-pill" data-muse-sec="har" aria-pressed="false">HAR Import</button>
+              <button type="button" class="subtab-pill" data-muse-sec="pool" aria-pressed="false">Account Pool</button>
+              <button type="button" class="subtab-pill" data-muse-sec="auth" aria-pressed="false">Endpoints &amp; Secrets</button>
+              <button type="button" class="subtab-pill" data-muse-sec="queue" aria-pressed="false">Queue &amp; Concurrency</button>
+              <button type="button" class="subtab-pill" data-muse-sec="lifecycle" aria-pressed="false">Sentinel &amp; Cleanup</button>
+            </div>
+
+            <!-- MUSE SECTION 1: HAR IMPORT -->
+            <div class="settings-section-card" data-muse-group="har">
+              <div class="settings-section-head">
+                <div>
+                  <h3>DevTools HAR / Cookie Import</h3>
+                  <span class="hint">1-step extraction of session cookies, WebSocket URL, VM ID, and access tokens</span>
+                </div>
+                <span class="tag accent">Auto-Config</span>
               </div>
-              <p class="card-sub">Import a DevTools HAR capture (muse-ai.har) or exported session cookies (cookie.txt). Leave Pool Account Label blank to update the default account, or enter a label to add a pooled round-robin account.</p>
-              <div class="field-group formgroup">
-                <label for="muse-har-account-label">Optional Pool Account Label (for multi-account HAR import)</label>
-                <input type="text" id="muse-har-account-label" placeholder="Leave blank for default account, or enter e.g. muse-acc-2">
-              </div>
-              <div class="form-actions">
-                <label class="btn primary" for="muse-har-file">
-                  Choose HAR / Cookie File
-                  <input type="file" id="muse-har-file" class="is-hidden" accept=".har,.json,.txt">
-                </label>
-                <a class="btn secondary" href="/muse-config" target="_blank" rel="noopener">Open Dedicated HAR Import Page ↗</a>
+              <div class="grid-2 formgrid">
+                <div class="field-group formgroup">
+                  <label for="muse-har-account-label">Optional Pool Account Label</label>
+                  <input type="text" id="muse-har-account-label" placeholder="Blank updates default; or enter e.g. muse-acc-2">
+                  <div class="hint">Provide a label to append directly to the round-robin pool.</div>
+                </div>
+                <div class="field-group formgroup">
+                  <span class="field-label-text">Capture File (.har, .json, .txt)</span>
+                  <div class="form-actions">
+                    <label class="btn primary" for="muse-har-file">
+                      Choose HAR / Cookie File
+                      <input type="file" id="muse-har-file" class="is-hidden" accept=".har,.json,.txt">
+                    </label>
+                    <a class="btn secondary" href="/muse-config">Dedicated HAR Page ↗</a>
+                  </div>
+                </div>
               </div>
               <div class="ok-box is-hidden" id="muse-har-ok-msg"></div>
               <div class="err-box is-hidden" id="muse-har-err-msg"></div>
             </div>
 
-            <div class="card padding" id="muse-pool-card">
-              <div class="card-header">
-                <h3>Muse Multi-Account Pool (Round-Robin)</h3>
+            <!-- MUSE SECTION 2: MULTI-ACCOUNT POOL -->
+            <div class="settings-section-card" id="muse-pool-card" data-muse-group="pool">
+              <div class="settings-section-head">
+                <div>
+                  <h3>Muse Multi-Account Pool (Round-Robin)</h3>
+                  <span class="hint">Distribute concurrent chat, image, and video jobs across accounts with automatic cooldown failover</span>
+                </div>
                 <span class="tag ok" id="muse-pool-count-badge">0 accounts</span>
               </div>
-              <p class="card-sub">Add multiple Muse AI session cookies (one per line) to distribute chat, image, and video generation across accounts with automatic cooldown failover.</p>
               <div class="tablewrap table-wrap ui-section-table">
                 <table id="muse-pool-table">
                   <thead>
                     <tr>
-                      <th>Label</th>
-                      <th>VM ID</th>
-                      <th>Status</th>
-                      <th>Actions</th>
+                      <th scope="col">Label</th>
+                      <th scope="col">VM ID</th>
+                      <th scope="col">Status</th>
+                      <th scope="col">Actions</th>
                     </tr>
                   </thead>
                   <tbody id="muse-pool-tbody">
@@ -616,162 +745,217 @@
                   </tbody>
                 </table>
               </div>
-              <form id="muse-pool-add-form">
-                <div class="field-group formgroup">
-                  <label for="muse-pool-label-input">Account Label Prefix (optional)</label>
-                  <input type="text" id="muse-pool-label-input" placeholder="e.g. muse-team (auto-numbered if multiple lines)">
-                </div>
-                <div class="field-group formgroup">
-                  <label for="muse-pool-cookies-input">Muse Session Cookies (one account per line — optional label:cookie)</label>
-                  <textarea id="muse-pool-cookies-input" rows="3" placeholder="acc-1:datr=...; hatch_sess=...&#10;acc-2:datr=...; hatch_sess=..."></textarea>
+              <form id="muse-pool-add-form" class="mt-12">
+                <div class="grid-2 formgrid">
+                  <div class="field-group formgroup">
+                    <label for="muse-pool-label-input">Account Label Prefix (optional)</label>
+                    <input type="text" id="muse-pool-label-input" placeholder="e.g. muse-team (auto-numbered)">
+                  </div>
+                  <div class="field-group formgroup">
+                    <label for="muse-pool-cookies-input">Muse Session Cookies (one per line — optional label:cookie)</label>
+                    <textarea id="muse-pool-cookies-input" rows="2" placeholder="acc-1:datr=...; hatch_sess=...&#10;acc-2:datr=...; hatch_sess=..."></textarea>
+                  </div>
                 </div>
                 <div class="btns">
                   <button id="muse-pool-add-btn" type="submit" class="btn primary btn-primary">Add Muse Accounts</button>
                   <button id="muse-pool-reset-all-btn" type="button" class="btn secondary">Reset All Cooldowns</button>
-                  <a class="btn secondary" href="/muse-accounts" target="_blank" rel="noopener">Open Full Muse Accounts Manager ↗</a>
+                  <a class="btn secondary" href="/muse-accounts">Open Full Muse Accounts Manager ↗</a>
                 </div>
                 <div class="ok-box is-hidden" id="muse-pool-ok-msg"></div>
                 <div class="err-box is-hidden" id="muse-pool-err-msg"></div>
               </form>
             </div>
-            <form id="muse-form">
-              <div class="grid-2 formgrid">
-                <div class="field-group formgroup">
-                  <label for="cfg-muse-base">Muse AI Base URL</label>
-                  <input type="text" id="cfg-muse-base" name="base_url" placeholder="https://muse.ai">
+
+            <!-- MUSE SECTIONS 3-5 FORM -->
+            <form id="muse-form" class="settings-managed-form" data-form-label="Muse AI">
+              <!-- SECTION 3: ENDPOINTS & SECRETS -->
+              <div class="settings-section-card" data-muse-group="auth">
+                <div class="settings-section-head">
+                  <div>
+                    <h3>Endpoints, Target VM &amp; Default Credentials</h3>
+                    <span class="hint">Secrets stay masked in browser memory; leave password inputs empty to keep stored values</span>
+                  </div>
                 </div>
-                <div class="field-group formgroup">
-                  <label for="cfg-muse-ws">Noise WebSocket URL</label>
-                  <input type="text" id="cfg-muse-ws" name="ws_url" placeholder="wss://<vm-uuid>.metaaivm.com/">
+                <div class="grid-2 formgrid">
+                  <div class="field-group formgroup">
+                    <label for="cfg-muse-base">Muse AI Base URL</label>
+                    <input type="text" id="cfg-muse-base" name="base_url" placeholder="https://muse.ai">
+                  </div>
+                  <div class="field-group formgroup">
+                    <label for="cfg-muse-ws">Noise WebSocket URL</label>
+                    <input type="text" id="cfg-muse-ws" name="ws_url" placeholder="wss://<vm-uuid>.metaaivm.com/">
+                  </div>
                 </div>
-              </div>
-              <div class="grid-2 formgrid">
-                <div class="field-group formgroup">
-                  <label for="cfg-muse-vmid">Target VM Identifier</label>
-                  <input type="text" id="cfg-muse-vmid" name="vm_id" placeholder="Optional VM ID (auto-detected if blank)">
+                <div class="grid-2 formgrid">
+                  <div class="field-group formgroup">
+                    <label for="cfg-muse-vmid">Target VM Identifier</label>
+                    <input type="text" id="cfg-muse-vmid" name="vm_id" placeholder="Optional VM ID (auto-detected if blank)">
+                  </div>
+                  <div class="field-group formgroup">
+                    <label for="cfg-muse-proxy">Default Proxy URL (optional)</label>
+                    <input type="text" id="cfg-muse-proxy" name="proxy_url" placeholder="http://user:pass@proxy:8080">
+                  </div>
                 </div>
-                <div class="field-group formgroup">
-                  <label for="cfg-muse-token">Access Token (Bearer / Auth)</label>
-                  <input type="password" id="cfg-muse-token" name="access_token" autocomplete="off" placeholder="Leave empty to keep existing">
-                  <div class="hint" id="hint-token">Current: not set</div>
-                </div>
-              </div>
-              <div class="grid-2 formgrid">
-                <div class="field-group formgroup">
-                  <label for="cfg-muse-notary">Notary Token</label>
-                  <input type="password" id="cfg-muse-notary" name="notary_token" autocomplete="off" placeholder="Leave empty to keep existing">
-                  <div class="hint" id="hint-notary">Current: not set</div>
+                <div class="grid-2 formgrid">
+                  <div class="field-group formgroup">
+                    <label for="cfg-muse-token">Access Token (Bearer / Auth)</label>
+                    <div class="pw-field">
+                      <input type="password" id="cfg-muse-token" name="access_token" autocomplete="off" placeholder="Leave empty to keep existing">
+                      <button type="button" class="pw-toggle-btn" data-pw-target="cfg-muse-token" aria-label="Show access token">Show</button>
+                    </div>
+                    <div class="hint" id="hint-token">Current: not set</div>
+                  </div>
+                  <div class="field-group formgroup">
+                    <label for="cfg-muse-notary">Notary Token</label>
+                    <div class="pw-field">
+                      <input type="password" id="cfg-muse-notary" name="notary_token" autocomplete="off" placeholder="Leave empty to keep existing">
+                      <button type="button" class="pw-toggle-btn" data-pw-target="cfg-muse-notary" aria-label="Show notary token">Show</button>
+                    </div>
+                    <div class="hint" id="hint-notary">Current: not set</div>
+                  </div>
                 </div>
                 <div class="field-group formgroup">
                   <label for="cfg-muse-cookie">Session Cookie</label>
-                  <input type="password" id="cfg-muse-cookie" name="cookie" autocomplete="off" placeholder="Leave empty to keep existing">
+                  <div class="pw-field">
+                    <input type="password" id="cfg-muse-cookie" name="cookie" autocomplete="off" placeholder="Leave empty to keep existing">
+                    <button type="button" class="pw-toggle-btn" data-pw-target="cfg-muse-cookie" aria-label="Show session cookie">Show</button>
+                  </div>
                   <div class="hint" id="hint-cookie">Current: not set</div>
                 </div>
-              </div>
-              <div class="field-group formgroup">
-                <label for="cfg-muse-video-prompt">Default Video Prompt</label>
-                <textarea id="cfg-muse-video-prompt" name="default_video_prompt" rows="2" placeholder="Cinematic drone shot over mist covered pine mountains at golden hour"></textarea>
-              </div>
-              <div class="grid-2 formgrid">
                 <div class="field-group formgroup">
-                  <label for="cfg-muse-approval-mode">Muse Sentinel Approval Mode</label>
-                  <select id="cfg-muse-approval-mode" name="approval_mode">
-                    <option value="off">Off (Allow All)</option>
-                    <option value="observe">Observe (Log Only)</option>
-                    <option value="on">On (Scoped Auto Approval)</option>
-                  </select>
-                </div>
-                <div class="field-group formgroup">
-                  <label for="cfg-muse-approval-timeout">Approval Timeout (seconds)</label>
-                  <input type="number" id="cfg-muse-approval-timeout" name="timeout_secs" placeholder="30" min="1">
+                  <label for="cfg-muse-video-prompt">Default Video Prompt</label>
+                  <textarea id="cfg-muse-video-prompt" name="default_video_prompt" rows="2" placeholder="Cinematic drone shot over mist covered pine mountains at golden hour"></textarea>
                 </div>
               </div>
-              <div class="grid-2 formgrid">
-                <div class="field-group formgroup">
-                  <label for="cfg-muse-approval-destinations">Allowed Destinations (comma separated)</label>
-                  <input type="text" id="cfg-muse-approval-destinations" name="allowed_destinations" placeholder="https://cdn.example.com, https://metaaivm.com">
+
+              <!-- SECTION 4: QUEUE, CONCURRENCY & ROTATION -->
+              <div class="settings-section-card" data-muse-group="queue">
+                <div class="settings-section-head">
+                  <div>
+                    <h3>Queue Workers, Multi-Thread Concurrency &amp; Rotation</h3>
+                    <span class="hint">Controls high-volume Telegram bot burst capacity, account cooldowns, and session caching</span>
+                  </div>
                 </div>
-                <div class="field-group formgroup">
-                  <label for="cfg-muse-approval-types">Allowed Media Types (comma separated)</label>
-                  <input type="text" id="cfg-muse-approval-types" name="allowed_types" placeholder="video/mp4, image/png">
-                </div>
-              </div>
-              <div class="field-group formgroup">
-                <label>
-                  <input type="checkbox" id="cfg-muse-auto-cleanup" name="auto_cleanup_threads" checked>
-                  Enable Automated Thread Cleanup Cronjob
+
+                <label class="ui-switch-card" for="cfg-muse-round-robin">
+                  <span class="ui-switch-copy">
+                    <span class="ui-switch-title">Enable Multi-Account Round-Robin Rotation (Video &amp; Image High-Volume)</span>
+                    <span class="ui-switch-desc">Distributes concurrent video, image, and chat requests across all active Muse accounts in the pool.</span>
+                  </span>
+                  <input type="checkbox" class="ui-switch-input" id="cfg-muse-round-robin" name="round_robin_enabled" checked>
                 </label>
-                <div class="field-hint">Periodically prunes stale local tracked threads, remote CVM sessions, and expired video jobs.</div>
-              </div>
-              <div class="grid-2 formgrid">
-                <div class="field-group formgroup">
-                  <label for="cfg-muse-thread-retention">Thread Retention TTL (seconds)</label>
-                  <input type="number" id="cfg-muse-thread-retention" name="thread_retention_secs" placeholder="172800" min="60">
+
+                <div class="grid-2 formgrid mt-12">
+                  <div class="field-group formgroup">
+                    <label for="cfg-muse-rotation-strategy">Account Rotation Strategy</label>
+                    <select id="cfg-muse-rotation-strategy" name="rotation_strategy">
+                      <option value="least_loaded_round_robin">least_loaded_round_robin (recommended)</option>
+                      <option value="round_robin">round_robin (strict circular)</option>
+                    </select>
+                  </div>
+                  <div class="field-group formgroup">
+                    <label for="cfg-muse-max-concurrent">Max Concurrent Jobs / Account</label>
+                    <input type="number" id="cfg-muse-max-concurrent" name="max_concurrent_per_account" placeholder="2" min="1">
+                  </div>
                 </div>
-                <div class="field-group formgroup">
-                  <label for="cfg-muse-cleanup-interval">Cleanup Cronjob Interval (seconds)</label>
-                  <input type="number" id="cfg-muse-cleanup-interval" name="cleanup_interval_secs" placeholder="300" min="10">
+                <div class="grid-2 formgrid">
+                  <div class="field-group formgroup">
+                    <label for="cfg-muse-queue-workers">Queue Workers</label>
+                    <input type="number" id="cfg-muse-queue-workers" name="queue_workers" placeholder="32" min="1">
+                  </div>
+                  <div class="field-group formgroup">
+                    <label for="cfg-muse-max-queue">Max Queue Depth</label>
+                    <input type="number" id="cfg-muse-max-queue" name="max_queue_depth" placeholder="2000" min="1">
+                  </div>
                 </div>
-              </div>
-              <div class="grid-2 formgrid">
-                <div class="field-group formgroup">
-                  <label for="cfg-muse-max-concurrent">Max Concurrent Jobs / Account</label>
-                  <input type="number" id="cfg-muse-max-concurrent" name="max_concurrent_per_account" placeholder="2" min="1">
+                <div class="grid-2 formgrid">
+                  <div class="field-group formgroup">
+                    <label for="cfg-muse-cooldown">Account Cooldown (seconds)</label>
+                    <input type="number" id="cfg-muse-cooldown" name="account_cooldown_secs" placeholder="120" min="1">
+                  </div>
+                  <div class="field-group formgroup">
+                    <label for="cfg-muse-pool-wait">Pool Wait Timeout (seconds)</label>
+                    <input type="number" id="cfg-muse-pool-wait" name="pool_wait_timeout_secs" placeholder="180" min="1">
+                  </div>
                 </div>
-                <div class="field-group formgroup">
-                  <label for="cfg-muse-cooldown">Account Cooldown (seconds)</label>
-                  <input type="number" id="cfg-muse-cooldown" name="account_cooldown_secs" placeholder="120" min="1">
-                </div>
-              </div>
-              <div class="grid-2 formgrid">
                 <div class="field-group formgroup">
                   <label for="cfg-muse-session-ttl">Session Cache TTL (seconds)</label>
                   <input type="number" id="cfg-muse-session-ttl" name="session_cache_ttl_secs" placeholder="300" min="0">
                 </div>
-                <div class="field-group formgroup">
-                  <label for="cfg-muse-queue-workers">Queue Workers</label>
-                  <input type="number" id="cfg-muse-queue-workers" name="queue_workers" placeholder="32" min="1">
-                </div>
               </div>
-              <div class="grid-2 formgrid">
-                <div class="field-group formgroup">
-                  <label for="cfg-muse-max-queue">Max Queue Depth</label>
-                  <input type="number" id="cfg-muse-max-queue" name="max_queue_depth" placeholder="2000" min="1">
+
+              <!-- SECTION 5: SENTINEL APPROVAL & THREAD CLEANUP -->
+              <div class="settings-section-card" data-muse-group="lifecycle">
+                <div class="settings-section-head">
+                  <div>
+                    <h3>Muse Sentinel Approval &amp; Thread Lifecycle Cleanup</h3>
+                    <span class="hint">Outbound media allowlists and automated CVM thread garbage collection</span>
+                  </div>
                 </div>
-                <div class="field-group formgroup">
-                  <label for="cfg-muse-pool-wait">Pool Wait Timeout (seconds)</label>
-                  <input type="number" id="cfg-muse-pool-wait" name="pool_wait_timeout_secs" placeholder="180" min="1">
+                <div class="grid-2 formgrid">
+                  <div class="field-group formgroup">
+                    <label for="cfg-muse-approval-mode">Muse Sentinel Approval Mode</label>
+                    <select id="cfg-muse-approval-mode" name="approval_mode">
+                      <option value="off">Off (Allow All)</option>
+                      <option value="observe">Observe (Log Only)</option>
+                      <option value="on">On (Scoped Auto Approval)</option>
+                    </select>
+                  </div>
+                  <div class="field-group formgroup">
+                    <label for="cfg-muse-approval-timeout">Approval Timeout (seconds)</label>
+                    <input type="number" id="cfg-muse-approval-timeout" name="timeout_secs" placeholder="30" min="1">
+                  </div>
                 </div>
-              </div>
-              <div class="grid-2 formgrid">
-                <div class="field-group formgroup">
-                  <label for="cfg-muse-rotation-strategy">Account Rotation Strategy</label>
-                  <select id="cfg-muse-rotation-strategy" name="rotation_strategy">
-                    <option value="least_loaded_round_robin">least_loaded_round_robin (recommended)</option>
-                    <option value="round_robin">round_robin (strict circular)</option>
-                  </select>
+                <div class="grid-2 formgrid">
+                  <div class="field-group formgroup">
+                    <label for="cfg-muse-approval-destinations">Allowed Destinations (comma separated)</label>
+                    <input type="text" id="cfg-muse-approval-destinations" name="allowed_destinations" placeholder="https://cdn.example.com, https://metaaivm.com">
+                  </div>
+                  <div class="field-group formgroup">
+                    <label for="cfg-muse-approval-types">Allowed Media Types (comma separated)</label>
+                    <input type="text" id="cfg-muse-approval-types" name="allowed_types" placeholder="video/mp4, image/png">
+                  </div>
                 </div>
-                <div class="field-group formgroup">
-                  <label for="cfg-muse-proxy">Default Proxy URL (optional)</label>
-                  <input type="text" id="cfg-muse-proxy" name="proxy_url" placeholder="http://user:pass@proxy:8080">
-                </div>
-              </div>
-              <div class="field-group formgroup">
-                <label>
-                  <input type="checkbox" id="cfg-muse-round-robin" name="round_robin_enabled" checked>
-                  Enable Multi-Account Round-Robin Rotation (Video &amp; Image High-Volume)
+
+                <label class="ui-switch-card mt-8" for="cfg-muse-auto-cleanup">
+                  <span class="ui-switch-copy">
+                    <span class="ui-switch-title">Enable Automated Thread Cleanup Cronjob</span>
+                    <span class="ui-switch-desc">Periodically prunes stale local tracked threads, remote CVM sessions, and expired video jobs.</span>
+                  </span>
+                  <input type="checkbox" class="ui-switch-input" id="cfg-muse-auto-cleanup" name="auto_cleanup_threads" checked>
                 </label>
-                <div class="field-hint">Distributes concurrent video, image, and chat requests across all active Muse accounts in the pool.</div>
+
+                <div class="grid-2 formgrid mt-12">
+                  <div class="field-group formgroup">
+                    <label for="cfg-muse-thread-retention">Thread Retention TTL (seconds)</label>
+                    <input type="number" id="cfg-muse-thread-retention" name="thread_retention_secs" placeholder="172800" min="60">
+                  </div>
+                  <div class="field-group formgroup">
+                    <label for="cfg-muse-cleanup-interval">Cleanup Cronjob Interval (seconds)</label>
+                    <input type="number" id="cfg-muse-cleanup-interval" name="cleanup_interval_secs" placeholder="300" min="10">
+                  </div>
+                </div>
               </div>
-              <div class="btns">
-                <button id="save-muse-btn" type="submit" class="btn primary btn-primary">Save Muse AI Settings</button>
-                <button id="run-muse-cleanup-btn" type="button" class="btn secondary">Run Cleanup Now</button>
-              </div>
+
               <div class="ok-box" id="muse-ok-msg"></div>
               <div class="err-box" id="muse-err-msg"></div>
               <div class="ok-box is-hidden" id="muse-cleanup-msg"></div>
+
+              <div class="settings-save-bar">
+                <div class="save-bar-status">
+                  <span class="dirty-pill u-hidden" data-dirty-indicator>Unsaved changes</span>
+                  <span class="hint">Hot-reloads Muse AI pool, queue workers, and Sentinel policy</span>
+                </div>
+                <div class="btns save-bar-btns">
+                  <button type="button" class="btn secondary form-reset-btn u-hidden" data-reset-form="muse-form">Discard</button>
+                  <button id="run-muse-cleanup-btn" type="button" class="btn secondary">Run Cleanup Now</button>
+                  <button id="save-muse-btn" type="submit" class="btn primary btn-primary">Save Muse AI Settings</button>
+                </div>
+              </div>
             </form>
           </div>
+
+          <!-- DYNAMIC INSTALLED MODULE PANELS -->
           <div id="dynamic-provider-panels"></div>
         </div>
       </div>
@@ -781,8 +965,12 @@
     <section class="view" id="view-accounts" aria-labelledby="heading-accounts">
       <div class="head">
         <div>
-          <h1 id="heading-accounts">Provider Accounts</h1>
+          <h1 id="heading-accounts" class="ui-hero-title">Provider Accounts</h1>
           <p class="sub">Add credentials to multi-account rotation pools. Existing credentials remain securely masked.</p>
+        </div>
+        <div class="actions">
+          <a class="btn" href="/muse-accounts">Muse Pool Manager ↗</a>
+          <a class="btn" data-go="providers" href="#provider-settings">Provider Settings</a>
         </div>
       </div>
 
@@ -794,14 +982,21 @@
           </div>
           <p class="card-sub">Multi-account failover and round-robin pool for Muse AI, Jev AI, and OpenRouter browser session integration.</p>
 
+          <div class="settings-subtabs" id="accounts-filter-bar" role="toolbar" aria-label="Filter account pool by provider">
+            <button type="button" class="subtab-pill active" data-acc-filter="all" aria-pressed="true">All Providers</button>
+            <button type="button" class="subtab-pill" data-acc-filter="Jev Native" aria-pressed="false">Jev Native</button>
+            <button type="button" class="subtab-pill" data-acc-filter="OpenRouter (Jev)" aria-pressed="false">OpenRouter</button>
+            <button type="button" class="subtab-pill" data-acc-filter="Muse AI" aria-pressed="false">Muse AI</button>
+          </div>
+
           <div class="tablewrap table-wrap ui-section-table">
             <table id="accounts-table">
               <thead>
                 <tr>
-                  <th>Provider</th>
-                  <th>Label</th>
-                  <th>Masked Secret</th>
-                  <th>Type</th>
+                  <th scope="col">Provider</th>
+                  <th scope="col">Label</th>
+                  <th scope="col">Masked Secret</th>
+                  <th scope="col">Type</th>
                 </tr>
               </thead>
               <tbody id="accounts-tbody">
@@ -846,6 +1041,19 @@
             <div class="callout">Preserve separate formats for Jev keys, OpenRouter keys, and session cookies.</div>
             <div class="callout">Validation is enforced by backend domain boundaries. Secrets are sanitized from log entries.</div>
           </div>
+          <div class="mt-12">
+            <h3>Dedicated Account Tools</h3>
+            <div class="quicklist">
+              <a class="quick" href="/muse-accounts">
+                <span>Muse Multi-Account Pool Editor</span>
+                <span aria-hidden="true">↗</span>
+              </a>
+              <a class="quick" href="/muse-config">
+                <span>DevTools HAR Credential Importer</span>
+                <span aria-hidden="true">↗</span>
+              </a>
+            </div>
+          </div>
         </div>
       </div>
     </section>
@@ -854,7 +1062,7 @@
     <section class="view" id="view-mcp" aria-labelledby="heading-mcp">
       <div class="head">
         <div>
-          <h1 id="heading-mcp">MCP Control Plane</h1>
+          <h1 id="heading-mcp" class="ui-hero-title">MCP Control Plane</h1>
           <p class="sub">Inspect configured transports, management tools, and IDE client integration snippets.</p>
         </div>
       </div>
@@ -873,7 +1081,10 @@
               <span class="tag ok ui-tag-tiny">Local</span>
             </div>
             <div class="hint ui-mcp-hint">Local — IDE spawns process via toolcase-gateway --mcp</div>
-            <div class="mono ui-mcp-command">toolcase-gateway --mcp</div>
+            <div class="mcp-cmd-row">
+              <div class="mono ui-mcp-command">toolcase-gateway --mcp</div>
+              <button type="button" class="btn xs copy-snippet-btn" data-copy-text="toolcase-gateway --mcp">Copy</button>
+            </div>
             <div class="hint ui-mcp-followup">Use in Claude Desktop, Cursor, Windsurf, or Antigravity</div>
           </div>
           <div class="ui-mcp-transport">
@@ -882,7 +1093,10 @@
               <span class="tag ok ui-tag-tiny">Remote</span>
             </div>
             <div class="hint ui-mcp-hint">Server-Sent Events over HTTP</div>
-            <div class="mono ui-mcp-command">GET /mcp/sse</div>
+            <div class="mcp-cmd-row">
+              <div class="mono ui-mcp-command">GET /mcp/sse</div>
+              <button type="button" class="btn xs copy-snippet-btn" data-copy-text="/mcp/sse">Copy</button>
+            </div>
             <div class="hint ui-mcp-followup">EventSource stream with dynamic session endpoint routing</div>
           </div>
           <div class="ui-mcp-transport">
@@ -891,7 +1105,10 @@
               <span class="tag ok ui-tag-tiny">Remote</span>
             </div>
             <div class="hint ui-mcp-hint">Modern bidirectional HTTP</div>
-            <div class="mono ui-mcp-command">POST /mcp</div>
+            <div class="mcp-cmd-row">
+              <div class="mono ui-mcp-command">POST /mcp</div>
+              <button type="button" class="btn xs copy-snippet-btn" data-copy-text="/mcp">Copy</button>
+            </div>
             <div class="hint ui-mcp-followup">JSON-RPC 2.0 direct HTTP POST (MCP 2025-03-26 standard)</div>
           </div>
         </div>
@@ -951,8 +1168,11 @@ Accept: text/event-stream</pre>
     <section class="view" id="view-studios" aria-labelledby="heading-studios">
       <div class="head">
         <div>
-          <h1 id="heading-studios">Image &amp; Video Studios</h1>
+          <h1 id="heading-studios" class="ui-hero-title">Image &amp; Video Studios</h1>
           <p class="sub">Dedicated Muse workflows with persistent app shell navigation.</p>
+        </div>
+        <div class="actions">
+          <a class="btn" data-go="providers" data-tab="muse" href="#provider-settings">Muse Pipeline Settings</a>
         </div>
       </div>
 
@@ -961,41 +1181,68 @@ Accept: text/event-stream</pre>
           <div class="provider-icon" aria-hidden="true">◈</div>
           <h2>Image Studio</h2>
           <p class="sub">Prompt generator, aspect ratio control, asynchronous job polling, and direct artifact download.</p>
-          <a class="btn primary" id="imageOpen" href="/image-template">Open Image Studio (/image-template) ↗</a>
+          <div class="btns">
+            <a class="btn primary" id="imageOpen" href="/image-template">Open Image Studio (/image-template) ↗</a>
+          </div>
         </div>
         <div class="card padding">
           <div class="provider-icon" aria-hidden="true">▷</div>
           <h2>Video Studio</h2>
           <p class="sub">Multi-turn video prompt builder, pipeline execution, real-time polling, and embedded playback.</p>
-          <a class="btn primary" id="videoOpen" href="/video-template">Open Video Studio (/video-template) ↗</a>
+          <div class="btns">
+            <a class="btn primary" id="videoOpen" href="/video-template">Open Video Studio (/video-template) ↗</a>
+          </div>
         </div>
       </div>
       <p class="disclaimer">Direct studio endpoints remain preserved at their legacy routes during progressive integration.</p>
     </section>
 
-    <!-- VIEW 8: SETTINGS -->
+    <!-- VIEW 8: SETTINGS (TABBED GATEWAY CONTROL CENTER) -->
     <section class="view" id="view-settings" aria-labelledby="heading-settings">
       <div class="head">
         <div>
-          <h1 id="heading-settings">Gateway Settings</h1>
-          <p class="sub">Security policies, local loopback sidecar safeguards, and HAR credential extraction.</p>
-        </div>
-      </div>
-
-      <div class="card padding">
-        <h2>Local management console</h2>
-        <p class="sub">The project is designed for loopback sidecar administration. Admin routes fail-closed and must not be exposed remotely without perimeter authentication.</p>
-        <div class="callout">
-          <span aria-hidden="true">🔒</span>
-          <span>Configuration persistence is managed through transactional SQLite and persistent configuration repositories.</span>
+          <h1 id="heading-settings" class="ui-hero-title">Gateway Settings</h1>
+          <p class="sub">Centralized console preferences, UI administrator credentials, HAR tools, and persistence safeguards.</p>
         </div>
         <div class="actions">
-          <a class="btn" id="museHar" href="/muse-config">Open Muse HAR Import (/muse-config) ↗</a>
+          <a class="btn" data-go="providers" href="#provider-settings">Provider Settings Hub →</a>
         </div>
       </div>
 
-      <div class="card padding mt-12">
-        <h2>UI Authentication &amp; Session Security</h2>
+      <div class="settings-subtabs mb-16" id="gateway-settings-tabs" role="toolbar" aria-label="Filter Gateway Settings categories">
+        <button type="button" class="subtab-pill active" data-gw-sec="all" aria-pressed="true">All Settings</button>
+        <button type="button" class="subtab-pill" data-gw-sec="general" aria-pressed="false">General &amp; Appearance</button>
+        <button type="button" class="subtab-pill" data-gw-sec="security" aria-pressed="false">Admin Authentication</button>
+        <button type="button" class="subtab-pill" data-gw-sec="tools" aria-pressed="false">Credentials &amp; Tools</button>
+      </div>
+
+      <div class="card padding" data-gw-group="general">
+        <div class="card-header">
+          <h2>General Console &amp; Appearance</h2>
+          <span class="tag ok" id="settings-runtime-badge">SQLite + JSON Active</span>
+        </div>
+        <p class="sub">The management console is engineered for fail-closed loopback sidecar operation with instant theme synchronization across all pages.</p>
+        <div class="settings-pref-row mt-12">
+          <div>
+            <strong>Interface Color Theme</strong>
+            <div class="hint">Synced immediately across Dashboard, Module Config, HAR Import, and Creative Studios.</div>
+          </div>
+          <div class="seg" role="group" aria-label="Choose color theme">
+            <button type="button" id="settings-theme-light">☀ Light</button>
+            <button type="button" id="settings-theme-dark">☾ Dark</button>
+          </div>
+        </div>
+        <div class="callout">
+          <span aria-hidden="true">🔒</span>
+          <span>Configuration persistence is managed through transactional SQLite (<code>gateway.db</code>) and atomic configuration files.</span>
+        </div>
+      </div>
+
+      <div class="card padding mt-12" data-gw-group="security">
+        <div class="card-header">
+          <h2>UI Authentication &amp; Session Security</h2>
+          <span class="tag accent">Session Guard</span>
+        </div>
         <p class="sub" id="ui-auth-status-text">UI authentication active across all dashboard, studio, and module UI routes.</p>
         <form id="auth-password-form" class="mt-12">
           <div class="grid-2 formgrid">
@@ -1005,17 +1252,26 @@ Accept: text/event-stream</pre>
             </div>
             <div class="field-group formgroup">
               <label for="auth-current-password">Current password</label>
-              <input class="field" type="password" id="auth-current-password" autocomplete="current-password" placeholder="Enter current password">
+              <div class="pw-field">
+                <input class="field" type="password" id="auth-current-password" autocomplete="current-password" placeholder="Enter current password">
+                <button type="button" class="pw-toggle-btn" data-pw-target="auth-current-password" aria-label="Show current password">Show</button>
+              </div>
             </div>
           </div>
           <div class="grid-2 formgrid mt-8">
             <div class="field-group formgroup">
               <label for="auth-new-password">New password</label>
-              <input class="field" type="password" id="auth-new-password" autocomplete="new-password" minlength="8" required placeholder="At least 8 characters">
+              <div class="pw-field">
+                <input class="field" type="password" id="auth-new-password" autocomplete="new-password" minlength="8" required placeholder="At least 8 characters">
+                <button type="button" class="pw-toggle-btn" data-pw-target="auth-new-password" aria-label="Show new password">Show</button>
+              </div>
             </div>
             <div class="field-group formgroup">
               <label for="auth-confirm-password">Confirm new password</label>
-              <input class="field" type="password" id="auth-confirm-password" autocomplete="new-password" minlength="8" required placeholder="Repeat new password">
+              <div class="pw-field">
+                <input class="field" type="password" id="auth-confirm-password" autocomplete="new-password" minlength="8" required placeholder="Repeat new password">
+                <button type="button" class="pw-toggle-btn" data-pw-target="auth-confirm-password" aria-label="Show password confirmation">Show</button>
+              </div>
             </div>
           </div>
           <div class="actions mt-12">
@@ -1025,6 +1281,32 @@ Accept: text/event-stream</pre>
           <p id="auth-pw-err-msg" class="ui-msg err is-hidden" aria-live="assertive"></p>
         </form>
       </div>
+
+      <div class="card padding mt-12" data-gw-group="tools">
+        <div class="card-header">
+          <h2>Credential Importers &amp; Administrative Shortcuts</h2>
+          <span class="tag idle">Quick Access</span>
+        </div>
+        <p class="sub">Jump directly to specialized credential workflows, multi-account pools, and diagnostic endpoints.</p>
+        <div class="quicklist">
+          <a class="quick" id="museHar" href="/muse-config">
+            <span>Open Muse HAR Import (/muse-config)</span>
+            <span aria-hidden="true">↗</span>
+          </a>
+          <a class="quick" href="/muse-accounts">
+            <span>Open Muse Multi-Account Pool Manager (/muse-accounts)</span>
+            <span aria-hidden="true">↗</span>
+          </a>
+          <a class="quick" data-go="providers" href="#provider-settings">
+            <span>Open Provider &amp; Module Settings Hub</span>
+            <span aria-hidden="true">→</span>
+          </a>
+          <a class="quick" data-go="modules" href="#modules-section">
+            <span>Inspect Installed Modules &amp; SQLite Tables</span>
+            <span aria-hidden="true">→</span>
+          </a>
+        </div>
+      </div>
     </section>
 
     <footer class="site-footer">
@@ -1032,6 +1314,7 @@ Accept: text/event-stream</pre>
       <div class="footer-links">
         <a href="/video-template">Video Studio</a>
         <a href="/muse-config">Muse Config</a>
+        <a href="/muse-accounts">Muse Accounts</a>
         <a href="#mcp-section">MCP Tools</a>
         <a href="/api/v1/dashboard/overview">JSON API</a>
       </div>
