@@ -72,16 +72,53 @@ pub fn parse_date_to_epoch_days(s: &str) -> Option<u64> {
     (days >= 0).then_some(days as u64)
 }
 
-/// Sanitize potential secrets (tokens, session cookies, api keys) from log messages.
+fn redact_mcp_path_tokens(input: &str) -> String {
+    if !input.contains("/t/") && !input.contains("/mcp/") {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(idx) = rest.find("/t/") {
+        let prefix = &rest[..idx];
+        let is_mcp_ctx = prefix.ends_with("/mcp")
+            || prefix
+                .rfind("/mcp/")
+                .is_some_and(|m_idx| !prefix[m_idx + 5..].contains(char::is_whitespace));
+        out.push_str(&rest[..idx + 3]);
+        let after = &rest[idx + 3..];
+        if is_mcp_ctx {
+            let tok_len = after
+                .find(|c: char| {
+                    c == '/' || c == '?' || c == '&' || c == '#' || c == '"' || c.is_whitespace()
+                })
+                .unwrap_or(after.len());
+            if tok_len > 0 {
+                out.push_str("[MASKED]");
+                rest = &after[tok_len..];
+                continue;
+            }
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Sanitize potential secrets (tokens, session cookies, api keys, MCP path tokens) from log messages.
 pub fn sanitize_log_message(msg: &str) -> String {
-    let mut out = String::with_capacity(msg.len());
-    let mut rest = msg;
+    let stage1 = redact_mcp_path_tokens(msg);
+    let mut out = String::with_capacity(stage1.len());
+    let mut rest = stage1.as_str();
 
     let patterns = [
         ("Bearer ", 7),
         ("sk-", 0),
         ("hatch_sess=", 11),
         ("datr=", 5),
+        ("api_key=", 8),
+        ("access_token=", 13),
+        ("token=", 6),
+        ("secret=", 7),
     ];
 
     while !rest.is_empty() {
@@ -104,7 +141,7 @@ pub fn sanitize_log_message(msg: &str) -> String {
             out.push_str(&rest[..pos + keep_len]);
             let after = &rest[pos + keep_len..];
             let val_len = match pat {
-                "Bearer " | "sk-" => after
+                "Bearer " | "sk-" | "api_key=" | "access_token=" | "token=" | "secret=" => after
                     .find(|c: char| {
                         c.is_whitespace() || c == '"' || c == ',' || c == ';' || c == '&'
                     })
@@ -129,4 +166,25 @@ pub fn sanitize_log_message(msg: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_log_message;
+
+    #[test]
+    fn masks_mcp_path_tokens_and_query_secrets() {
+        assert_eq!(
+            sanitize_log_message("/mcp/proxy-guard/t/supersecret999/sse?sessionId=abc"),
+            "/mcp/proxy-guard/t/[MASKED]/sse?sessionId=abc"
+        );
+        assert_eq!(
+            sanitize_log_message("/mcp/t/rootsecret123"),
+            "/mcp/t/[MASKED]"
+        );
+        assert_eq!(
+            sanitize_log_message("/mcp/proxy-guard?api_key=mykey123&foo=1"),
+            "/mcp/proxy-guard?api_key=[MASKED]&foo=1"
+        );
+    }
 }

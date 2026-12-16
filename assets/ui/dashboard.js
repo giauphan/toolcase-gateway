@@ -1512,6 +1512,7 @@
         (module.version ? ("<div><strong>Version:</strong> <span class=\"pill gray\">" + escapeHtml(module.version) + "</span></div>") : "") +
         (module.source ? ("<div><strong>Source:</strong> <code>" + escapeHtml(module.source) + "</code></div>") : "") +
         "<div><strong>Route Namespace:</strong> <code>" + escapeHtml(module.namespace) + "</code></div>" +
+        "<div><strong>Isolated MCP Endpoint:</strong> <code>/mcp/" + escapeHtml(module.id) + "</code> (SSE: <code>/mcp/" + escapeHtml(module.id) + "/sse</code>)</div>" +
         "<div><strong>Documentation:</strong> <a href=\"" + escapeHtml(docUrl) + "\" target=\"_blank\" rel=\"noopener noreferrer\"><code>" + escapeHtml(docUrl) + "</code> ↗</a></div>" +
         (module.doc_content ? ("<div class=\"mt-8\"><strong>Document Block:</strong><pre class=\"module-doc-preview\">" + escapeHtml(module.doc_content) + "</pre></div>") : "") +
         "<div><strong>Status:</strong> <span class=\"pill " + statusTone + "\">" + escapeHtml(module.status) + "</span></div>" +
@@ -1594,6 +1595,7 @@
     const primaryRow = "<div class=\"mod-actions-primary\">" +
       "<a class=\"btn xs teal\" data-go=\"providers\" data-tab=\"" + escapeHtml(tabTarget) + "\" href=\"#provider-settings\">Settings</a>" +
       (dashUrl ? ("<a class=\"btn xs primary btn-primary\" href=\"" + escapeHtml(dashUrl) + "\" target=\"_blank\" rel=\"noopener noreferrer\" title=\"Open module dashboard (" + escapeHtml(dashUrl) + ")\">Dashboard ↗</a>") : "") +
+      "<button type=\"button\" class=\"btn xs copy-snippet-btn\" data-copy-mcp-id=\"" + escapeHtml(m.id) + "\" data-copy-text=\"/mcp/" + escapeHtml(m.id) + "\" title=\"Copy isolated MCP Streamable HTTP URL for " + escapeHtml(m.name) + "\">Copy MCP</button>" +
       "<button type=\"button\" class=\"btn xs module-test\" data-module-id=\"" + escapeHtml(m.id) + "\"" + busyAttr + " title=\"Test module execution and health\">Test</button>" +
       "<button type=\"button\" class=\"btn xs module-toggle\" data-module-id=\"" + escapeHtml(m.id) + "\" data-enable=\"" + toggleAction + "\"" + busyAttr + ">" + toggleLabel + "</button>" +
     "</div>";
@@ -2627,6 +2629,62 @@
     }).join("");
   }
 
+
+  function renderMcpControlPlane(mcp) {
+    const toolsWrap = byId("mcp-tools-list");
+    if (toolsWrap && Array.isArray(mcp.tools) && mcp.tools.length) {
+      toolsWrap.innerHTML = mcp.tools.map(function(t) {
+        return "<span class=\"tag idle mono\" title=\"" + escapeHtml(t.description || "") + "\">" + escapeHtml(t.name || "") + "</span>";
+      }).join("");
+    }
+    const modGrid = byId("mcp-modules-grid");
+    const countBadge = byId("mcp-modules-count-badge");
+    const entries = Array.isArray(mcp.module_endpoints) ? mcp.module_endpoints : [];
+    if (countBadge) {
+      countBadge.textContent = entries.length + " isolated endpoints";
+    }
+    if (!modGrid) return;
+    if (!entries.length) {
+      modGrid.innerHTML = "<div class=\"hint\">No modules registered.</div>";
+      return;
+    }
+    const origin = (typeof globalThis !== "undefined" && globalThis.location && globalThis.location.origin) ? globalThis.location.origin : "";
+    modGrid.innerHTML = entries.map(function(entry) {
+      const isEnabled = entry.status === "enabled";
+      const statusTone = isEnabled ? "good" : "gray";
+      const httpUrl = origin + (entry.streamable_http || ("/mcp/" + entry.id));
+      const sseUrl = origin + (entry.sse || ("/mcp/" + entry.id + "/sse"));
+      const jsonSnippet = JSON.stringify({
+        mcpServers: (function() {
+          const o = {};
+          o[entry.id] = { url: httpUrl };
+          return o;
+        })()
+      }, null, 2);
+      const authTag = entry.scoped_key_configured
+        ? " <span class=\"pill accent\" title=\"Protected by module-scoped MCP key\">Scoped Key</span>"
+        : (entry.auth_required ? " <span class=\"pill gray\" title=\"Protected by Gateway API key\">Auth</span>" : "");
+      const toolPreview = (entry.tools || []).slice(0, 6).map(function(name) {
+        return "<span class=\"cap mono\">" + escapeHtml(name) + "</span>";
+      }).join(" ");
+      const moreCount = (entry.tool_count || 0) > 6 ? (" <span class=\"hint\">+" + ((entry.tool_count || 0) - 6) + " more</span>") : "";
+      return "<div class=\"ui-mcp-mod-card\">" +
+        "<div class=\"ui-mcp-mod-top\">" +
+          "<div><strong>" + escapeHtml(entry.name || entry.id) + "</strong> <span class=\"pill gray\">" + escapeHtml(entry.kind || "module") + "</span>" + authTag + "</div>" +
+          "<span class=\"pill " + statusTone + "\">" + escapeHtml(entry.tool_count || 0) + " tools</span>" +
+        "</div>" +
+        "<div class=\"mono ui-mcp-command\">POST " + escapeHtml(entry.streamable_http || ("/mcp/" + entry.id)) + "</div>" +
+        "<div class=\"hint\">" + (toolPreview || "No tools") + moreCount + "</div>" +
+        "<div class=\"ui-mcp-mod-actions\">" +
+          "<button type=\"button\" class=\"btn xs copy-snippet-btn\" data-copy-text=\"" + escapeHtml(httpUrl) + "\">Copy HTTP URL</button>" +
+          "<button type=\"button\" class=\"btn xs copy-snippet-btn\" data-copy-text=\"" + escapeHtml(sseUrl) + "\">Copy SSE URL</button>" +
+          "<button type=\"button\" class=\"btn xs copy-snippet-btn\" data-copy-text=\"" + escapeHtml(jsonSnippet) + "\">Copy IDE JSON</button>" +
+          "<button type=\"button\" class=\"btn xs copy-snippet-btn\" data-copy-text=\"" + escapeHtml(entry.stdio_command || "") + "\">Copy stdio</button>" +
+        "</div>" +
+      "</div>";
+    }).join("");
+  }
+
   function loadOverview() {
     fetch("/api/v1/dashboard/overview")
       .then(function(res) { return res.json(); })
@@ -2642,6 +2700,7 @@
         renderOverviewAccountsTable(providers);
         renderMusePoolTable(providers.museai || {});
 
+        renderMcpControlPlane(data.mcp || {});
         allModules = data.modules || [];
         allCatalogItems = data.catalog || [];
         renderDynamicProviderMenus(allModules, data.module_configs || {});
