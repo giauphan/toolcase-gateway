@@ -245,14 +245,20 @@ fn login_and_logout_pages_include_unified_shell_theme_toggle_and_security_header
 
 #[test]
 fn unified_settings_hub_command_palette_and_muse_accounts_shell_contracts() {
-    let fixture = make_fixture("SettingsHubPass123!");
+    let generated_secret = uuid::Uuid::new_v4().to_string();
+    let fixture = make_fixture(&generated_secret);
     let store = &fixture.store;
 
+    let login_body = serde_json::json!({
+        "username": "admin",
+        "password": generated_secret,
+    })
+    .to_string();
     let (auth_head, _) = send_req(
         "POST",
         "/api/v1/auth/login",
         &[("Content-Type", "application/json")],
-        br#"{"username":"admin","password":"SettingsHubPass123!"}"#,
+        login_body.as_bytes(),
         store,
     );
     assert_eq!(auth_head.status, 200);
