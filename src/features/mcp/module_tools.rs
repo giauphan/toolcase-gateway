@@ -34,6 +34,19 @@ pub fn list_module_tools(store: &ConfigStore) -> Vec<McpTool> {
         .collect()
 }
 
+/// Builds the MCP resource descriptor for a single enabled module.
+pub(crate) fn build_module_resource(module: &ModuleDescriptor) -> McpResource {
+    McpResource {
+        uri: format!("gateway://modules/{}", module.id),
+        name: format!("{} Module Descriptor", module.name),
+        description: format!(
+            "Runtime manifest, capabilities, and namespace bindings for module '{}'.",
+            module.id
+        ),
+        mime_type: Some("application/json".to_string()),
+    }
+}
+
 /// Discovers and aggregates MCP resources contributed by all currently enabled modules.
 pub fn list_module_resources(store: &ConfigStore) -> Vec<McpResource> {
     let reg = store.module_registry();
@@ -44,20 +57,12 @@ pub fn list_module_resources(store: &ConfigStore) -> Vec<McpResource> {
         .list_modules()
         .into_iter()
         .filter(|m| m.status == ModuleStatus::Enabled)
-        .map(|module| McpResource {
-            uri: format!("gateway://modules/{}", module.id),
-            name: format!("{} Module Descriptor", module.name),
-            description: format!(
-                "Runtime manifest, capabilities, and namespace bindings for module '{}'.",
-                module.id
-            ),
-            mime_type: Some("application/json".to_string()),
-        })
+        .map(|module| build_module_resource(&module))
         .collect()
 }
 
 /// Synthesizes or converts tools declared on a module descriptor into advertised tool targets.
-fn synthesize_targets_for_module(module: &ModuleDescriptor) -> Vec<ModuleToolTarget> {
+pub(crate) fn synthesize_targets_for_module(module: &ModuleDescriptor) -> Vec<ModuleToolTarget> {
     let mut targets = Vec::new();
 
     if let Some(ref declared) = module.tools {
@@ -192,32 +197,14 @@ fn push_explicit_target(
     });
 }
 
-/// Executes an MCP tool call targeting a platform module with typed parameter vs execution errors.
-pub(crate) fn call_module_tool_checked(
-    name: &str,
+/// Executes a resolved `ModuleToolTarget` against `module`, validating enabled status and chat inputs.
+pub(crate) fn execute_resolved_module_target_checked(
+    module: &ModuleDescriptor,
+    target: &ModuleToolTarget,
+    personal_manifest: Option<PersonalManifest>,
     params: &Value,
     store: &ConfigStore,
 ) -> Result<Value, McpToolError> {
-    let reg = store.module_registry();
-    let guard = reg
-        .read()
-        .map_err(|e| McpToolError::Execution(e.to_string()))?;
-
-    let mut found = None;
-    for module in guard.list_modules() {
-        for target in synthesize_targets_for_module(&module) {
-            if target.tool.name == name {
-                found = Some((module, target));
-                break;
-            }
-        }
-        if found.is_some() {
-            break;
-        }
-    }
-
-    let (module, target) = found
-        .ok_or_else(|| McpToolError::Execution(format!("Unknown or unadvertised tool '{name}'")))?;
     if module.status != ModuleStatus::Enabled {
         return Err(McpToolError::Execution(format!(
             "Module '{}' is currently disabled",
@@ -261,12 +248,10 @@ pub(crate) fn call_module_tool_checked(
     } else {
         None
     };
-    let pm = guard.get_personal_manifest(&target.module_id).cloned();
-    drop(guard);
 
-    let res = match module.kind {
+    match module.kind {
         ModuleKind::Personal => {
-            let manifest = pm.ok_or_else(|| {
+            let manifest = personal_manifest.ok_or_else(|| {
                 McpToolError::Execution(format!(
                     "Personal manifest missing for module '{}'",
                     target.module_id
@@ -280,10 +265,47 @@ pub(crate) fn call_module_tool_checked(
                 target.is_synthesized,
                 params,
             )
+            .map_err(McpToolError::Execution)
         }
-        ModuleKind::BuiltIn => execute_builtin_tool(&target.module_id, &target.action),
-    };
-    res.map_err(McpToolError::Execution)
+        ModuleKind::BuiltIn => super::builtin_mcp::call_builtin_module_tool(
+            &target.module_id,
+            &target.action,
+            params,
+            store,
+        ),
+    }
+}
+
+/// Executes an MCP tool call targeting a platform module with typed parameter vs execution errors.
+pub(crate) fn call_module_tool_checked(
+    name: &str,
+    params: &Value,
+    store: &ConfigStore,
+) -> Result<Value, McpToolError> {
+    let reg = store.module_registry();
+    let guard = reg
+        .read()
+        .map_err(|e| McpToolError::Execution(e.to_string()))?;
+
+    let mut found = None;
+    for module in guard.list_modules() {
+        for target in synthesize_targets_for_module(&module) {
+            if target.tool.name == name {
+                found = Some((module, target));
+                break;
+            }
+        }
+        if found.is_some() {
+            break;
+        }
+    }
+
+    let (module, target) = found
+        .ok_or_else(|| McpToolError::Execution(format!("Unknown or unadvertised tool '{name}'")))?;
+    let pm = guard.get_personal_manifest(&target.module_id).cloned();
+    drop(guard);
+
+    execute_resolved_module_target_checked(&module, &target, pm, params, store)
 }
 
 /// Executes an MCP tool call targeting a platform module.
@@ -369,12 +391,6 @@ fn execute_personal_tool(
     };
 
     normalize_module_output(&raw_resp)
-}
-
-fn execute_builtin_tool(module_id: &str, action: &str) -> Result<Value, String> {
-    Err(format!(
-        "Built-in module '{module_id}' does not implement MCP tool '{action}'"
-    ))
 }
 
 fn is_truthy_error(val: &Value) -> bool {

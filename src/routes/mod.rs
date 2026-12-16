@@ -122,7 +122,7 @@ pub fn route_request(mut client: TcpStream, store: &ConfigStore) -> io::Result<(
         .trim_end_matches('/');
     let has_valid_api_key = store
         .api_key_guard()
-        .has_valid_api_key_header(&request.headers);
+        .has_valid_key_for_request(&request, store, clean_path);
     let tier = crate::runtime::rate_limit::classify_route_with_auth(
         &request.method,
         clean_path,
@@ -238,7 +238,14 @@ pub fn route_request_dispatch(
 
     let snapshot = store.snapshot();
 
-    // 4. Unified Module & Provider Dispatcher (handles built-in providers, personal modules, and module groups)
+    // 4. Unified Module & Provider Dispatcher (with MCP Origin & Protocol-Version guard on direct module /mcp routes)
+    if crate::api::mcp::routing::is_direct_module_mcp_subpath(clean_path) {
+        if let Err(code) =
+            crate::api::mcp::enforce_mcp_origin_and_version_headers(client, request, store)?
+        {
+            return Ok(code);
+        }
+    }
     if let Some(code) = dispatch_module_route(client, request, store, &snapshot, clean_path)? {
         return Ok(code);
     }

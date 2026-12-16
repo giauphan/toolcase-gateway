@@ -8,9 +8,9 @@
 <title>Gateway Dashboard — Provider &amp; Pipeline Control</title>
 <link rel="icon" type="image/svg+xml" href="/gateway-ui/favicon.svg">
 <link rel="stylesheet" href="/gateway-ui/tokens.css?v=4">
-<link rel="stylesheet" href="/gateway-ui/dashboard.css?v=4">
+<link rel="stylesheet" href="/gateway-ui/dashboard.css?v=5">
 <script defer src="/gateway-ui/auth.js?v=4"></script>
-<script defer src="/gateway-ui/dashboard.js?v=4"></script>
+<script defer src="/gateway-ui/dashboard.js?v=5"></script>
 </head>
 <body>
 <a class="ui-skip-link" href="#dashboard-main">Skip to main content</a>
@@ -1113,8 +1113,21 @@
           </div>
         </div>
 
+        <div class="ui-mcp-modules-section">
+          <div class="card-header ui-mcp-modules-header">
+            <div>
+              <div class="ui-mcp-tools-title">Separate Per-Module MCP Endpoints (Isolated Scope)</div>
+              <p class="hint">Connect AI agents to a single module's dedicated MCP server so only that module's tools load — zero cross-module tool bloat and zero gateway admin exposure.</p>
+            </div>
+            <span class="tag ok" id="mcp-modules-count-badge">Isolated MCP</span>
+          </div>
+          <div id="mcp-modules-grid" class="ui-mcp-modules-grid">
+            <div class="hint">Loading per-module MCP endpoints...</div>
+          </div>
+        </div>
+
         <div>
-          <div class="ui-mcp-tools-title">Registered Management Tools</div>
+          <div class="ui-mcp-tools-title">Global Aggregated MCP Tools (<code>/mcp</code>)</div>
           <div id="mcp-tools-list" class="ui-mcp-tools-list">
             <span class="tag idle mono">gateway_list_modules</span>
             <span class="tag idle mono">gateway_get_module_info</span>

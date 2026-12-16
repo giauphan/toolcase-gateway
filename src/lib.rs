@@ -65,6 +65,7 @@ pub fn run() -> io::Result<()> {
         println!();
         println!("Options:");
         println!("  --mcp, --mcp-stdio    Run Model Context Protocol (MCP) in stdio mode for IDE integration");
+        println!("  --module <ID>         Scope --mcp stdio server strictly to one module ID (or 'core')");
         println!("  --mode <MODE>         Runtime mode: development or production");
         println!("  -h, --help            Print help information");
         println!("  -V, --version         Print version information");
@@ -286,11 +287,9 @@ pub fn run() -> io::Result<()> {
     )
     .with_rate_limiter(rate_limiter)
     .with_api_key_guard(api_key_guard);
-    if args
-        .iter()
-        .any(|a| a == "--mcp" || a == "--mcp-stdio" || a == "-mcp")
-    {
-        return crate::api::mcp::run_stdio_transport(&store);
+    if let Some(scope_res) = crate::api::mcp::parse_stdio_mcp_scope(&args) {
+        let scope = scope_res.map_err(|e| io::Error::new(ErrorKind::InvalidInput, e))?;
+        return crate::api::mcp::run_stdio_transport_scoped(&store, &scope);
     }
     let listener = TcpListener::bind((listen_host.as_str(), listen_port))?;
     let config = store.snapshot();

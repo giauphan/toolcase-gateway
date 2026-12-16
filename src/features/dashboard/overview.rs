@@ -224,6 +224,7 @@ pub fn handle_dashboard_overview(client: &mut TcpStream, store: &ConfigStore) ->
         "catalog": crate::gateway::modules::get_system_module_catalog(),
         "mcp": {
             "status": "enabled",
+            "protocol_versions": crate::api::mcp::SUPPORTED_MCP_VERSIONS,
             "transports": ["stdio", "sse", "streamable_http", "http-sse"],
             "options": [
                 {
@@ -247,8 +248,11 @@ pub fn handle_dashboard_overview(client: &mut TcpStream, store: &ConfigStore) ->
             ],
             "endpoints": {
                 "jsonrpc": "/mcp",
-                "sse": "/mcp/sse"
+                "sse": "/mcp/sse",
+                "core": "/mcp/core",
+                "per_module_template": "/mcp/{module_id}"
             },
+            "module_endpoints": crate::features::mcp::describe_all_module_mcp_endpoints(store),
             "tools": crate::features::mcp::list_tools(store),
             "resources": crate::features::mcp::list_resources(store),
         }
