@@ -22,7 +22,7 @@ pub trait VideoStitcherPort {
 
 /// Maximum duration in seconds supported by a single Muse AI upstream video clip.
 pub const MAX_SINGLE_CLIP_SECS: u64 = 10;
-/// Maximum number of sequential scenes in a single multi-scene short video job (6 x 10s = 60s).
+/// Maximum nember of sequential scenes in a single multi-scene short video job (6 x 10s = 60s).
 pub const MAX_MULTI_SCENE_COUNT: usize = 6;
 /// Maximum total duration across all scenes in a multi-scene video job.
 pub const MAX_MULTI_SCENE_TOTAL_SECS: u64 = MAX_VIDEO_DURATION_SECS;
@@ -325,6 +325,18 @@ pub fn parse_multi_scene_plan(
     if let Some(scenes_val) = body.get("scenes") {
         if !scenes_val.is_null() {
             return parse_explicit_scenes(scenes_val, continuity, base_attachments);
+        }
+    }
+
+    let has_explicit_duration = body.get("duration").is_some_and(|v| !v.is_null());
+    if requested_duration > MAX_SINGLE_CLIP_SECS || !has_explicit_duration {
+        if let Some(inline_plan) = super::inline_script::try_parse_inline_script_scenes(
+            primary_prompt,
+            has_explicit_duration.then_some(requested_duration),
+            continuity,
+            base_attachments,
+        ) {
+            return Ok(Some(inline_plan));
         }
     }
 

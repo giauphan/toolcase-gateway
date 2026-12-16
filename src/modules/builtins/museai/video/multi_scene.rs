@@ -189,7 +189,7 @@ fn build_clip_request_payload(
 
     let effective_prompt = if has_continuity_frame && scene.index > 1 {
         format!(
-            "Continue seamlessly from the attached final frame of the previous scene: {}",
+            "Continue seamlessly from the attached final frame of the previous scene (preserving character anatomy, posture, outfit, and props while immediately executing this new scene action and lighting progression without freezing on the prior pose or repeating previous dialogue): {}",
             scene.prompt
         )
     } else {
