@@ -549,6 +549,10 @@ impl MuseAccountPool {
 
     pub fn mark_cooldown(&self, account_id: &str, reason: &str) {
         let secs = self.state.cooldown_secs.load(Ordering::Relaxed);
+        self.mark_cooldown_for(account_id, secs, reason);
+    }
+
+    pub fn mark_cooldown_for(&self, account_id: &str, secs: u64, reason: &str) {
         let bounded = secs.min(86_400 * 365);
         let now = Instant::now();
         let until = now.checked_add(Duration::from_secs(bounded)).unwrap_or(now);

@@ -370,6 +370,75 @@ fn configured_media_static_pool() -> String {
         .unwrap_or_else(|| DEFAULT_MEDIA_STATIC_POOL.to_string())
 }
 
+/// Returns true when `proxy_url` targets a `proxy-guard` host with an explicit sticky US/country
+/// residential unmetered control-plane selector (e.g. `residential~US~museacc1~unmetered`).
+pub(crate) fn is_sticky_unmetered_residential_proxy_guard_url(proxy_url: &str) -> bool {
+    let trimmed = proxy_url.trim();
+    let Some((_, rest)) = trimmed.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let Some((userinfo, hostport)) = authority.rsplit_once('@') else {
+        return false;
+    };
+    if !is_proxy_guard_host(hostport, false) {
+        return false;
+    }
+    let user = userinfo.split_once(':').map_or(userinfo, |(u, _)| u).trim();
+    let segs: Vec<&str> = user.split('~').collect();
+    if segs.len() < 4 {
+        return false;
+    }
+    let pool = segs[0].trim().to_ascii_lowercase();
+    if !matches!(pool.as_str(), "residential" | "resi") {
+        return false;
+    }
+    let country = segs[1].trim();
+    let session = segs[2].trim().to_ascii_lowercase();
+    let has_unmetered = segs[3..]
+        .iter()
+        .any(|t| t.trim().eq_ignore_ascii_case("unmetered"));
+    let is_reserved_flag = matches!(
+        session.as_str(),
+        "" | "rr" | "round_robin" | "round-robin" | "clean" | "unmetered" | "allow_heavy"
+    );
+    !country.is_empty() && !is_reserved_flag && has_unmetered
+}
+
+/// Resolves candidate proxy URLs for the ~10 KB Muse REST bootstrap & Noise WebSocket control plane.
+///
+/// Preserves per-account sticky `residential~<COUNTRY>~<SESSION>~unmetered` `proxy-guard` URLs
+/// (or explicit `GW_MUSEAI_CONTROL_PROXY_URL` overrides) ahead of `GW_MUSEAI_STATIC_PROXY_URL`
+/// so commercial VPN `static_ip` ASNs do not trigger Meta/Muse HTTP 401/403 WebSocket blocks,
+/// while media byte fallback downloads still route exclusively via `apply_static_media_proxy`.
+pub(crate) fn resolve_control_plane_proxies_for_attempt(
+    config: &Config,
+    artifact_wait: ArtifactWait,
+) -> io::Result<Vec<String>> {
+    if let Ok(raw_ctrl) = std::env::var("GW_MUSEAI_CONTROL_PROXY_URL") {
+        let ctrl_list = parse_proxy_list(&raw_ctrl);
+        if !ctrl_list.is_empty() {
+            return Ok(order_proxies_round_robin(&ctrl_list));
+        }
+    }
+    let configured = parse_proxy_list(&config.museai_proxy_url);
+    let sticky_resi: Vec<String> = configured
+        .iter()
+        .filter(|u| is_sticky_unmetered_residential_proxy_guard_url(u))
+        .cloned()
+        .collect();
+    if !sticky_resi.is_empty() {
+        let mut out = order_proxies_round_robin(&sticky_resi);
+        for fallback in order_proxies_round_robin(&configured_static_proxy_urls()) {
+            if !out.contains(&fallback) {
+                out.push(fallback);
+            }
+        }
+        return Ok(out);
+    }
+    resolve_candidate_proxies_for_attempt(config, artifact_wait)
+}
+
 /// Resolves the ordered list of candidate proxy URLs for an attempt using round-robin rotation.
 ///
 /// - For video/image flows: prefers explicit static proxy env vars (`GW_MUSEAI_MEDIA_PROXY_URL`,
@@ -495,6 +564,37 @@ mod tests {
         assert_eq!(
             rewrite_proxy_url_for_static_media(lan_pg, "static_ip").expect("lan pg"),
             "http://static_ip~~unmetered~rr:pass@10.0.0.5:3128"
+        );
+    }
+
+    #[test]
+    fn sticky_unmetered_residential_control_plane_is_preserved_while_media_stays_static() {
+        let sticky = "http://residential~US~museacc1~unmetered:guard@127.0.0.1:3128";
+        assert!(is_sticky_unmetered_residential_proxy_guard_url(sticky));
+        assert!(!is_sticky_unmetered_residential_proxy_guard_url(
+            "http://residential~US~museacc1~clean:guard@127.0.0.1:3128"
+        ));
+        assert!(!is_sticky_unmetered_residential_proxy_guard_url(
+            "http://static_ip~~unmetered~rr:guard@127.0.0.1:3128"
+        ));
+
+        let mut cfg = Config {
+            museai_proxy_url: sticky.to_string(),
+            ..Config::default()
+        };
+        let ctrl = resolve_control_plane_proxies_for_attempt(&cfg, ArtifactWait::Image)
+            .expect("control-plane candidates");
+        assert_eq!(ctrl.first().map(String::as_str), Some(sticky));
+
+        // Media fallback download rewriter still enforces static_ip~~unmetered~rr
+        assert_eq!(
+            rewrite_proxy_url_for_static_media(sticky, "static_ip").expect("media static rewrite"),
+            "http://static_ip~~unmetered~rr:guard@127.0.0.1:3128"
+        );
+        apply_static_media_proxy(&mut cfg, ArtifactWait::Image).expect("media static apply");
+        assert!(
+            cfg.museai_proxy_url.starts_with("http://")
+                || cfg.museai_proxy_url.starts_with("https://")
         );
     }
 
