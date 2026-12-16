@@ -167,6 +167,66 @@ pub(crate) fn is_allowed_muse_ws_url(url: &str) -> bool {
     is_allowed_muse_ws_authority(authority_path)
 }
 
+fn extract_falco_post_fallback(
+    request: Option<&serde_json::Value>,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let Some(post_text) = request
+        .and_then(|r| r.get("postData"))
+        .and_then(|p| p.get("text"))
+        .and_then(|t| t.as_str())
+    else {
+        return (None, None, None);
+    };
+    let Ok(payload_json) = serde_json::from_str::<serde_json::Value>(post_text) else {
+        return (None, None, None);
+    };
+    let claim_token = payload_json
+        .get("user")
+        .and_then(|u| u.get("claims"))
+        .and_then(|c| c.as_array())
+        .and_then(|claims| {
+            claims.iter().find_map(|item| {
+                item.as_str()
+                    .and_then(|s| s.strip_prefix("at."))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+        });
+    let mut found_vm_id: Option<String> = None;
+    let mut found_ws_url: Option<String> = None;
+    if let Some(events) = payload_json.get("events").and_then(|e| e.as_array()) {
+        for ev in events {
+            let Some(inner_str) = ev.get("payload").and_then(|p| p.as_str()) else {
+                continue;
+            };
+            let Ok(inner) = serde_json::from_str::<serde_json::Value>(inner_str) else {
+                continue;
+            };
+            if let Some(vm) = inner
+                .get("vm_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|v| !v.is_empty() && *v != "." && *v != "vm-438")
+            {
+                found_vm_id = Some(vm.to_string());
+            }
+            if let Some(host) = inner
+                .get("vm_hostname")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|h| !h.is_empty())
+            {
+                let candidate = format!("wss://{host}/");
+                if is_allowed_muse_ws_url(&candidate) {
+                    found_ws_url = Some(candidate);
+                }
+            }
+        }
+    }
+    (claim_token, found_vm_id, found_ws_url)
+}
+
 pub(crate) fn parse_rest_muse_entry(url: &str, entry: &serde_json::Value) -> Option<RestEntry> {
     let (scheme, rest) = split_scheme(url)?;
     if !scheme.eq_ignore_ascii_case("https") {
@@ -249,16 +309,24 @@ pub(crate) fn parse_rest_muse_entry(url: &str, entry: &serde_json::Value) -> Opt
             .filter(|value| !value.is_empty())
             .map(str::to_string)
     };
+    let (falco_token, falco_vm_id, falco_ws_url) = if authority_path.ends_with("/api/falco") {
+        extract_falco_post_fallback(request)
+    } else {
+        (None, None, None)
+    };
     let ws_url = response_string("endpoint_url")
         .or_else(|| selected_vm_string("endpoint_url"))
-        .filter(|value| is_allowed_muse_ws_url(value));
+        .filter(|value| is_allowed_muse_ws_url(value))
+        .or(falco_ws_url);
     let access_token = response_string("access_token")
         .or_else(|| response_string("auth_token"))
-        .or_else(|| response_string("token"));
+        .or_else(|| response_string("token"))
+        .or(falco_token);
     let notary_token = response_string("notary_token");
     let vm_id = response_string("vm_id")
         .or_else(|| selected_vm_string("vm_id"))
-        .or_else(|| selected_vm_string("id"));
+        .or_else(|| selected_vm_string("id"))
+        .or(falco_vm_id);
     let base_url = match port_opt {
         Some(p) if !p.is_empty() && p != "443" => format!("https://{host}:{p}"),
         _ => format!("https://{host}"),

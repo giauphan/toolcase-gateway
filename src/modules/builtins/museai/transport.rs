@@ -35,11 +35,11 @@ pub fn apply_muse_http_headers<B>(
         .header("Referer", &format!("{base_url}/"))
         .header(
             "User-Agent",
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/153.0.0.0 Safari/537.36",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36",
         )
         .header(
             "sec-ch-ua",
-            r#""Brave";v="153", "Not_A Brand";v="8", "Chromium";v="153""#,
+            r#""Chromium";v="154", "Brave";v="154", "Not A(Brand";v="99""#,
         )
         .header("sec-ch-ua-mobile", "?0")
         .header("sec-ch-ua-platform", r#""Windows""#)
@@ -68,6 +68,13 @@ pub fn is_loopback_url(url: &str) -> bool {
         host_port.split(':').next().unwrap_or_default()
     };
     host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+}
+
+fn is_metaaivm_ws_url(url: &str) -> bool {
+    let Some((_, rest)) = url.trim().split_once("://") else {
+        return false;
+    };
+    crate::providers::museai::session::is_allowed_muse_ws_authority(rest)
 }
 
 /// Validates an optional proxy URL string without silently falling back on malformed inputs.
@@ -187,7 +194,7 @@ impl MuseSocketStream {
     }
 }
 
-fn build_ws_request(
+pub(crate) fn build_ws_request(
     url: &str,
     origin: &str,
     cookie: &str,
@@ -199,7 +206,7 @@ fn build_ws_request(
         ("Origin", origin),
         (
             "User-Agent",
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36",
         ),
         ("Accept-Language", "en-US,en;q=0.9"),
         ("Cache-Control", "no-cache"),
@@ -210,7 +217,9 @@ fn build_ws_request(
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         request.headers_mut().insert(name, hv);
     }
-    if !cookie.is_empty() {
+    // Real browsers never attach `muse.ai` domain cookies cross-site to `*.metaaivm.com` WebSockets;
+    // keep Cookie attachment strictly for non-metaaivm loopback test mocks.
+    if !cookie.is_empty() && !is_metaaivm_ws_url(url) {
         let hv = HeaderValue::from_str(cookie)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         request.headers_mut().insert("Cookie", hv);
@@ -218,17 +227,20 @@ fn build_ws_request(
     Ok(request)
 }
 
-fn map_ws_connect_error(err: tungstenite::Error) -> io::Error {
+fn map_ws_connect_error(err: tungstenite::Error, has_cookie: bool) -> io::Error {
     match err {
         tungstenite::Error::Http(ref resp)
             if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 =>
         {
+            let code = resp.status().as_u16();
+            let detail = if has_cookie {
+                "cookie or session token expired"
+            } else {
+                "access_token expired and no session cookie is configured (export HAR with sensitive data / cookies to enable auto-refresh)"
+            };
             io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                format!(
-                    "Muse WebSocket authentication failed (HTTP {}): cookie or session token expired",
-                    resp.status().as_u16()
-                ),
+                format!("Muse WebSocket authentication failed (HTTP {code}): {detail}"),
             )
         }
         tungstenite::Error::Http(ref resp) if resp.status().as_u16() == 502 => io::Error::new(
@@ -262,6 +274,7 @@ impl MuseWebSocket {
         cookie: &str,
         proxy_url: Option<&str>,
     ) -> io::Result<Self> {
+        let has_cookie = !cookie.trim().is_empty();
         let request = build_ws_request(url, origin, cookie)?;
         let active_proxy = if is_loopback_url(url) {
             None
@@ -273,7 +286,7 @@ impl MuseWebSocket {
             let (tunneled, tcp) = connect_tunnel(url, proxy)?;
             let (ws, _) =
                 client_tls_with_config(request, tunneled, None, None).map_err(|err| match err {
-                    HandshakeError::Failure(ws_err) => map_ws_connect_error(ws_err),
+                    HandshakeError::Failure(ws_err) => map_ws_connect_error(ws_err, has_cookie),
                     HandshakeError::Interrupted(_) => io::Error::new(
                         io::ErrorKind::WouldBlock,
                         "Muse WebSocket handshake interrupted",
@@ -284,7 +297,7 @@ impl MuseWebSocket {
                 tcp,
             }
         } else {
-            let (ws, _) = connect(request).map_err(map_ws_connect_error)?;
+            let (ws, _) = connect(request).map_err(|e| map_ws_connect_error(e, has_cookie))?;
             MuseSocketStream::Direct(Box::new(ws))
         };
 
@@ -659,5 +672,44 @@ pub fn send_museai_request(
                 content_type,
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_ws_request;
+
+    #[test]
+    fn ws_request_omits_muse_cookie_on_metaaivm_hosts_but_keeps_loopback_mock_cookie() {
+        let hatch_req = build_ws_request(
+            "wss://hatch.metaaivm.com/v1/noise?vm_id=v1&auth_token=t1",
+            "https://muse.ai",
+            "hatch_sess=secret_muse_cookie",
+        )
+        .unwrap();
+        assert!(hatch_req.headers().get("Cookie").is_none());
+        assert!(hatch_req
+            .headers()
+            .get("User-Agent")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("Chrome/154.0.0.0"));
+
+        let loopback_req = build_ws_request(
+            "ws://127.0.0.1:18080/v1/noise",
+            "http://127.0.0.1:18080",
+            "hatch_sess=loopback_test",
+        )
+        .unwrap();
+        assert_eq!(
+            loopback_req
+                .headers()
+                .get("Cookie")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "hatch_sess=loopback_test"
+        );
     }
 }

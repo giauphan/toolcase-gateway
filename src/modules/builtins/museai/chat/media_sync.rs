@@ -1,7 +1,9 @@
 //! Deferred media artifact polling, VM media caching, and session cleanup over CVM Noise streams.
 
 use super::executor::attach_scoped_approval_handler;
-use super::{debug_log, extract_video_url_from_stream, MuseChatStream};
+use super::{
+    debug_log, extract_video_url_from_stream, is_muse_quota_or_rate_limit_text, MuseChatStream,
+};
 use crate::config::Config;
 use crate::providers::museai::noise::MuseNoiseSession;
 use crate::providers::museai::protocol::{Header, ServiceFrameKind, SERVICE_DAEMON};
@@ -57,7 +59,10 @@ pub(super) fn await_media_artifact(
                     debug_log("Deferred media artifact URL received");
                     return Ok(Some(extracted));
                 }
-                if ended || presentation_stream.completed {
+                if is_muse_quota_or_rate_limit_text(&presentation_stream.text)
+                    || ended
+                    || presentation_stream.completed
+                {
                     break;
                 }
             }

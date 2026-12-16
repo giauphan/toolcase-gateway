@@ -442,27 +442,38 @@ update_standalone_muse_ai() {
     return 0
   fi
 
-  log_info "Step 2/4: Fetching standalone muse-ai (v0.2.3+) from $GATEWAY_MODULES_REPO..."
+  log_info "Step 2/4: Fetching standalone muse-ai (v0.2.5+) from $GATEWAY_MODULES_REPO..."
   local gm_clone="$TMP_WORK/gateway-modules"
   git clone --depth 1 --branch "$GATEWAY_MODULES_BRANCH" --filter=blob:none --sparse \
     "$GATEWAY_MODULES_REPO" "$gm_clone"
   git -C "$gm_clone" sparse-checkout set modules/muse-ai
 
   local staged_mod="$gm_clone/modules/muse-ai"
+  local staged_root_bin="$staged_mod/muse-ai"
   local staged_bin="$staged_mod/bin/muse-ai"
-  chmod +x "$staged_bin" 2>/dev/null || true
+  local expected_ver
+  expected_ver="$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$staged_mod/Cargo.toml" | head -n 1)"
+  chmod +x "$staged_root_bin" "$staged_bin" 2>/dev/null || true
 
-  if ! "$staged_bin" --version >/dev/null 2>&1; then
-    log_info "Host architecture ($(uname -m)) differs from prebuilt musl binary -> compiling native release..."
+  local current_root_ver=""
+  current_root_ver="$("$staged_root_bin" --version 2>/dev/null | tr -d '\r' || true)"
+
+  if [[ -z "$current_root_ver" || ( -n "$expected_ver" && "$current_root_ver" != *" $expected_ver" ) ]]; then
+    log_info "Building native muse-ai release (${expected_ver:-latest}) for $(uname -m)..."
     cargo build --release --locked --manifest-path "$staged_mod/Cargo.toml"
     mkdir -p "$staged_mod/bin"
+    cp "$staged_mod/target/release/muse-ai" "$staged_root_bin"
     cp "$staged_mod/target/release/muse-ai" "$staged_bin"
-    chmod 0755 "$staged_bin"
+    chmod 0755 "$staged_root_bin" "$staged_bin"
     rm -rf "$staged_mod/target"
+  elif [[ ! -x "$staged_bin" ]]; then
+    mkdir -p "$staged_mod/bin"
+    cp "$staged_root_bin" "$staged_bin"
+    chmod 0755 "$staged_bin"
   fi
 
   local muse_ver
-  muse_ver="$("$staged_bin" --version | tr -d '\r')"
+  muse_ver="$("$staged_root_bin" --version | tr -d '\r')"
   log_info "Verified standalone binary: $muse_ver"
 
   mkdir -p "$STATE_DIR/modules"

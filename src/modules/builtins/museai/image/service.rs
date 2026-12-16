@@ -385,11 +385,22 @@ where
 
     let raw_image_url = extract_image_url_from_text(&content);
     if raw_image_url.is_empty() {
-        let failure_message = if crate::providers::museai::image::explicit_image_refusal(&content) {
-            "Muse image generation was declined by Muse"
+        let is_quota = crate::providers::museai::chat::is_muse_quota_or_rate_limit_text(&content);
+        let failure_string = if is_quota {
+            let reason = crate::providers::museai::chat::summarize_muse_assistant_reason(&content);
+            if reason.is_empty() {
+                "Muse account quota or rate limit reached during image generation".to_string()
+            } else {
+                format!(
+                    "Muse account quota or rate limit reached during image generation: {reason}"
+                )
+            }
+        } else if crate::providers::museai::image::explicit_image_refusal(&content) {
+            "Muse image generation was declined by Muse".to_string()
         } else {
-            "Muse image generation completed without a supported public HTTPS artifact"
+            "Muse image generation completed without a supported public HTTPS artifact".to_string()
         };
+        let failure_message = failure_string.as_str();
         let safe_snippet = content
             .char_indices()
             .nth(500)
@@ -420,7 +431,14 @@ where
                 "error": failure_message
             }),
         );
-        return Err(io::Error::new(io::ErrorKind::Unsupported, failure_message));
+        return Err(io::Error::new(
+            if is_quota {
+                io::ErrorKind::WouldBlock
+            } else {
+                io::ErrorKind::Unsupported
+            },
+            failure_string,
+        ));
     }
 
     let is_vm = crate::providers::museai::media::is_vm_media_url(&raw_image_url);

@@ -11,6 +11,7 @@ use crate::providers::museai::accounts::{MuseAccountLease, MuseAccountPool};
 use crate::providers::museai::media::ArtifactWait;
 use crate::providers::museai::session::{
     bootstrap_museai_config, bootstrap_museai_config_for_lease,
+    bootstrap_museai_config_with_options,
 };
 use std::io;
 use std::time::Duration;
@@ -31,7 +32,19 @@ fn is_auth_refreshable_error(err: &io::Error) -> bool {
         || matches!(extract_muse_http_status(err), Some(401 | 403))
 }
 
-fn is_retryable_account_error(err: &io::Error) -> bool {
+fn is_account_quota_or_missing_media_error(lower: &str) -> bool {
+    lower.contains("rate limit")
+        || lower.contains("rate_limit")
+        || lower.contains("quota")
+        || lower.contains("usage limit")
+        || lower.contains("daily limit")
+        || lower.contains("generation limit")
+        || lower.contains("out of credits")
+        || lower.contains("without a supported public https artifact")
+        || lower.contains("unavailable on this account")
+}
+
+pub(crate) fn is_retryable_account_error(err: &io::Error) -> bool {
     if matches!(
         err.kind(),
         io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData
@@ -61,17 +74,21 @@ fn is_retryable_account_error(err: &io::Error) -> bool {
         return true;
     }
     let lower = err.to_string().to_ascii_lowercase();
-    lower.contains("timed out")
+    is_account_quota_or_missing_media_error(&lower)
+        || lower.contains("timed out")
         || lower.contains("timeout")
         || lower.contains("connection reset")
         || lower.contains("broken pipe")
         || lower.contains("unexpected eof")
 }
 
-/// Determines whether a retryable error reflects account/session/proxy health (warranting cooldown)
-/// vs. a transient single-stream network hiccup (failover without burning the account for 120s).
+/// Determines whether a retryable error reflects account/session/proxy/quota health (warranting
+/// cooldown) vs. a transient single-stream network hiccup.
 pub(crate) fn should_mark_account_cooldown(err: &io::Error) -> bool {
-    if err.kind() == io::ErrorKind::PermissionDenied {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::PermissionDenied | io::ErrorKind::WouldBlock
+    ) {
         return true;
     }
     if matches!(
@@ -84,8 +101,7 @@ pub(crate) fn should_mark_account_cooldown(err: &io::Error) -> bool {
         return true;
     }
     let lower = err.to_string().to_ascii_lowercase();
-    lower.contains("rate limit")
-        || lower.contains("quota")
+    is_account_quota_or_missing_media_error(&lower)
         || lower.contains("unauthorized")
         || lower.contains("vm offline")
 }
@@ -169,7 +185,7 @@ pub fn request_museai_chat_completion_with_pool(
     let Some(pool) = pool.filter(|p| p.has_enabled_accounts()) else {
         return run_with_proxy_failover(config, artifact_wait, |effective_cfg| {
             let bootstrapped = bootstrap_museai_config(effective_cfg)?;
-            execute_museai_chat_attempt(
+            match execute_museai_chat_attempt(
                 request_body,
                 &prompt,
                 existing_thread_id.clone(),
@@ -177,7 +193,25 @@ pub fn request_museai_chat_completion_with_pool(
                 &bootstrapped,
                 artifact_wait,
                 None,
-            )
+            ) {
+                Ok(ok) => Ok(ok),
+                Err(err)
+                    if is_auth_refreshable_error(&err)
+                        && !effective_cfg.museai_cookie.trim().is_empty() =>
+                {
+                    let fresh_cfg = bootstrap_museai_config_with_options(effective_cfg, true)?;
+                    execute_museai_chat_attempt(
+                        request_body,
+                        &prompt,
+                        existing_thread_id.clone(),
+                        job_id_hint.as_deref(),
+                        &fresh_cfg,
+                        artifact_wait,
+                        None,
+                    )
+                }
+                Err(err) => Err(err),
+            }
         });
     };
 
@@ -205,7 +239,9 @@ pub fn request_museai_chat_completion_with_pool(
         let lease = match acquire_account_with_wait(pool, &tried_ids, None) {
             Ok(l) => l,
             Err(e) => {
-                last_err = Some(e);
+                if last_err.is_none() {
+                    last_err = Some(e);
+                }
                 break;
             }
         };
@@ -271,10 +307,12 @@ fn run_leased_attempt(
     artifact_wait: ArtifactWait,
 ) -> io::Result<String> {
     let acc_id = lease.account_id();
-    let (acc_cfg, _) = lease.effective_config(base_config);
+    // Apply raw account config without baking `lease.cached_session` permanently into `acc_cfg`,
+    // so `force_refresh = true` starts cleanly from the account's primary credentials.
+    let acc_cfg = lease.account().apply_to_config(base_config);
 
     run_with_proxy_failover(&acc_cfg, artifact_wait, |effective_cfg| {
-        let (bootstrapped, used_cache) =
+        let (bootstrapped, _) =
             bootstrap_museai_config_for_lease(effective_cfg, pool, lease, false)?;
 
         match execute_museai_chat_attempt(
@@ -287,8 +325,11 @@ fn run_leased_attempt(
             Some(acc_id),
         ) {
             Ok(ok) => Ok(ok),
-            Err(err) if used_cache && is_auth_refreshable_error(&err) => {
+            Err(err) if is_auth_refreshable_error(&err) => {
                 pool.invalidate_session_cache(acc_id);
+                if effective_cfg.museai_cookie.trim().is_empty() {
+                    return Err(err);
+                }
                 let (fresh_cfg, _) =
                     bootstrap_museai_config_for_lease(effective_cfg, pool, lease, true)?;
                 execute_museai_chat_attempt(
@@ -312,6 +353,23 @@ mod tests {
     use crate::providers::museai::chat::{
         apply_static_media_proxy, rewrite_proxy_url_for_static_media,
     };
+
+    #[test]
+    fn quota_and_missing_media_errors_trigger_account_cooldown_and_pool_failover() {
+        let err_quota = io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "Muse account quota or rate limit reached during video generation",
+        );
+        assert!(is_retryable_account_error(&err_quota));
+        assert!(should_mark_account_cooldown(&err_quota));
+
+        let err_missing_artifact = io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Muse video generation completed without a supported public HTTPS artifact",
+        );
+        assert!(is_retryable_account_error(&err_missing_artifact));
+        assert!(should_mark_account_cooldown(&err_missing_artifact));
+    }
 
     #[test]
     fn proxy_407_and_connect_failures_trigger_round_robin_retry() {

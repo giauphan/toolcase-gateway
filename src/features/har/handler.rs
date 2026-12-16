@@ -5,9 +5,10 @@ use crate::config::{Config, ConfigStore};
 use crate::rewrite::escape_json_string;
 
 use super::parser::extract_muse_config_from_har;
-use super::storage::persist_muse_env;
+use super::storage::persist_muse_env_with_removed;
 use super::types::{
     mask_secret, safe_ws_url, AppliedField, ApplyReport, EnvReport, HarExtractError,
+    SANITIZED_HAR_COOKIE_WARNING,
 };
 
 pub fn write_current_config(client: &mut TcpStream, config: &Config) -> io::Result<()> {
@@ -113,6 +114,7 @@ pub fn apply_har_config_for_path(
     let is_pool_add = account_label.is_some()
         || extract_query_param(request_path, "mode").is_some_and(|m| m.eq_ignore_ascii_case("add"));
 
+    let mut cleared_env_keys: Vec<&'static str> = Vec::new();
     let (kept, effective, pool_account_label) = if is_pool_add {
         let label = account_label
             .unwrap_or_else(|| format!("muse-{}", store.muse_pool().account_count() + 1));
@@ -142,7 +144,24 @@ pub fn apply_har_config_for_path(
     } else {
         let kept = {
             let mut guard = store.write_guard();
-            let kept = extracted.keep_fields(&guard);
+            // Prevent cross-account Frankensessions: if a sanitized HAR (`cookie == None`) switches
+            // to a different `vm_id`, clear the old account's cookie & notary_token so Account A's
+            // cookie never pairs with Account B's VM (which triggers WebSocket HTTP 403).
+            let vm_switched_without_cookie = extracted.cookie.is_none()
+                && extracted.vm_id.as_deref().is_some_and(|new_vm| {
+                    !guard.museai_vm_id.is_empty() && new_vm != guard.museai_vm_id
+                });
+            let mut kept = extracted.keep_fields(&guard);
+            if vm_switched_without_cookie {
+                guard.museai_cookie.clear();
+                kept.retain(|k| *k != "cookie");
+                cleared_env_keys.push("GW_MUSEAI_COOKIE");
+                if extracted.notary_token.is_none() {
+                    guard.museai_notary_token.clear();
+                    kept.retain(|k| *k != "notary_token");
+                    cleared_env_keys.push("GW_MUSEAI_NOTARY_TOKEN");
+                }
+            }
             if let Some(v) = &extracted.ws_url {
                 guard.museai_ws_url = v.clone();
             }
@@ -260,11 +279,11 @@ pub fn apply_har_config_for_path(
         .filter(|(_, value)| !value.is_empty())
         .collect();
 
-        if env_pairs.is_empty() {
+        if env_pairs.is_empty() && cleared_env_keys.is_empty() {
             EnvReport::SkippedNoFields
         } else {
             let path = &store.env_file;
-            match persist_muse_env(path, &env_pairs) {
+            match persist_muse_env_with_removed(path, &env_pairs, &cleared_env_keys) {
                 Ok(()) => EnvReport::Written {
                     path: path.display().to_string(),
                     keys: env_pairs.into_iter().map(|(k, _)| k.to_string()).collect(),
@@ -283,12 +302,16 @@ pub fn apply_har_config_for_path(
         }
     }
 
+    let warning = (extracted.cookie.is_none() && effective.museai_cookie.is_empty())
+        .then(|| SANITIZED_HAR_COOKIE_WARNING.to_string());
+
     let report = ApplyReport {
         applied,
         config,
         kept,
         env,
         account: pool_account_label,
+        warning,
     };
     let body = serde_json::to_string(&report).unwrap_or_else(|_| "{}".to_string());
     write!(
