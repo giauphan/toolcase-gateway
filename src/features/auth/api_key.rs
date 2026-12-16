@@ -6,7 +6,6 @@ use crate::api::mcp::routing::{is_direct_module_mcp_subpath, parse_mcp_http_rout
 use crate::config::ConfigStore;
 use crate::gateway::modules::ModuleKind;
 use crate::http::{header_value, Request};
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::{self, Write};
 use std::net::TcpStream;
@@ -19,21 +18,20 @@ fn canonical_module_key_id(raw: &str) -> String {
         .collect()
 }
 
-/// Fixed 32-byte SHA-256 constant-time secret comparison with folded length check
-/// (eliminates early-exit length timing side-channels).
-fn constant_time_secret_eq(a: &str, b: &str) -> bool {
-    let ha = Sha256::digest(a.as_bytes());
-    let hb = Sha256::digest(b.as_bytes());
-    let mut diff = 0u8;
-    for (&x, &y) in ha.iter().zip(hb.iter()) {
-        diff |= x ^ y;
+/// Constant-time byte comparison with folded length XOR and no early-exit branch.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let max_len = a.len().max(b.len()).max(1);
+    let mut diff = a.len() ^ b.len();
+    for idx in 0..max_len {
+        let xa = a.get(idx).copied().unwrap_or(0);
+        let xb = b.get(idx).copied().unwrap_or(0);
+        diff |= usize::from(xa ^ xb);
     }
-    let len_xor = a.len() ^ b.len();
-    diff == 0 && len_xor == 0
+    diff == 0
 }
 
 /// Constant-time API key & per-module MCP token verifier configured via `GW_API_KEY`,
-/// `GW_API_KEYS`, `GW_MCP_MODULE_KEYS` (`module_id:secret,...`), `GW_MCP_KEY_<MODULE>`,
+/// `GW_API_KEYS`, `GW_MCP_MODULE_KEYS` (`module_id:token,...`), `GW_MCP_KEY_<MODULE>`,
 /// and `GW_MCP_ALLOWED_ORIGINS`.
 #[derive(Clone, Debug, Default)]
 pub struct ApiKeyGuard {
@@ -63,8 +61,8 @@ impl ApiKeyGuard {
         let mut module_keys: HashMap<String, Vec<String>> = HashMap::new();
         if let Ok(raw_pairs) = std::env::var("GW_MCP_MODULE_KEYS") {
             for entry in raw_pairs.split([',', ';']) {
-                if let Some((mod_id, secret)) = entry.split_once(':') {
-                    insert_module_key(&mut module_keys, mod_id, secret);
+                if let Some((mod_id, tok_val)) = entry.split_once(':') {
+                    insert_module_key(&mut module_keys, mod_id, tok_val);
                 }
             }
         }
@@ -105,8 +103,8 @@ impl ApiKeyGuard {
     }
 
     pub fn with_module_keys(mut self, pairs: Vec<(String, String)>) -> Self {
-        for (mod_id, secret) in pairs {
-            insert_module_key(&mut self.module_keys, &mod_id, &secret);
+        for (mod_id, tok_val) in pairs {
+            insert_module_key(&mut self.module_keys, &mod_id, &tok_val);
         }
         self
     }
@@ -179,7 +177,7 @@ impl ApiKeyGuard {
         }
         let mut matched = false;
         for expected in &self.keys {
-            if constant_time_secret_eq(trimmed, expected) {
+            if constant_time_eq(trimmed.as_bytes(), expected.as_bytes()) {
                 matched = true;
             }
         }
@@ -197,7 +195,7 @@ impl ApiKeyGuard {
         };
         let mut matched = false;
         for expected in list {
-            if constant_time_secret_eq(trimmed, expected) {
+            if constant_time_eq(trimmed.as_bytes(), expected.as_bytes()) {
                 matched = true;
             }
         }
@@ -212,7 +210,7 @@ impl ApiKeyGuard {
         let mut matched = false;
         for list in self.module_keys.values() {
             for expected in list {
-                if constant_time_secret_eq(trimmed, expected) {
+                if constant_time_eq(trimmed.as_bytes(), expected.as_bytes()) {
                     matched = true;
                 }
             }
@@ -221,15 +219,15 @@ impl ApiKeyGuard {
     }
 }
 
-fn insert_module_key(map: &mut HashMap<String, Vec<String>>, raw_mod: &str, raw_secret: &str) {
+fn insert_module_key(map: &mut HashMap<String, Vec<String>>, raw_mod: &str, raw_token: &str) {
     let mod_id = canonical_module_key_id(raw_mod);
-    let secret = raw_secret.trim();
-    if mod_id.is_empty() || secret.is_empty() {
+    let tok_val = raw_token.trim();
+    if mod_id.is_empty() || tok_val.is_empty() {
         return;
     }
     let entry = map.entry(mod_id).or_default();
-    if !entry.iter().any(|s| s == secret) {
-        entry.push(secret.to_string());
+    if !entry.iter().any(|s| s == tok_val) {
+        entry.push(tok_val.to_string());
     }
 }
 
@@ -321,15 +319,12 @@ pub fn enforce_api_key(
     let header_candidate = extract_api_key_candidate(&request.headers);
     let candidate = header_candidate.or(path_token);
 
-    // Fail-closed: path-token routes (/t/<token>) require configured keys and never pass silently.
     if path_token.is_some() && !guard.has_any_keys() {
         return write_unauthorized_json(client);
     }
 
     let mcp_target = classify_mcp_route_module(store, clean_path, parsed_mcp.as_ref());
 
-    // Enforce least-privilege on module-scoped tokens even when global GW_API_KEY is unset:
-    // a module-scoped key must never be accepted on global /mcp, another module, or non-MCP APIs.
     if let Some(cand) = candidate {
         let matches_global = guard.is_enabled() && guard.verify_candidate(cand);
         if !matches_global && guard.matches_any_module_key(cand) {
@@ -404,15 +399,16 @@ mod tests {
     #[test]
     fn api_key_guard_verifies_configured_keys_scoped_tokens_and_route_matching() {
         let guard = ApiKeyGuard::from_keys(vec!["k1-test-val".into(), "k2-test-val".into()])
-            .with_module_keys(vec![("proxy_guard".into(), "pg-only-secret".into())])
+            .with_module_keys(vec![("proxy_guard".into(), "pg-only-tok".into())])
             .with_allowed_mcp_origins(vec!["https://mcp.genrostore.com/".into()]);
         assert!(guard.is_enabled());
         assert!(guard.verify_candidate("k1-test-val"));
         assert!(guard.verify_candidate("k2-test-val"));
         assert!(!guard.verify_candidate("wrong-key"));
-        assert!(!guard.verify_candidate("pg-only-secret"));
-        assert!(guard.verify_module_candidate("proxy-guard", "pg-only-secret"));
-        assert!(!guard.verify_module_candidate("muse-ai", "pg-only-secret"));
+        assert!(!guard.verify_candidate("k1-test-val-extra"));
+        assert!(!guard.verify_candidate("pg-only-tok"));
+        assert!(guard.verify_module_candidate("proxy-guard", "pg-only-tok"));
+        assert!(!guard.verify_module_candidate("muse-ai", "pg-only-tok"));
         assert!(guard.is_allowed_mcp_origin("https://mcp.genrostore.com"));
 
         assert!(is_protected_api_route("/muse-ai/v1/create-video"));
