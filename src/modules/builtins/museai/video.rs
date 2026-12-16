@@ -6,6 +6,7 @@
 mod attachment;
 pub mod ffmpeg;
 mod handlers;
+pub mod inline_script;
 pub mod media;
 pub mod multi_scene;
 pub(crate) mod multipart;
@@ -18,6 +19,7 @@ mod url;
 pub use attachment::*;
 pub use ffmpeg::*;
 pub use handlers::*;
+pub use inline_script::*;
 pub use media::*;
 pub use multi_scene::*;
 pub use pipeline::*;
