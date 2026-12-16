@@ -3,7 +3,7 @@
 use super::executor::execute_museai_chat_attempt;
 use super::proxy_routing::{
     expand_failover_attempts, is_proxy_transport_error, mark_proxy_cooldown,
-    resolve_candidate_proxies_for_attempt, sanitize_proxy_for_log,
+    resolve_control_plane_proxies_for_attempt, sanitize_proxy_for_log,
 };
 use super::{extract_continuation_prompt, extract_thread_id, extract_user_prompt};
 use crate::config::Config;
@@ -32,16 +32,52 @@ fn is_auth_refreshable_error(err: &io::Error) -> bool {
         || matches!(extract_muse_http_status(err), Some(401 | 403))
 }
 
+pub(crate) const QUOTA_WEEKLY_COOLDOWN_SECS: u64 = 21_600;
+pub(crate) const QUOTA_DAILY_COOLDOWN_SECS: u64 = 10_800;
+pub(crate) const QUOTA_TRANSIENT_COOLDOWN_SECS: u64 = 1_800;
+
 fn is_account_quota_or_missing_media_error(lower: &str) -> bool {
     lower.contains("rate limit")
         || lower.contains("rate_limit")
         || lower.contains("quota")
         || lower.contains("usage limit")
+        || lower.contains("24-hour")
+        || lower.contains("24 hour")
+        || lower.contains("7-day")
+        || lower.contains("7 day")
+        || lower.contains("weekly limit")
         || lower.contains("daily limit")
         || lower.contains("generation limit")
+        || lower.contains("limit reached")
+        || lower.contains("limit has been reached")
+        || lower.contains("reached your")
+        || lower.contains("too many requests")
         || lower.contains("out of credits")
         || lower.contains("without a supported public https artifact")
         || lower.contains("unavailable on this account")
+}
+
+pub(crate) fn quota_cooldown_secs(err: &io::Error) -> Option<u64> {
+    let lower = err.to_string().to_ascii_lowercase();
+    if !is_account_quota_or_missing_media_error(&lower) {
+        return None;
+    }
+    if lower.contains("7-day") || lower.contains("7 day") || lower.contains("weekly limit") {
+        return Some(QUOTA_WEEKLY_COOLDOWN_SECS);
+    }
+    if lower.contains("24-hour")
+        || lower.contains("24 hour")
+        || lower.contains("daily limit")
+        || lower.contains("quota")
+        || lower.contains("usage limit")
+        || lower.contains("generation limit")
+        || lower.contains("limit reached")
+        || lower.contains("limit has been reached")
+        || lower.contains("out of credits")
+    {
+        return Some(QUOTA_DAILY_COOLDOWN_SECS);
+    }
+    Some(QUOTA_TRANSIENT_COOLDOWN_SECS)
 }
 
 pub(crate) fn is_retryable_account_error(err: &io::Error) -> bool {
@@ -126,7 +162,7 @@ fn run_with_proxy_failover<F>(
 where
     F: FnMut(&Config) -> io::Result<String>,
 {
-    let candidates = resolve_candidate_proxies_for_attempt(base_cfg, artifact_wait)?;
+    let candidates = resolve_control_plane_proxies_for_attempt(base_cfg, artifact_wait)?;
     if candidates.is_empty() {
         return attempt_fn(base_cfg);
     }
@@ -281,7 +317,11 @@ pub fn request_museai_chat_completion_with_pool(
                     ),
                 );
                 if mark_cd {
-                    pool.mark_cooldown(&acc_id, &err.to_string());
+                    if let Some(secs) = quota_cooldown_secs(&err) {
+                        pool.mark_cooldown_for(&acc_id, secs, &err.to_string());
+                    } else {
+                        pool.mark_cooldown(&acc_id, &err.to_string());
+                    }
                 }
                 tried_ids.push(acc_id);
                 last_err = Some(err);
@@ -369,6 +409,22 @@ mod tests {
         );
         assert!(is_retryable_account_error(&err_missing_artifact));
         assert!(should_mark_account_cooldown(&err_missing_artifact));
+        assert_eq!(
+            quota_cooldown_secs(&err_quota),
+            Some(QUOTA_DAILY_COOLDOWN_SECS)
+        );
+        assert_eq!(
+            quota_cooldown_secs(&err_missing_artifact),
+            Some(QUOTA_TRANSIENT_COOLDOWN_SECS)
+        );
+        let err_weekly = io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "You reached your 7-day video limit on Muse",
+        );
+        assert_eq!(
+            quota_cooldown_secs(&err_weekly),
+            Some(QUOTA_WEEKLY_COOLDOWN_SECS)
+        );
     }
 
     #[test]
