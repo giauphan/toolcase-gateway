@@ -1,6 +1,6 @@
 //! Guard locking anonymous external / reverse-proxied requests to media, Muse AI,
 //! MCP, and personal-module routes while keeping direct local `127.0.0.1` loopback
-//! access (`tg-bot`, `muse-rpc`, `muse_vm_cron`) seamless.
+//! access (`tg-bot`, `muse-rpc`, `muse_vm_cron`, `OpenMontage`) seamless.
 
 use super::policy::split_outside_quotes;
 use std::net::{IpAddr, SocketAddr, TcpStream};
@@ -42,11 +42,27 @@ fn parse_candidate_ip(raw: &str) -> Option<IpAddr> {
     None
 }
 
+pub(crate) fn parse_bool_flag(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes"
+    )
+}
+
 /// Returns `true` only when `GW_ALLOW_PUBLIC_EXTERNAL_MEDIA=true` is explicitly configured.
 pub fn external_public_media_allowed() -> bool {
     std::env::var("GW_ALLOW_PUBLIC_EXTERNAL_MEDIA")
         .ok()
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .is_some_and(|v| parse_bool_flag(&v))
+}
+
+/// Returns `true` when `GW_TRUST_LOOPBACK=true` is explicitly configured so direct local
+/// `127.0.0.1` / `::1` callers without reverse-proxy headers remain trusted on loopback while
+/// `GW_API_KEY` is strictly enforced on all external / Cloudflare Tunnel requests.
+pub fn loopback_api_key_bypass_enabled() -> bool {
+    std::env::var("GW_TRUST_LOOPBACK")
+        .ok()
+        .is_some_and(|v| parse_bool_flag(&v))
 }
 
 /// Routes that must never be publicly accessible from external IPs or reverse-proxy tunnels
@@ -155,5 +171,11 @@ mod tests {
         ));
         assert!(!is_external_locked_route("/v1/chat/completions"));
         assert!(!is_external_locked_route("/login"));
+        assert!(parse_bool_flag("true"));
+        assert!(parse_bool_flag("1"));
+        assert!(parse_bool_flag("YES"));
+        assert!(!parse_bool_flag("false"));
+        assert!(!parse_bool_flag("0"));
+        assert!(!parse_bool_flag(""));
     }
 }
