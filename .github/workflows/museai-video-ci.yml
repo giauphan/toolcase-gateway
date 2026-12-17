@@ -12,11 +12,14 @@ on:
       - "src/modules/builtins/museai/**"
       - "src/modules/personal/**"
       - "src/features/auth/**"
+      - "src/features/mcp/**"
+      - "src/routes/muse.rs"
       - "src/video_template/**"
       - "tests/muse/**"
       - "tests/video_template/**"
       - "tests/muse_video_pipeline_e2e.rs"
       - "tests/large_video_and_external_auth_e2e.rs"
+      - "tests/muse_skill_and_video_memory_e2e.rs"
       - "scripts/verify_muse_multithread_smoke.py"
       - ".github/workflows/museai-video-ci.yml"
   pull_request:
@@ -26,11 +29,14 @@ on:
       - "src/modules/builtins/museai/**"
       - "src/modules/personal/**"
       - "src/features/auth/**"
+      - "src/features/mcp/**"
+      - "src/routes/muse.rs"
       - "src/video_template/**"
       - "tests/muse/**"
       - "tests/video_template/**"
       - "tests/muse_video_pipeline_e2e.rs"
       - "tests/large_video_and_external_auth_e2e.rs"
+      - "tests/muse_skill_and_video_memory_e2e.rs"
       - "scripts/verify_muse_multithread_smoke.py"
       - ".github/workflows/museai-video-ci.yml"
   workflow_dispatch:
@@ -91,8 +97,10 @@ jobs:
               "src/modules/builtins/museai",
               "src/modules/personal",
               "src/features/auth",
+              "src/routes/muse.rs",
               "tests/muse_video_pipeline_e2e.rs",
               "tests/large_video_and_external_auth_e2e.rs",
+              "tests/muse_skill_and_video_memory_e2e.rs",
           ):
               p = pathlib.Path(root)
               files = [p] if p.is_file() else sorted(p.rglob("*.rs"))
@@ -143,10 +151,11 @@ jobs:
             muse-strict-${{ runner.os }}-
             cargo-${{ runner.os }}-
 
-      - name: Run Noise XX + 6-scene FFmpeg video pipeline & 80MiB Sendfile/Auth E2E suites
+      - name: Run Noise XX, 80MiB Sendfile/Auth & Skill/Memory Failover E2E suites
         run: |
           cargo test --locked --test muse_video_pipeline_e2e -- --nocapture
           cargo test --locked --test large_video_and_external_auth_e2e -- --nocapture
+          cargo test --locked --test muse_skill_and_video_memory_e2e -- --nocapture
 
       - name: Run Muse & multi-scene video_template integration suites
         run: |

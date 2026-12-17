@@ -118,8 +118,6 @@ pub(crate) fn is_retryable_account_error(err: &io::Error) -> bool {
         || lower.contains("unexpected eof")
 }
 
-/// Determines whether a retryable error reflects account/session/proxy/quota health (warranting
-/// cooldown) vs. a transient single-stream network hiccup.
 pub(crate) fn should_mark_account_cooldown(err: &io::Error) -> bool {
     if matches!(
         err.kind(),
@@ -152,8 +150,6 @@ fn acquire_account_with_wait(
     pool.acquire_with_wait(&exclude_refs, specific_id, Duration::from_secs(wait_secs))
 }
 
-/// Executes `attempt_fn` across round-robin candidate proxies, automatically failing over to the
-/// next static proxy candidate when a proxy returns HTTP 407 or fails CONNECT handshake.
 fn run_with_proxy_failover<F>(
     base_cfg: &Config,
     artifact_wait: ArtifactWait,
@@ -221,6 +217,11 @@ pub fn request_museai_chat_completion_with_pool(
     let Some(pool) = pool.filter(|p| p.has_enabled_accounts()) else {
         return run_with_proxy_failover(config, artifact_wait, |effective_cfg| {
             let bootstrapped = bootstrap_museai_config(effective_cfg)?;
+            crate::providers::museai::memory::record_thread_last_leased_account(Some("default"));
+            let _ = crate::providers::museai::skills::ensure_account_skills_bootstrapped(
+                "default",
+                &bootstrapped.museai_vm_id,
+            );
             match execute_museai_chat_attempt(
                 request_body,
                 &prompt,
@@ -236,6 +237,10 @@ pub fn request_museai_chat_completion_with_pool(
                         && !effective_cfg.museai_cookie.trim().is_empty() =>
                 {
                     let fresh_cfg = bootstrap_museai_config_with_options(effective_cfg, true)?;
+                    let _ = crate::providers::museai::skills::ensure_account_skills_bootstrapped(
+                        "default",
+                        &fresh_cfg.museai_vm_id,
+                    );
                     execute_museai_chat_attempt(
                         request_body,
                         &prompt,
@@ -347,13 +352,20 @@ fn run_leased_attempt(
     artifact_wait: ArtifactWait,
 ) -> io::Result<String> {
     let acc_id = lease.account_id();
-    // Apply raw account config without baking `lease.cached_session` permanently into `acc_cfg`,
-    // so `force_refresh = true` starts cleanly from the account's primary credentials.
+    crate::providers::museai::memory::record_thread_last_leased_account(Some(acc_id));
+    let _ = crate::providers::museai::skills::ensure_account_skills_bootstrapped(
+        acc_id,
+        &lease.account().vm_id,
+    );
     let acc_cfg = lease.account().apply_to_config(base_config);
 
     run_with_proxy_failover(&acc_cfg, artifact_wait, |effective_cfg| {
         let (bootstrapped, _) =
             bootstrap_museai_config_for_lease(effective_cfg, pool, lease, false)?;
+        let _ = crate::providers::museai::skills::ensure_account_skills_bootstrapped(
+            acc_id,
+            &bootstrapped.museai_vm_id,
+        );
 
         match execute_museai_chat_attempt(
             request_body,
@@ -372,6 +384,10 @@ fn run_leased_attempt(
                 }
                 let (fresh_cfg, _) =
                     bootstrap_museai_config_for_lease(effective_cfg, pool, lease, true)?;
+                let _ = crate::providers::museai::skills::ensure_account_skills_bootstrapped(
+                    acc_id,
+                    &fresh_cfg.museai_vm_id,
+                );
                 execute_museai_chat_attempt(
                     request_body,
                     prompt,
@@ -475,7 +491,6 @@ mod tests {
             "http://static_ip~~unmetered~rr:guard@127.0.0.1:3128"
         );
 
-        // Direct third-party metered residential upstreams fail closed for Video/Image
         for direct_resi in [
             "http://user__cr.us_sid.acc1:pass@gw.dataimpulse.com:823",
             "http://customer-x-cc-us-sessid-acc1:pass@pr.oxylabs.io:7777",
@@ -485,7 +500,6 @@ mod tests {
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         }
 
-        // Chat keeps residential sticky session unchanged
         let mut chat_cfg = Config {
             museai_proxy_url: resi_url.to_string(),
             ..Config::default()
@@ -493,7 +507,6 @@ mod tests {
         apply_static_media_proxy(&mut chat_cfg, ArtifactWait::None).expect("chat proxy");
         assert_eq!(chat_cfg.museai_proxy_url, resi_url);
 
-        // Video and Image both enforce static_ip~~unmetered~rr without residential/country/session_id/clean
         for wait in [ArtifactWait::Video, ArtifactWait::Image] {
             let mut media_cfg = Config {
                 museai_proxy_url: resi_url.to_string(),

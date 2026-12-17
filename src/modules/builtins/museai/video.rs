@@ -1,7 +1,4 @@
 //! Muse AI Video Generation module facade.
-//!
-//! Exposes domain capabilities for video request parsing, pipeline execution,
-//! artifact extraction, media validation, HTTP handlers, and job lifecycle responses.
 
 mod attachment;
 pub mod ffmpeg;
@@ -9,6 +6,7 @@ mod handlers;
 pub mod inline_script;
 pub mod media;
 pub mod multi_scene;
+mod multi_scene_persist;
 pub(crate) mod multipart;
 mod pipeline;
 mod request;

@@ -2,7 +2,8 @@
 
 use super::media::has_video_media;
 use super::request::{
-    create_init_job_record, parse_and_validate_video_request, ValidatedVideoRequest,
+    build_full_prompt, create_init_job_record, parse_and_validate_video_request,
+    ValidatedVideoRequest,
 };
 use super::response::{build_video_result_with_job_id, video_job_response};
 use super::url::{extract_url_from_text, is_vm_media_url};
@@ -12,6 +13,11 @@ use crate::providers::museai::chat::{
     request_museai_chat_completion, request_museai_chat_completion_with_pool,
 };
 use crate::providers::museai::media::ArtifactWait;
+use crate::providers::museai::memory::{
+    build_monotonic_prop_snapshot, compile_scene_prompt_with_memory,
+    infer_bible_and_style_from_prompt, recall_video_memory, save_video_memory,
+    take_thread_last_leased_account, VideoMemoryRecord,
+};
 use crate::providers::museai::queue::{global_muse_job_queue, MuseJobQueue};
 use std::io;
 use std::sync::Arc;
@@ -123,6 +129,7 @@ where
         "video_url": "",
         "attachment_url": req.attachment_url,
         "attachment_urls": req.attachment_urls,
+        "memory_key": req.memory_key,
         "revisions": []
     });
     if let Some(ref plan) = req.multi_scene {
@@ -232,6 +239,100 @@ fn handle_video_request_error(e: &io::Error, req: &ValidatedVideoRequest) -> io:
     Ok(())
 }
 
+fn apply_single_clip_memory_to_request(
+    req: &mut ValidatedVideoRequest,
+) -> Option<VideoMemoryRecord> {
+    if !req.use_memory || req.existing_job.is_some() {
+        return None;
+    }
+    let mk = req.memory_key.as_deref()?;
+    let recalled = recall_video_memory(mk).ok().flatten();
+    let should_inject = recalled.is_some() || req.explicit_memory_requested;
+    let (inferred_bible, inferred_style) = infer_bible_and_style_from_prompt(&req.prompt);
+
+    let has_recalled = recalled.is_some();
+    let mut mem = recalled.unwrap_or_else(|| VideoMemoryRecord {
+        memory_key: mk.to_string(),
+        scope: "series".to_string(),
+        character_bible: inferred_bible,
+        style_grade: inferred_style,
+        ..VideoMemoryRecord::default()
+    });
+    if let Some(ref b) = req.character_bible {
+        mem.character_bible = b.clone();
+    }
+    if let Some(ref s) = req.style_grade {
+        mem.style_grade = s.clone();
+    }
+    if let Some(ref c) = req.camera_lens_anchor {
+        mem.camera_lens_anchor = c.clone();
+    }
+    if let Some(ref v) = req.voice_profile {
+        mem.voice_profile = v.clone();
+    }
+
+    if should_inject {
+        let next_idx = if has_recalled {
+            mem.last_scene_index.saturating_add(1).max(2)
+        } else {
+            1
+        };
+        let compiled = compile_scene_prompt_with_memory(
+            &req.prompt,
+            next_idx,
+            next_idx,
+            has_recalled && !req.attachments.is_empty(),
+            Some(&mem),
+        );
+        let mut full = build_full_prompt(
+            &compiled,
+            &req.upstream_model,
+            &req.aspect_ratio,
+            req.duration,
+            &req.attachments,
+            None,
+        );
+        if let Some(ref neg) = req.negative_prompt {
+            full.push_str(&format!(" Avoid: {neg}."));
+        }
+        if let Ok(mut parsed) = serde_json::from_slice::<serde_json::Value>(&req.request_json) {
+            if let Some(msg) = parsed
+                .get_mut("messages")
+                .and_then(|m| m.as_array_mut())
+                .and_then(|arr| arr.first_mut())
+            {
+                msg["content"] = serde_json::Value::String(full);
+                if let Ok(encoded) = serde_json::to_vec(&parsed) {
+                    req.request_json = encoded;
+                }
+            }
+        }
+    }
+    Some(mem)
+}
+
+fn persist_single_clip_memory(
+    req: &ValidatedVideoRequest,
+    base_mem: Option<VideoMemoryRecord>,
+    video_url: &str,
+) {
+    let Some(mut mem) = base_mem else {
+        return;
+    };
+    mem.last_scene_index = mem.last_scene_index.saturating_add(1).max(1);
+    mem.prop_state_json = build_monotonic_prop_snapshot(
+        mem.last_scene_index,
+        mem.last_scene_index,
+        None,
+        &req.prompt,
+    );
+    mem.last_frame_path = video_url.to_string();
+    if let Some(acc) = take_thread_last_leased_account() {
+        mem.last_account_id = acc;
+    }
+    let _ = save_video_memory(&mem);
+}
+
 fn finish_video_request<F>(
     mut req: ValidatedVideoRequest,
     config: &Config,
@@ -248,6 +349,8 @@ where
             request_completion,
         );
     }
+
+    let prepared_memory = apply_single_clip_memory_to_request(&mut req);
 
     let completion = match request_completion(&req.request_json, config, ArtifactWait::Video) {
         Ok(c) => c,
@@ -391,6 +494,8 @@ where
         "artifact_reported"
     };
 
+    persist_single_clip_memory(&req, prepared_memory, &video_url);
+
     crate::runtime::logger::log_message(
         "INFO",
         "museai_video",
@@ -436,7 +541,8 @@ where
 
     let webhook_cfg = req.webhook.clone();
     let job_id_for_hook = req.allocated_job_id.clone();
-    let res = build_video_result_with_job_id(
+    let mem_key_out = req.memory_key.clone();
+    let mut res = build_video_result_with_job_id(
         req.allocated_job_id,
         &req.upstream_model,
         &req.requested_model,
@@ -448,6 +554,9 @@ where
         thread_id,
         req.submission_key,
     )?;
+    if let (Some(mk), Some(obj)) = (mem_key_out, res.as_object_mut()) {
+        obj.insert("memory_key".to_string(), serde_json::Value::String(mk));
+    }
     crate::providers::museai::webhook::dispatch_webhook_async(
         webhook_cfg.as_ref(),
         "video.completed",

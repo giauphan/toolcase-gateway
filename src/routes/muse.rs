@@ -274,6 +274,39 @@ pub fn dispatch_muse_video_route_with_pool(
     queue: Option<&crate::providers::museai::queue::MuseJobQueue>,
     clean_path: &str,
 ) -> io::Result<Option<u16>> {
+    if clean_path == "/muse-ai/v1/skills" || clean_path == "/muse-ai/skills" {
+        crate::museai::skill_memory_http::handle_muse_skills_http(client, request)?;
+        return Ok(Some(200));
+    }
+
+    if clean_path == "/muse-ai/v1/memories" || clean_path == "/muse-ai/memories" {
+        crate::museai::skill_memory_http::handle_muse_memories_http(client, request)?;
+        return Ok(Some(200));
+    }
+
+    if let Some(key) = clean_path
+        .strip_prefix("/muse-ai/v1/memories/")
+        .or_else(|| clean_path.strip_prefix("/muse-ai/memories/"))
+    {
+        crate::museai::skill_memory_http::handle_muse_memory_item_http(client, request, key)?;
+        return Ok(Some(200));
+    }
+
+    if let Some(rest) = clean_path
+        .strip_prefix("/muse-ai/v1/accounts/")
+        .or_else(|| clean_path.strip_prefix("/muse-ai/accounts/"))
+    {
+        if let Some(acc_id) = rest.strip_suffix("/bootstrap-skills") {
+            crate::museai::skill_memory_http::handle_muse_account_bootstrap_http(
+                client,
+                request,
+                acc_id,
+                pool.as_deref(),
+            )?;
+            return Ok(Some(200));
+        }
+    }
+
     if clean_path == "/muse-ai/v1/create-video" {
         return if request.method.eq_ignore_ascii_case("post") {
             crate::museai::handle_create_video_request_with_pool(

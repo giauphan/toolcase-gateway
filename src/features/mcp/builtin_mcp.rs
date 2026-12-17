@@ -8,75 +8,109 @@ use crate::features::har::safe_ws_url;
 use crate::features::mask_key;
 use serde_json::{json, Value};
 
+fn builtin_mcp_tool(
+    name: &str,
+    description: &str,
+    properties: Value,
+    required: &[&str],
+) -> McpTool {
+    let mut schema = json!({
+        "type": "object",
+        "properties": properties,
+        "additionalProperties": false
+    });
+    if !required.is_empty() {
+        schema["required"] = json!(required);
+    }
+    McpTool {
+        name: name.to_string(),
+        description: description.to_string(),
+        input_schema: schema,
+    }
+}
+
 /// Lists isolated MCP tools exposed on `/mcp/<module_id>` for built-in platform modules.
 pub fn list_builtin_module_tools(module_id: &str) -> Vec<McpTool> {
     match module_id {
         "omniroute" => vec![
-            McpTool {
-                name: "get_status".to_string(),
-                description: "Inspect OmniRoute upstream LLM proxy target, default model, failover chain, and I/O timeout.".to_string(),
-                input_schema: json!({
-                    "type": "object",
-                    "properties": {},
-                    "additionalProperties": false
-                }),
-            },
-            McpTool {
-                name: "list_models".to_string(),
-                description: "Return configured OmniRoute default and fallback model identifiers.".to_string(),
-                input_schema: json!({
-                    "type": "object",
-                    "properties": {},
-                    "additionalProperties": false
-                }),
-            },
+            builtin_mcp_tool(
+                "get_status",
+                "Inspect OmniRoute upstream LLM proxy target, default model, failover chain, and I/O timeout.",
+                json!({}),
+                &[],
+            ),
+            builtin_mcp_tool(
+                "list_models",
+                "Return configured OmniRoute default and fallback model identifiers.",
+                json!({}),
+                &[],
+            ),
         ],
         "muse" => vec![
-            McpTool {
-                name: "get_pool_status".to_string(),
-                description: "Inspect built-in Muse AI multi-account pool health, cooldowns, active workers, and queue capacity (with masked credentials).".to_string(),
-                input_schema: json!({
-                    "type": "object",
-                    "properties": {},
-                    "additionalProperties": false
+            builtin_mcp_tool(
+                "get_pool_status",
+                "Inspect built-in Muse AI multi-account pool health, cooldowns, active workers, skill bootstrap summary, and queue capacity (with masked credentials).",
+                json!({}),
+                &[],
+            ),
+            builtin_mcp_tool(
+                "cleanup_threads",
+                "Trigger a Muse AI thread and expired job retention cleanup cycle.",
+                json!({
+                    "ttl_secs": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 2592000,
+                        "description": "Optional retention threshold in seconds"
+                    }
                 }),
-            },
-            McpTool {
-                name: "cleanup_threads".to_string(),
-                description: "Trigger a Muse AI thread and expired job retention cleanup cycle.".to_string(),
-                input_schema: json!({
-                    "type": "object",
-                    "properties": {
-                        "ttl_secs": {
-                            "type": "integer",
-                            "minimum": 0,
-                            "maximum": 2592000,
-                            "description": "Optional retention threshold in seconds (defaults to configured museai_thread_retention_secs)"
-                        }
-                    },
-                    "additionalProperties": false
+                &[],
+            ),
+            builtin_mcp_tool(
+                "list_video_skills",
+                "List built-in and custom video production SKILL.md modules and per-account skill bootstrap status.",
+                json!({}),
+                &[],
+            ),
+            builtin_mcp_tool(
+                "recall_video_memory",
+                "Recall a cross-account persistent VideoMemoryRecord by memory_key, or list recent memories.",
+                json!({
+                    "memory_key": { "type": "string", "description": "Memory key to recall (omit to list recent memories)" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Maximum memories to list" }
                 }),
-            },
+                &[],
+            ),
+            builtin_mcp_tool(
+                "save_video_memory",
+                "Create or update a persistent cross-account VideoMemoryRecord in SQLite.",
+                json!({
+                    "memory_key": { "type": "string", "description": "Unique continuity memory key" },
+                    "scope": { "type": "string", "description": "Memory scope (default: 'series')" },
+                    "character_bible": { "type": "string", "description": "Locked character anatomy, wardrobe, and facial traits" },
+                    "style_grade": { "type": "string", "description": "Locked color grade and lighting aesthetic" },
+                    "camera_lens_anchor": { "type": "string", "description": "Camera lens & movement anchor" },
+                    "voice_profile": { "type": "string", "description": "Narrator / character voice profile" },
+                    "prop_state_json": { "type": "string", "description": "JSON snapshot of monotonic prop state" },
+                    "last_frame_path": { "type": "string", "description": "Optional last continuity frame path" },
+                    "last_scene_index": { "type": "integer", "minimum": 0, "description": "Last completed scene index" }
+                }),
+                &["memory_key"],
+            ),
         ],
         "jev" => vec![
-            McpTool {
-                name: "get_pool_status".to_string(),
-                description: "Inspect Jev Decision & OpenRouter failover account pool health, masked keys, and credit cooldown configuration.".to_string(),
-                input_schema: json!({
-                    "type": "object",
-                    "properties": {},
-                    "additionalProperties": false
-                }),
-            },
-            McpTool {
-                name: "list_models".to_string(),
-                description: "List configured Jev OpenRouter primary and fallback decision models.".to_string(),
-                input_schema: json!({
-                    "type": "object",
-                    "properties": {},
-                    "additionalProperties": false
-                }),
-            },
+            builtin_mcp_tool(
+                "get_pool_status",
+                "Inspect Jev Decision & OpenRouter failover account pool health, masked keys, and credit cooldown configuration.",
+                json!({}),
+                &[],
+            ),
+            builtin_mcp_tool(
+                "list_models",
+                "List configured Jev OpenRouter primary and fallback decision models.",
+                json!({}),
+                &[],
+            ),
         ],
         _ => Vec::new(),
     }
@@ -133,6 +167,8 @@ pub fn call_builtin_module_tool(
                 "queue_max_depth": queue.max_depth(),
                 "queue_active_workers": queue.active_workers(),
                 "accounts": pool.summaries(),
+                "memory_table": crate::museai::memory_table_name(),
+                "skills": crate::museai::skills_health_summary(std::path::Path::new(".")),
                 "cleanup_stats": crate::museai::get_cleanup_stats()
             })
         }
@@ -148,6 +184,53 @@ pub fn call_builtin_module_tool(
                 "threads_purged": threads_purged,
                 "jobs_purged": jobs_purged,
                 "status": "completed"
+            })
+        }
+        ("muse", "list_video_skills") => {
+            let skills = crate::museai::list_video_skills();
+            let bootstrapped = crate::museai::list_bootstrapped_accounts().unwrap_or_default();
+            json!({
+                "module": "muse",
+                "pack_version": crate::museai::BUILTIN_SKILL_PACK_VERSION,
+                "count": skills.len(),
+                "skills": skills,
+                "bootstrapped_accounts": bootstrapped
+            })
+        }
+        ("muse", "recall_video_memory") => {
+            if let Some(mk) = params
+                .get("memory_key")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let rec = crate::museai::recall_video_memory(mk)
+                    .map_err(|e| McpToolError::Execution(e.to_string()))?;
+                json!({
+                    "module": "muse",
+                    "memory_key": mk,
+                    "found": rec.is_some(),
+                    "memory": rec
+                })
+            } else {
+                let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
+                let items = crate::museai::list_video_memories(limit)
+                    .map_err(|e| McpToolError::Execution(e.to_string()))?;
+                json!({
+                    "module": "muse",
+                    "count": items.len(),
+                    "memories": items
+                })
+            }
+        }
+        ("muse", "save_video_memory") => {
+            let rec = crate::museai::skill_memory_http::parse_memory_from_json(None, params);
+            let saved = crate::museai::save_video_memory(&rec)
+                .map_err(|e| McpToolError::InvalidParams(e.to_string()))?;
+            json!({
+                "module": "muse",
+                "status": "saved",
+                "memory": saved
             })
         }
         ("jev", "get_pool_status") => {
