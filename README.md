@@ -56,7 +56,7 @@ Embedded web control center at `http://127.0.0.1:28130/dashboard` (`Gateway v0.4
 - Module-scoped SQLite tables (`mod_<id>__<table>`) inside `gateway.db`, auto-provisioned from `module.json` (`database.tables`) and inspectable/creatable live under **Module Database Tables (`gateway.db`)** in `/dashboard#view-modules`.
 - Pooled HTTP client connections (`ureq::Agent`) for upstream failover cascades and loopback module forwarding, plus low-overhead `stdio-stream` module transport.
 
-### 7. Fail-Closed Security, Traffic Protection & Strict Validation (`v0.11.0`)
+### 7. Fail-Closed Security, Per-Module Scoped MCP & Loopback/Tunnel Guard (`v0.18.1`)
 - Loopback-only binding (`127.0.0.1`) by default; optional constant-time API key / Bearer authentication (`GW_API_KEY` / `GW_API_KEYS`) for API and MCP routes alongside Admin UI session login.
 - Two-tier per-client token-bucket API rate limiter (`429 Too Many Requests` + `Retry-After` & `X-RateLimit-*` headers) with bounded client table (`4,096` IPs + 64-stripe overflow), Slowloris `15s` header-read timeout cap, and global connection/byte admission caps.
 - Strict MCP `tools/call` JSON Schema argument validation (`-32602 Invalid params`) and fail-closed Muse image/video input & output contracts (image endpoints only complete with verified image links, video endpoints only complete with verified video links, failed jobs clear URLs and redact credentials/tokens).
@@ -182,27 +182,43 @@ curl http://127.0.0.1:28130/v1/chat/completions \
 
 ---
 
-## Model Context Protocol (MCP) Usage
+## Model Context Protocol (MCP) Usage (`v0.17.0+` / `v0.18.1+`)
 
-To connect an AI assistant or IDE to the gateway via MCP:
+Toolcase Gateway supports **both** a global aggregated MCP plane (`/mcp`) and **isolated, zero-leakage per-module MCP control planes** (`/mcp/<module_id>`) across `core`, built-ins (`omniroute`, `muse`, `jev`), and every installed personal module (`proxy-guard`, `muse-ai`, `colab-cron`, `daily-news`, `gemini-web-module`, `facebook-suite`, `tiktok-studio`, `mcp-connect-gemini-web`):
+
+| Scope | Streamable HTTP (`2025-11-25`) | Legacy SSE | Headerless Path-Token | CLI `stdio` |
+| :--- | :--- | :--- | :--- | :--- |
+| **Global (all modules)** | `POST /mcp` | `GET /mcp/sse` | `POST /mcp/t/<token>` | `--mcp` |
+| **Core Admin (`gateway_*`)** | `POST /mcp/core` | `GET /mcp/core/sse` | `POST /mcp/core/t/<token>` | `--mcp --module core` |
+| **Per-Module Isolated** | `POST /mcp/<module_id>` | `GET /mcp/<module_id>/sse` | `POST /mcp/<module_id>/t/<token>` | `--mcp --module <module_id>` |
+| **Built-in Aliases** | `/omniroute/mcp`, `/muse-ai/mcp`, `/jev/mcp` | `<alias>/sse` | `/mcp/<id>/t/<token>` | `--mcp --module <id>` |
 
 ### Stdio Mode (Claude Desktop, Cursor, Windsurf)
-Add the following to your MCP client configuration file:
 ```json
 {
   "mcpServers": {
-    "toolcase-gateway": {
+    "proxy-guard": {
       "command": "/path/to/toolcase-gateway",
-      "args": ["--mcp"]
+      "args": ["--mcp", "--module", "proxy-guard"]
     }
   }
 }
 ```
 
-### SSE / Remote HTTP Mode
-Point your agent runner to:
-- SSE Endpoint: `http://127.0.0.1:28130/mcp/sse`
-- HTTP JSON-RPC Endpoint: `http://127.0.0.1:28130/mcp`
+### Remote Streamable HTTP Mode with Least-Privilege Scoped Key
+```json
+{
+  "mcpServers": {
+    "proxy-guard": {
+      "type": "streamable-http",
+      "url": "https://gateway.example.com/mcp/proxy-guard",
+      "headers": {
+        "Authorization": "Bearer <GW_MCP_KEY_PROXY_GUARD>"
+      }
+    }
+  }
+}
+```
 
 ---
 

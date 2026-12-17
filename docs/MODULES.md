@@ -381,6 +381,17 @@ Beyond core gateway control plane tools, Toolcase Gateway acts as an **extensibl
 
 ---
 
+### 8.2 Separate Isolated Per-Module MCP Control Planes (`v0.17.0+`)
+
+Every registered module (`core`, built-ins `omniroute`/`muse`/`jev`, and all installed modules) automatically receives a dedicated, zero-leakage MCP endpoint:
+
+- **Endpoints**: `POST /mcp/<module_id>`, `DELETE /mcp/<module_id>` (`204`), `GET /mcp/<module_id>/sse` + `POST /mcp/<module_id>/messages`, headerless `POST /mcp/<module_id>/t/<token>[/sse]`, built-in aliases (`/omniroute/mcp`, `/muse-ai/mcp`, `/jev/mcp`), and CLI `toolcase-gateway --mcp --module <module_id>`.
+- **Zero-Leakage Unprefixed Projection**: `/mcp/<module_id>` advertises **only** `<module_id>`'s unprefixed tools and `gateway://modules/<module_id>` resource (`serverInfo.name = "toolcase-gateway/<module_id>"`). `gateway_*` administrative tools are restricted strictly to `/mcp/core` and global `/mcp` (`-32602` elsewhere), and SSE `sessionId`s cannot cross module scopes (`403 Forbidden`).
+- **Least-Privilege Per-Module Keys**: Configure `GW_MCP_MODULE_KEYS="<id>:<token>,..."` or `GW_MCP_KEY_<MODULE>` so an external MCP client granted access to one module receives `403 Forbidden` on every other module and global route.
+- **Dashboard Selector**: `GET /api/v1/dashboard/overview` exposes `mcp.module_endpoints` alongside `mcp.options` (`len == 3`), rendering interactive per-module endpoint/cURL/IDE config pills in `/dashboard`.
+
+---
+
 ## 9. Built-in & External Catalog Modules
 
 Toolcase Gateway bundles three built-in core modules (`omniroute`, `muse`, `jev`) and a System Module Catalog of 1-click installable external modules (such as `tiktok-studio` hosted at [`https://github.com/giauphan/TikTok-Creator-Studio-Adapter.git`](https://github.com/giauphan/TikTok-Creator-Studio-Adapter)):
