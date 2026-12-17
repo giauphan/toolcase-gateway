@@ -2,6 +2,7 @@
 
 mod cmd;
 mod http;
+mod sendfile;
 mod stdio;
 mod worker_pool;
 
