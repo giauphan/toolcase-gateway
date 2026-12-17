@@ -63,6 +63,13 @@ When the gateway initializes and handles requests, configuration resolves in the
 | `GW_RATE_LIMIT_GENERATION_BURST` | `10` | u32 | Security | Maximum burst capacity per client IP on expensive `POST` generation endpoints. |
 | `GW_API_KEY` | *(empty)* | string | Security | Optional API key enabling constant-time `Authorization: Bearer <key>` / `X-API-Key: <key>` authentication on `/muse-ai/*`, `/v1/*`, `/api/v1/videos*`, `/mcp*`, and `/custom/*` (`401 Unauthorized` when missing/invalid). Authenticated Admin UI sessions remain permitted. |
 | `GW_API_KEYS` | *(empty)* | csv | Security | Optional comma-separated list of API keys for zero-downtime key rotation (merged with `GW_API_KEY`). |
+| `GW_TRUST_LOOPBACK` | `false` | bool | Security | When `true`, allows direct `127.0.0.1` / `::1` API & MCP requests without `GW_API_KEY` **only** when no reverse-proxy headers (`Cf-Connecting-Ip`, `Cf-Ray`, `X-Forwarded-For`, `Forwarded`) are present (`v0.18.1+`). |
+| `GW_MCP_MODULE_KEYS` | *(empty)* | csv | MCP Security | Comma/semicolon-separated `module_id:token` pairs granting least-privilege MCP access strictly to `/mcp/<module_id>` (`403 Forbidden` on all other routes, `v0.17.0+`). |
+| `GW_MCP_KEY_<MODULE>` | *(empty)* | string | MCP Security | Per-module MCP token shorthand (e.g. `GW_MCP_KEY_PROXY_GUARD`, `GW_MCP_KEY_MUSE_AI`) merged into `ApiKeyGuard` (`v0.17.0+`). |
+| `GW_MCP_ALLOWED_ORIGINS` | *(empty)* | csv | MCP Security | Explicit non-loopback browser `Origin` allowlist for Streamable HTTP & SSE MCP endpoints (blocks DNS-rebinding with `403`). |
+| `GW_MUSEAI_WS_HEARTBEAT_SECS` | `10` | u64 | Muse AI | Active WebSocket `Ping` interval during Noise CVM renders so residential/carrier-NAT proxies do not drop idle sockets. |
+| `GW_MUSEAI_STATIC_PROXY_URL` | *(empty)* | URL | Muse AI | Dedicated unmetered static proxy route for heavy media downloads (`0` bytes metered RESI). |
+| `GW_MUSEAI_MEDIA_BYPASS_PROXY` | `true` | bool | Muse AI | Download public CDN attachments and finished media clips direct-first before falling back to proxy. |
 | `GW_RETRY_BASE_DELAY_MS` | `100` | u64 | OmniRoute | Base backoff delay in milliseconds before candidate failover. |
 | `GW_MAX_RETRY_DELAY_MS` | `5000` | u64 | OmniRoute | Maximum backoff delay cap in milliseconds. |
 | `GW_JEV_API_KEYS` | *(empty)* | csv | Jev AI | Comma-separated list of Jev API keys (`sk-glm...`) for account pool rotation. Entries can include optional label prefixes (`label:key` or `label=key`). |

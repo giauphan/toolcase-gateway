@@ -17,11 +17,10 @@ graph TD
     B --> G["External Modules: Subprocesses & Local Adapters"]
 ```
 
-**The gateway performs no public authentication and no multi-tenant authorization.** Any process that
-can reach the loopback listener can send requests through it, using whatever credentials
-the client attaches, the gateway account pools hold, or the upstream already maintains. Binding to a non-loopback
-address is therefore an open proxy; the process logs a warning when it detects
-this, but does not refuse to start.
+**Defense-in-Depth Loopback & Reverse-Proxy Authentication (`v0.17.0` – `v0.18.1`)**:
+- Setting `GW_API_KEY` / `GW_API_KEYS` enforces constant-time bearer/header authentication across all API, media, `/custom/*`, and `/mcp*` routes (`401 Unauthorized` when missing).
+- Setting `GW_TRUST_LOOPBACK=true` (`v0.18.1+`) permits direct local `127.0.0.1` / `::1` co-processes **only when zero reverse-proxy forwarding headers (`Cf-Connecting-Ip`, `Cf-Ray`, `X-Forwarded-For`, `Forwarded`) are present**, ensuring Cloudflare Tunnel and nginx/Caddy external requests strictly require `GW_API_KEY` or a per-module `GW_MCP_MODULE_KEYS` token.
+- Anonymous external access to `/muse-ai/v1/videos/*/content`, `/custom/*`, and media streams is locked by `external_guard.rs` (`v0.17.3+`), while zero-copy `x-gateway-sendfile` validates canonical media roots.
 
 If remote access is required, terminate authentication in a front end (nginx,
 Caddy, an authenticating proxy, or an SSH tunnel) and let it forward to the
@@ -97,6 +96,12 @@ token bucket on inbound HTTP API requests:
 - **Optional API Key Guard & SSRF Validation**: Setting `GW_API_KEY` or `GW_API_KEYS` enables constant-time `Authorization: Bearer <key>` / `X-API-Key: <key>` verification on `/muse-ai/*`, `/v1/*`, `/omniroute/v1/*`, `/jev*`, `/jev-ai*`, `/video/v1/*`, `/api/v1/videos*`, `/mcp*`, `/sse`, `/custom/*`, and registered personal module API routes (`401 Unauthorized` + `WWW-Authenticate: Bearer` on failure; authenticated Admin UI sessions remain permitted for built-in template pages). Video reference image URLs enforce strict HTTPS public-host validation blocking query/fragment/userinfo authority tricks, loopback/`.localhost`, RFC 1918, CGNAT (`100.64.0.0/10`), link-local, numeric shorthand IPs, and IPv4-mapped IPv6 addresses.
 - **MCP Tool Input Schema Validation**: `tools/call` validates `arguments` against each tool's declared JSON Schema (`type`, `required`, `properties`, `enum`, string/number/array bounds, `additionalProperties: false`, max nesting depth `16`, NUL-byte rejection) before execution, returning JSON-RPC `-32602 Invalid params` on violations.
 - **Fail-Closed Media Output Contracts & Error Redaction**: Muse image endpoints only report `completed` with a verified image link (rejecting empty URLs, video extensions, or `/muse-ai/v1/videos/` paths), and video endpoints only report `completed` with a verified video link (rejecting image-only extensions or `/muse-ai/v1/images/` paths). Failed responses clear media URLs and redact embedded URL credentials (`://user:pass@`), `Bearer` tokens, and full `Cookie:` header lines.
+
+### Isolated Per-Module MCP & Least-Privilege Token Security (`v0.17.0` – `v0.18.1`)
+
+- **Strict `McpScope::Module(id)` Firewall**: `/mcp/<module_id>` exposes only `<module_id>`'s unprefixed tools and `gateway://modules/<module_id>` resource; invoking `gateway_*` admin tools or sibling module tools/resources fails closed with JSON-RPC `-32602`.
+- **Constant-Time Module Keys (`GW_MCP_MODULE_KEYS` / `GW_MCP_KEY_<MOD>`)**: Verified with fixed-iteration bitwise `constant_time_eq` (with folded length XOR). A module-scoped token presented to global `/mcp`, `/api/v1/*`, or another module fails closed with `HTTP 403 Forbidden` even when global `GW_API_KEY` is unset. Headerless `/t/<token>` routes fail closed (`401`) if no keys are configured and are masked as `/t/[MASKED]` in access logs.
+- **Cross-Scope SSE `sessionId` Binding & DNS-Rebinding `Origin` Guard**: SSE sessions cannot be posted or deleted across different `McpScope` endpoints (`403 Forbidden`). Browser `Origin` headers on MCP routes allow loopback and `GW_MCP_ALLOWED_ORIGINS` (`403` otherwise), unsupported `MCP-Protocol-Version` headers return `400`, and responses set `Cache-Control: no-store` + `X-Content-Type-Options: nosniff`.
 
 ### Credential and header leakage
 
