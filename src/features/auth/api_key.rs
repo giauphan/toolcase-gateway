@@ -340,16 +340,23 @@ pub fn enforce_api_key(
     }
 
     let is_personal_api = is_personal_module_api_route(request, store, clean_path);
-    let requires_global =
-        guard.is_enabled() && (is_protected_api_route(clean_path) || is_personal_api);
-    let requires_scoped = matches!(
-        mcp_target,
-        Some(Some(ref target_id)) if guard.has_scoped_key_for_module(target_id)
-    );
+    let is_external_req =
+        super::external_guard::is_external_client_request(client, &request.headers);
+    let trust_direct_loopback = path_token.is_none()
+        && !is_external_req
+        && super::external_guard::loopback_api_key_bypass_enabled();
+    let requires_global = !trust_direct_loopback
+        && guard.is_enabled()
+        && (is_protected_api_route(clean_path) || is_personal_api);
+    let requires_scoped = !trust_direct_loopback
+        && matches!(
+            mcp_target,
+            Some(Some(ref target_id)) if guard.has_scoped_key_for_module(target_id)
+        );
     let requires_external_lock = store.snapshot().ui_auth_enabled
         && !super::external_guard::external_public_media_allowed()
         && (super::external_guard::is_external_locked_route(clean_path) || is_personal_api)
-        && super::external_guard::is_external_client_request(client, &request.headers);
+        && is_external_req;
 
     if !requires_global && !requires_scoped && !requires_external_lock && path_token.is_none() {
         return Ok(None);

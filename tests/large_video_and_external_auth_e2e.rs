@@ -1,10 +1,12 @@
-//! E2E regression tests for `toolcase-gateway v0.17.3`:
+//! E2E regression tests for `toolcase-gateway v0.17.3` & `v0.18.1`:
 //! 1. Zero-copy `x-gateway-sendfile` streaming of >80 MiB MP4 videos over `/custom/muse-ai`
 //!    without triggering `502 Bad Gateway` at the 96 MiB `stdio-stream` stdout line ceiling.
 //! 2. Canonical media-root jail blocking path-traversal/secret-file `x-gateway-sendfile` targets.
 //! 3. External/reverse-proxied public media auth lock (`Cf-Connecting-Ip`, `Cf-Ray`,
 //!    `X-Forwarded-For` -> `401 Unauthorized` when anonymous, `200`/`206` with `gw_session`,
 //!    and seamless `200`/`206` on direct local `127.0.0.1` loopback for `tg-bot`).
+//! 4. Opt-in `GW_TRUST_LOOPBACK=true` allowing direct loopback tools (`OpenMontage`, `tg-bot`)
+//!    without headers while strictly enforcing `GW_API_KEY` on Cloudflare/external requests.
 
 mod ui_auth_support;
 
@@ -145,6 +147,7 @@ for raw in sys.stdin:
 #[test]
 fn zero_copy_80mib_video_sendfile_and_external_public_media_auth_lock_e2e() {
     let _env_guard = STATE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    std::env::remove_var("GW_TRUST_LOOPBACK");
     let temp_dir = TempDirGuard::new("gw_sendfile_auth_v0173");
     let state_dir = temp_dir.path.clone();
     std::env::set_var("GW_STATE_DIR", &state_dir);
@@ -324,12 +327,51 @@ fn zero_copy_80mib_video_sendfile_and_external_public_media_auth_lock_e2e() {
     assert_eq!(auth_ext_head.status, 206);
     assert_eq!(auth_ext_body.as_slice(), b"GW_SENDFILE_80MIB_TAIL_OK");
 
-    // Also verify Bearer API key over Cloudflare Tunnel when ApiKeyGuard is configured
+    // 6. Verify ApiKeyGuard + GW_TRUST_LOOPBACK behavior
     let runtime_tok = uuid::Uuid::new_v4().to_string();
     let bearer_hdr = format!("Bearer {runtime_tok}");
     let store_with_key = store
         .clone()
-        .with_api_key_guard(Arc::new(ApiKeyGuard::from_keys(vec![runtime_tok])));
+        .with_api_key_guard(Arc::new(ApiKeyGuard::from_keys(vec![runtime_tok.clone()])));
+
+    // Default (GW_TRUST_LOOPBACK unset): even direct loopback requires API key
+    let (strict_loop_head, _) = send_request(
+        "GET",
+        &format!("/custom/muse-ai/v1/videos/{job_id}/content"),
+        &[("Range", &range_hdr)],
+        b"",
+        &store_with_key,
+    );
+    assert_eq!(strict_loop_head.status, 401);
+
+    // Opt-in GW_TRUST_LOOPBACK=true: direct loopback passes without key, while Cloudflare/external still enforces key!
+    std::env::set_var("GW_TRUST_LOOPBACK", "true");
+    let (trusted_loop_head, trusted_loop_body) = send_request(
+        "GET",
+        &format!("/custom/muse-ai/v1/videos/{job_id}/content"),
+        &[("Range", &range_hdr)],
+        b"",
+        &store_with_key,
+    );
+    assert_eq!(trusted_loop_head.status, 206);
+    assert_eq!(trusted_loop_body.as_slice(), b"GW_SENDFILE_80MIB_TAIL_OK");
+
+    let (unauth_cf_head, _) = send_request(
+        "GET",
+        &format!("/custom/muse-ai/v1/videos/{job_id}/content"),
+        &[
+            ("Cf-Connecting-Ip", "203.0.113.55"),
+            ("Cf-Ray", "8f1234567890-SJC"),
+            ("Range", &range_hdr),
+        ],
+        b"",
+        &store_with_key,
+    );
+    assert_eq!(
+        unauth_cf_head.status, 401,
+        "Cloudflare Tunnel request without key must remain 401 even when GW_TRUST_LOOPBACK=true"
+    );
+
     let (key_ext_head, key_ext_body) = send_request(
         "GET",
         &format!("/custom/muse-ai/v1/videos/{job_id}/content"),
@@ -344,5 +386,20 @@ fn zero_copy_80mib_video_sendfile_and_external_public_media_auth_lock_e2e() {
     assert_eq!(key_ext_head.status, 206);
     assert_eq!(key_ext_body.as_slice(), b"GW_SENDFILE_80MIB_TAIL_OK");
 
+    let (x_api_ext_head, x_api_ext_body) = send_request(
+        "GET",
+        &format!("/custom/muse-ai/v1/videos/{job_id}/content"),
+        &[
+            ("Cf-Connecting-Ip", "203.0.113.55"),
+            ("X-API-Key", &runtime_tok),
+            ("Range", &range_hdr),
+        ],
+        b"",
+        &store_with_key,
+    );
+    assert_eq!(x_api_ext_head.status, 206);
+    assert_eq!(x_api_ext_body.as_slice(), b"GW_SENDFILE_80MIB_TAIL_OK");
+
+    std::env::remove_var("GW_TRUST_LOOPBACK");
     toolcase_gateway::modules::personal::evict_personal_workers("muse-ai");
 }
