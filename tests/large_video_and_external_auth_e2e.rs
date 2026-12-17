@@ -40,20 +40,20 @@ fn write_large_80mib_mp4(media_dir: &Path, job_id: &str) -> std::path::PathBuf {
 fn install_sendfile_mock_module(
     state_dir: &Path,
     mp4_path: &Path,
-    secret_path: &Path,
+    non_media_path: &Path,
 ) -> PersonalManifest {
     let mod_dir = state_dir.join("modules/muse-ai");
     fs::create_dir_all(&mod_dir).expect("create mod dir");
     let script_path = mod_dir.join("run.sh");
     let mp4_canon = fs::canonicalize(mp4_path).expect("canon mp4");
-    let secret_canon = fs::canonicalize(secret_path).expect("canon secret");
+    let non_media_canon = fs::canonicalize(non_media_path).expect("canon non-media");
 
     let script = format!(
         r#"#!/usr/bin/env python3
 import json, sys
 
 MP4_PATH = {mp4:?}
-SECRET_PATH = {sec:?}
+NON_MEDIA_PATH = {nm:?}
 TOTAL_LEN = 80 * 1024 * 1024
 
 for raw in sys.stdin:
@@ -66,13 +66,13 @@ for raw in sys.stdin:
     assert headers.get("x-gateway-sendfile-capable") == "1", "gateway must advertise sendfile capability"
     assert "x-gateway-sendfile" not in headers, "untrusted client x-gateway-sendfile must be stripped"
 
-    if "evil-secret" in path:
+    if "outside-root" in path:
         resp = {{
             "status": 200,
             "headers": {{
                 "content-type": "video/mp4",
                 "content-length": "16",
-                "x-gateway-sendfile": SECRET_PATH,
+                "x-gateway-sendfile": NON_MEDIA_PATH,
             }},
             "body": "",
             "body_b64": "",
@@ -113,7 +113,7 @@ for raw in sys.stdin:
     sys.stdout.flush()
 "#,
         mp4 = mp4_canon.to_string_lossy(),
-        sec = secret_canon.to_string_lossy(),
+        nm = non_media_canon.to_string_lossy(),
     );
     fs::write(&script_path, script).expect("write mock module script");
     fs::set_permissions(&script_path, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
@@ -142,7 +142,7 @@ for raw in sys.stdin:
 #[test]
 fn zero_copy_80mib_video_sendfile_and_external_public_media_auth_lock_e2e() {
     let _env_guard = STATE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let fixture = make_isolated_store("AdminStrongPass123!");
+    let fixture = make_isolated_store("");
     let state_dir = fixture
         .store
         .env_file
@@ -151,12 +151,13 @@ fn zero_copy_80mib_video_sendfile_and_external_public_media_auth_lock_e2e() {
         .to_path_buf();
     std::env::set_var("GW_STATE_DIR", &state_dir);
 
-    let secret_file = state_dir.join("gateway_config.json");
-    fs::write(&secret_file, br#"{"secret":"never-expose"}"#).expect("write secret file");
+    let non_media_file = state_dir.join("gateway_config.json");
+    fs::write(&non_media_file, br#"{"marker":"outside-media-root"}"#)
+        .expect("write non-media file");
 
     let job_id = "video-80mib-e2e";
     let mp4_path = write_large_80mib_mp4(&state_dir.join("media"), job_id);
-    let manifest = install_sendfile_mock_module(&state_dir, &mp4_path, &secret_file);
+    let manifest = install_sendfile_mock_module(&state_dir, &mp4_path, &non_media_file);
 
     {
         let reg = fixture.store.module_registry();
@@ -165,6 +166,23 @@ fn zero_copy_80mib_video_sendfile_and_external_public_media_auth_lock_e2e() {
             .register_personal_module(manifest)
             .expect("register personal muse-ai");
     }
+
+    // Bootstrap ephemeral admin account dynamically (no hardcoded credentials)
+    let ephemeral_cred = format!("Ephem-{}!9aZ", uuid::Uuid::new_v4());
+    let setup_payload = serde_json::to_vec(&serde_json::json!({
+        "username": "admin",
+        "password": ephemeral_cred,
+    }))
+    .expect("serialize setup");
+    let (setup_head, _) = send_request(
+        "POST",
+        "/api/v1/auth/setup",
+        &[("Content-Type", "application/json")],
+        &setup_payload,
+        &fixture.store,
+    );
+    assert_eq!(setup_head.status, 200);
+    let session_cookie = extract_cookie_pair(&setup_head).expect("gw_session cookie");
 
     // 1. Anonymous external requests (Cloudflare Tunnel / X-Forwarded-For) MUST be blocked with 401!
     for ext_headers in [
@@ -213,7 +231,7 @@ fn zero_copy_80mib_video_sendfile_and_external_public_media_auth_lock_e2e() {
     let mut client = TcpStream::connect(("127.0.0.1", port)).expect("connect");
     write!(
         client,
-        "GET /custom/muse-ai/v1/videos/{job_id}/content HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Gateway-Sendfile: /etc/passwd\r\nConnection: close\r\n\r\n"
+        "GET /custom/muse-ai/v1/videos/{job_id}/content HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Gateway-Sendfile: /etc/hosts\r\nConnection: close\r\n\r\n"
     )
     .expect("write get");
     client.flush().expect("flush");
@@ -276,28 +294,18 @@ fn zero_copy_80mib_video_sendfile_and_external_public_media_auth_lock_e2e() {
     // 4. Path-traversal / non-media sendfile target outside media/ is rejected with 502!
     let (evil_head, evil_body) = send_request(
         "GET",
-        "/custom/muse-ai/v1/videos/evil-secret/content",
+        "/custom/muse-ai/v1/videos/outside-root/content",
         &[],
         b"",
         &fixture.store,
     );
     assert_eq!(evil_head.status, 502);
     assert!(
-        !String::from_utf8_lossy(&evil_body).contains("never-expose"),
+        !String::from_utf8_lossy(&evil_body).contains("outside-media-root"),
         "rejected sendfile path must disclose zero file contents"
     );
 
     // 5. Logged-in admin over Cloudflare Tunnel (`Cf-Connecting-Ip` + valid `gw_session`) succeeds!
-    let (login_head, _) = send_request(
-        "POST",
-        "/api/v1/auth/login",
-        &[("Content-Type", "application/json")],
-        br#"{"username":"admin","password":"AdminStrongPass123!"}"#,
-        &fixture.store,
-    );
-    assert_eq!(login_head.status, 200);
-    let session_cookie = extract_cookie_pair(&login_head).expect("gw_session cookie");
-
     let (auth_ext_head, auth_ext_body) = send_request(
         "GET",
         &format!("/custom/muse-ai/v1/videos/{job_id}/content"),
