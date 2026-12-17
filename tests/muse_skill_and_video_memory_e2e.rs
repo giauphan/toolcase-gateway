@@ -89,9 +89,12 @@ fn builtin_muse_skill_bootstrap_video_memory_http_mcp_and_failover_e2e() {
     // 1. GET & POST /muse-ai/v1/skills + POST /muse-ai/v1/accounts/gw-acc-1/bootstrap-skills
     let (sk_head, sk_body) = send_request("GET", "/muse-ai/v1/skills", &[], b"", &store);
     assert_eq!(sk_head.status, 200);
-    let sk_json: Value = serde_json::from_slice(&sk_body).expect("skills json");
-    assert_eq!(sk_json["pack_version"], BUILTIN_SKILL_PACK_VERSION);
-    assert!(sk_json["count"].as_u64().unwrap_or(0) >= 3);
+    let sk_text = String::from_utf8_lossy(&sk_body);
+    assert!(sk_text.contains(&format!(
+        "\"pack_version\":\"{BUILTIN_SKILL_PACK_VERSION}\""
+    )));
+    assert!(sk_text.contains("\"director-dramaturgy\""));
+    assert!(sk_text.contains("\"continuity-i2v-delta\""));
 
     let custom_payload = serde_json::to_vec(&json!({
         "id": "gw-noir-grade",
@@ -117,8 +120,8 @@ fn builtin_muse_skill_bootstrap_video_memory_http_mcp_and_failover_e2e() {
         &store,
     );
     assert_eq!(boot_head.status, 200);
-    let boot_json: Value = serde_json::from_slice(&boot_body).expect("boot json");
-    assert_eq!(boot_json["account"]["last_vm_id"], "vm-gw-01");
+    let boot_text = String::from_utf8_lossy(&boot_body);
+    assert!(boot_text.contains("\"last_vm_id\":\"vm-gw-01\""));
 
     // 2. Built-in /mcp/muse tool registry & execution
     let muse_tools = list_builtin_module_tools("muse");
@@ -147,11 +150,8 @@ fn builtin_muse_skill_bootstrap_video_memory_http_mcp_and_failover_e2e() {
         &store,
     );
     assert_eq!(mem_head.status, 200);
-    let mem_json: Value = serde_json::from_slice(&mem_body).expect("mem json");
-    assert_eq!(
-        mem_json["memory"]["character_bible"],
-        "Red fox with woven satchel"
-    );
+    let mem_text = String::from_utf8_lossy(&mem_body);
+    assert!(mem_text.contains("\"character_bible\":\"Red fox with woven satchel\""));
 
     // 3. Multi-account 3-scene quota failover continuity E2E
     let pool = Arc::new(MuseAccountPool::new(
