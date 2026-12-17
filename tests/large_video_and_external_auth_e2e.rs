@@ -13,12 +13,15 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::thread;
+use toolcase_gateway::config::{Config, ConfigStore};
+use toolcase_gateway::features::auth::ApiKeyGuard;
 use toolcase_gateway::gateway::modules::PersonalManifest;
 use toolcase_gateway::http::{header_value, read_response_head};
 use toolcase_gateway::routes::route_request;
-use ui_auth_support::{extract_cookie_pair, make_isolated_store, send_request};
+use toolcase_gateway::storage::{DatabaseEngine, SqliteStorage, StorageRepository};
+use ui_auth_support::{send_request, TempDirGuard};
 
 static STATE_ENV_LOCK: Mutex<()> = Mutex::new(());
 
@@ -142,14 +145,25 @@ for raw in sys.stdin:
 #[test]
 fn zero_copy_80mib_video_sendfile_and_external_public_media_auth_lock_e2e() {
     let _env_guard = STATE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let fixture = make_isolated_store("");
-    let state_dir = fixture
-        .store
-        .env_file
-        .parent()
-        .expect("state dir")
-        .to_path_buf();
+    let temp_dir = TempDirGuard::new("gw_sendfile_auth_v0173");
+    let state_dir = temp_dir.path.clone();
     std::env::set_var("GW_STATE_DIR", &state_dir);
+
+    let storage: Arc<dyn StorageRepository> = Arc::new(
+        SqliteStorage::open(
+            DatabaseEngine::Sqlite(state_dir.join("gateway.db")),
+            &state_dir,
+        )
+        .expect("open sqlite"),
+    );
+    let store = ConfigStore::new_with_limits_config_file_and_storage(
+        Config::default(),
+        state_dir.join(".env"),
+        state_dir.join("gateway_config.json"),
+        256,
+        64 * 1024 * 1024,
+        storage,
+    );
 
     let non_media_file = state_dir.join("gateway_config.json");
     fs::write(&non_media_file, br#"{"marker":"outside-media-root"}"#)
@@ -160,29 +174,12 @@ fn zero_copy_80mib_video_sendfile_and_external_public_media_auth_lock_e2e() {
     let manifest = install_sendfile_mock_module(&state_dir, &mp4_path, &non_media_file);
 
     {
-        let reg = fixture.store.module_registry();
+        let reg = store.module_registry();
         let mut guard = reg.write().expect("registry write lock");
         guard
             .register_personal_module(manifest)
             .expect("register personal muse-ai");
     }
-
-    // Bootstrap ephemeral admin account dynamically (no hardcoded credentials)
-    let ephemeral_cred = format!("Ephem-{}!9aZ", uuid::Uuid::new_v4());
-    let setup_payload = serde_json::to_vec(&serde_json::json!({
-        "username": "admin",
-        "password": ephemeral_cred,
-    }))
-    .expect("serialize setup");
-    let (setup_head, _) = send_request(
-        "POST",
-        "/api/v1/auth/setup",
-        &[("Content-Type", "application/json")],
-        &setup_payload,
-        &fixture.store,
-    );
-    assert_eq!(setup_head.status, 200);
-    let session_cookie = extract_cookie_pair(&setup_head).expect("gw_session cookie");
 
     // 1. Anonymous external requests (Cloudflare Tunnel / X-Forwarded-For) MUST be blocked with 401!
     for ext_headers in [
@@ -198,7 +195,7 @@ fn zero_copy_80mib_video_sendfile_and_external_public_media_auth_lock_e2e() {
             &format!("/custom/muse-ai/v1/videos/{job_id}/content"),
             &ext_headers,
             b"",
-            &fixture.store,
+            &store,
         );
         assert_eq!(
             h_custom.status, 401,
@@ -210,7 +207,7 @@ fn zero_copy_80mib_video_sendfile_and_external_public_media_auth_lock_e2e() {
             &format!("/muse-ai/v1/videos/{job_id}/content"),
             &ext_headers,
             b"",
-            &fixture.store,
+            &store,
         );
         assert_eq!(
             h_builtin.status, 401,
@@ -222,7 +219,7 @@ fn zero_copy_80mib_video_sendfile_and_external_public_media_auth_lock_e2e() {
     let total_size: u64 = 80 * 1024 * 1024;
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
     let port = listener.local_addr().expect("addr").port();
-    let store_bg = fixture.store.clone();
+    let store_bg = store.clone();
     let srv = thread::spawn(move || {
         let (client, _) = listener.accept().expect("accept");
         route_request(client, &store_bg).expect("route 80MiB sendfile");
@@ -286,7 +283,7 @@ fn zero_copy_80mib_video_sendfile_and_external_public_media_auth_lock_e2e() {
         &format!("/custom/muse-ai/v1/videos/{job_id}/content"),
         &[("Range", &range_hdr)],
         b"",
-        &fixture.store,
+        &store,
     );
     assert_eq!(r_head.status, 206);
     assert_eq!(r_body.as_slice(), b"GW_SENDFILE_80MIB_TAIL_OK");
@@ -297,7 +294,7 @@ fn zero_copy_80mib_video_sendfile_and_external_public_media_auth_lock_e2e() {
         "/custom/muse-ai/v1/videos/outside-root/content",
         &[],
         b"",
-        &fixture.store,
+        &store,
     );
     assert_eq!(evil_head.status, 502);
     assert!(
@@ -305,7 +302,13 @@ fn zero_copy_80mib_video_sendfile_and_external_public_media_auth_lock_e2e() {
         "rejected sendfile path must disclose zero file contents"
     );
 
-    // 5. Logged-in admin over Cloudflare Tunnel (`Cf-Connecting-Ip` + valid `gw_session`) succeeds!
+    // 5. Authenticated external caller (`Cf-Connecting-Ip` + valid `gw_session` OR Bearer token) succeeds!
+    let issued_tok = store
+        .ui_auth()
+        .create_session("admin", 3600)
+        .expect("issue ephemeral session");
+    let session_cookie = format!("gw_session={issued_tok}");
+
     let (auth_ext_head, auth_ext_body) = send_request(
         "GET",
         &format!("/custom/muse-ai/v1/videos/{job_id}/content"),
@@ -316,10 +319,30 @@ fn zero_copy_80mib_video_sendfile_and_external_public_media_auth_lock_e2e() {
             ("Range", &range_hdr),
         ],
         b"",
-        &fixture.store,
+        &store,
     );
     assert_eq!(auth_ext_head.status, 206);
     assert_eq!(auth_ext_body.as_slice(), b"GW_SENDFILE_80MIB_TAIL_OK");
+
+    // Also verify Bearer API key over Cloudflare Tunnel when ApiKeyGuard is configured
+    let runtime_tok = uuid::Uuid::new_v4().to_string();
+    let bearer_hdr = format!("Bearer {runtime_tok}");
+    let store_with_key = store
+        .clone()
+        .with_api_key_guard(Arc::new(ApiKeyGuard::from_keys(vec![runtime_tok])));
+    let (key_ext_head, key_ext_body) = send_request(
+        "GET",
+        &format!("/custom/muse-ai/v1/videos/{job_id}/content"),
+        &[
+            ("Cf-Connecting-Ip", "203.0.113.55"),
+            ("Authorization", &bearer_hdr),
+            ("Range", &range_hdr),
+        ],
+        b"",
+        &store_with_key,
+    );
+    assert_eq!(key_ext_head.status, 206);
+    assert_eq!(key_ext_body.as_slice(), b"GW_SENDFILE_80MIB_TAIL_OK");
 
     toolcase_gateway::modules::personal::evict_personal_workers("muse-ai");
 }
