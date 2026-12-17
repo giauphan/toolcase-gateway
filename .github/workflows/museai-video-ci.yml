@@ -62,7 +62,7 @@ jobs:
             muse-strict-${{ runner.os }}-
             cargo-${{ runner.os }}-
 
-      - name: Enforce unsafe_code forbid, <800-line Muse ceiling, 10s WS heartbeat & smoke syntax
+      - name: Enforce unsafe_code forbid, <800-line Muse ceiling, 10s WS heartbeat, Rustls CryptoProvider & smoke syntax
         run: |
           python3 -m py_compile scripts/verify_muse_multithread_smoke.py
           python3 - <<'PY'
@@ -74,6 +74,8 @@ jobs:
           transport = pathlib.Path("src/modules/builtins/museai/transport.rs").read_text(encoding="utf-8")
           assert "pub const DEFAULT_MUSE_WS_HEARTBEAT_SECS: u64 = 10;" in transport, \
               "DEFAULT_MUSE_WS_HEARTBEAT_SECS must be 10s"
+          assert "pub fn ensure_rustls_crypto_provider()" in transport, \
+              "transport.rs must install default Rustls ring CryptoProvider"
 
           smoke = pathlib.Path("scripts/verify_muse_multithread_smoke.py").read_text(encoding="utf-8")
           assert "if not is_video:" in smoke, "Live video smoke payload must not attach 1x1 PNG"
@@ -89,7 +91,7 @@ jobs:
           if over:
               print("ERROR: Muse files exceeding <800-line Clean Architecture ceiling:", over)
               sys.exit(1)
-          print("Muse AI Clean Architecture, 10s WS heartbeat & smoke verifier checks OK")
+          print("Muse AI Clean Architecture, 10s WS heartbeat, Rustls CryptoProvider & smoke verifier checks OK")
           PY
 
       - name: Check rustfmt

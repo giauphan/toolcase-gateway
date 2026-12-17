@@ -16,6 +16,16 @@ const MAX_MUSE_ASSEMBLED_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
 pub const MUSE_WS_OPERATION_DEADLINE_SECS: u64 = 360;
 pub const DEFAULT_MUSE_WS_HEARTBEAT_SECS: u64 = 10;
 
+/// Ensures a process-wide default `rustls` `CryptoProvider` (`ring`) is installed before any TLS
+/// handshake when transitive dependencies co-enable `aws-lc-rs` alongside `ring`.
+#[allow(deprecated)]
+pub fn ensure_rustls_crypto_provider() {
+    static INIT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    INIT.get_or_init(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
+
 fn ws_heartbeat_interval() -> Duration {
     let secs = std::env::var("GW_MUSEAI_WS_HEARTBEAT_SECS")
         .ok()
@@ -93,6 +103,7 @@ pub fn validate_proxy_url(raw_proxy: &str) -> io::Result<()> {
 
 /// Returns a pooled `ureq::Agent` configured to bypass ambient HTTP/HTTPS proxies for loopback hosts.
 pub fn ureq_agent_for(url: &str) -> ureq::Agent {
+    ensure_rustls_crypto_provider();
     let opts = crate::runtime::http_pool::HttpAgentOptions {
         bypass_proxy: is_loopback_url(url),
         ..Default::default()
@@ -119,6 +130,7 @@ pub fn ureq_agent_for_proxy_with_timeout(
     proxy_url: Option<&str>,
     timeout: Duration,
 ) -> io::Result<ureq::Agent> {
+    ensure_rustls_crypto_provider();
     let opts = crate::runtime::http_pool::HttpAgentOptions {
         bypass_proxy: is_loopback_url(url),
         proxy_url,
@@ -274,6 +286,7 @@ impl MuseWebSocket {
         cookie: &str,
         proxy_url: Option<&str>,
     ) -> io::Result<Self> {
+        ensure_rustls_crypto_provider();
         let has_cookie = !cookie.trim().is_empty();
         let request = build_ws_request(url, origin, cookie)?;
         let active_proxy = if is_loopback_url(url) {
@@ -677,11 +690,37 @@ pub fn send_museai_request(
 
 #[cfg(test)]
 mod tests {
-    use super::{build_ws_request, DEFAULT_MUSE_WS_HEARTBEAT_SECS};
+    use super::{
+        build_ws_request, ensure_rustls_crypto_provider, MuseWebSocket,
+        DEFAULT_MUSE_WS_HEARTBEAT_SECS,
+    };
+    use std::net::TcpListener;
 
     #[test]
     fn default_ws_heartbeat_is_10_seconds_for_carrier_nat_safety() {
         assert_eq!(DEFAULT_MUSE_WS_HEARTBEAT_SECS, 10);
+    }
+
+    #[test]
+    fn wss_tls_handshake_installs_rustls_crypto_provider_without_panicking() {
+        ensure_rustls_crypto_provider();
+        assert!(rustls::crypto::CryptoProvider::get_default().is_some());
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let acceptor = std::thread::spawn(move || {
+            let _ = listener.accept();
+        });
+        let res = MuseWebSocket::connect(
+            &format!("wss://localhost:{}/v1/noise", addr.port()),
+            "https://muse.ai",
+            "",
+        );
+        assert!(
+            res.is_err(),
+            "closed non-TLS peer returns Err without rustls panic"
+        );
+        let _ = acceptor.join();
     }
 
     #[test]
