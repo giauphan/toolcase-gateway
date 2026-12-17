@@ -617,8 +617,9 @@ def _build_live_job_payload(
         ),
         FIELD_ASPECT_RATIO: "16:9" if is_video else "1:1",
         "submission_key": sub_key,
-        "images": [f"data:image/png;base64,{TINY_PNG_B64}"],
     }
+    if not is_video:
+        payload["images"] = [f"data:image/png;base64,{TINY_PNG_B64}"]
     if is_video:
         payload["duration"] = 5
     if webhook_url and webhook_secret:
