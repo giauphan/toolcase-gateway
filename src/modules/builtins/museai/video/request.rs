@@ -29,6 +29,13 @@ pub struct ValidatedVideoRequest {
     pub negative_prompt: Option<String>,
     pub multi_scene: Option<super::scenes::MultiScenePlan>,
     pub webhook: Option<WebhookConfig>,
+    pub memory_key: Option<String>,
+    pub use_memory: bool,
+    pub explicit_memory_requested: bool,
+    pub character_bible: Option<String>,
+    pub style_grade: Option<String>,
+    pub camera_lens_anchor: Option<String>,
+    pub voice_profile: Option<String>,
     pub request_json: Vec<u8>,
     pub now: u64,
 }
@@ -83,6 +90,14 @@ fn load_parent_job(
 fn extract_submission_key(body: &serde_json::Value) -> Option<String> {
     body.get("idempotency_key")
         .or_else(|| body.get("submission_key"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn extract_optional_field(body: &serde_json::Value, key: &str) -> Option<String> {
+    body.get(key)
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -189,7 +204,7 @@ fn resolve_attachment_urls(
     urls
 }
 
-fn build_full_prompt(
+pub(crate) fn build_full_prompt(
     prompt: &str,
     upstream_model: &str,
     aspect_ratio: &str,
@@ -427,6 +442,51 @@ pub fn parse_and_validate_video_request(request_body: &[u8]) -> io::Result<Valid
     let negative_prompt = super::url::extract_negative_prompt(&body)?;
     let webhook = extract_webhook_config(&body)?;
 
+    let use_memory = body
+        .get("use_memory")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let raw_memory_key = body
+        .get("memory_key")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(raw_mk) = raw_memory_key {
+        if crate::providers::museai::memory::sanitize_memory_key(raw_mk).is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid 'memory_key': must be 1..=128 ASCII identifier characters",
+            ));
+        }
+    }
+    let character_bible = extract_optional_field(&body, "character_bible");
+    let style_grade = extract_optional_field(&body, "style_grade");
+    let camera_lens_anchor = extract_optional_field(&body, "camera_lens_anchor");
+    let voice_profile = extract_optional_field(&body, "voice_profile");
+    let explicit_memory_requested = raw_memory_key.is_some()
+        || character_bible.is_some()
+        || style_grade.is_some()
+        || camera_lens_anchor.is_some()
+        || voice_profile.is_some();
+
+    let thread_hint = existing_job
+        .as_ref()
+        .and_then(|p| p.thread_id.as_deref())
+        .or_else(|| {
+            body.get("reply_thread_id")
+                .or_else(|| body.get("thread_id"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    let memory_key = use_memory.then(|| {
+        crate::providers::museai::memory::derive_video_memory_key(
+            raw_memory_key,
+            thread_hint,
+            &prompt,
+        )
+    });
+
     let multi_scene = if existing_job.is_none() {
         super::scenes::parse_multi_scene_plan(&body, &prompt, duration, &attachments)?
     } else {
@@ -480,6 +540,13 @@ pub fn parse_and_validate_video_request(request_body: &[u8]) -> io::Result<Valid
         negative_prompt,
         multi_scene,
         webhook,
+        memory_key,
+        use_memory,
+        explicit_memory_requested,
+        character_bible,
+        style_grade,
+        camera_lens_anchor,
+        voice_profile,
         request_json,
         now,
     })

@@ -6,10 +6,13 @@ pub mod handlers;
 pub mod image;
 pub mod lifecycle;
 pub mod media;
+pub mod memory;
 pub mod noise;
 pub mod protocol;
 pub mod queue;
 pub mod session;
+pub mod skill_memory_http;
+pub mod skills;
 pub mod threads;
 pub mod transport;
 pub mod video;
@@ -43,7 +46,18 @@ pub use lifecycle::{
     recover_stale_submitting_job, reserve_video_job, save_video_job, update_video_job,
     update_video_job_with_error, VideoJobRecord, VideoRevision, STALE_SUBMITTING_SECS,
 };
+pub use memory::{
+    build_monotonic_prop_snapshot, compile_scene_prompt_with_memory, delete_video_memory,
+    derive_video_memory_key, infer_bible_and_style_from_prompt, list_video_memories,
+    memory_table_name, recall_video_memory, record_thread_last_leased_account, sanitize_memory_key,
+    save_video_memory, take_thread_last_leased_account, VideoMemoryRecord,
+};
 pub use session::{bootstrap_museai_config, build_museai_ws_url};
+pub use skills::{
+    builtin_video_skills, ensure_account_skills_bootstrapped, list_bootstrapped_accounts,
+    list_video_skills, skills_health_summary, upsert_custom_skill, AccountSkillStatus, VideoSkill,
+    BUILTIN_SKILL_PACK_VERSION,
+};
 pub use threads::spawn_muse_thread;
 pub use threads::{
     cleanup_cycle_once, cleanup_cycle_with_config, cleanup_cycle_with_ttl,
