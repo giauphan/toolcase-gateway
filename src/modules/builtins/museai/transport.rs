@@ -14,7 +14,7 @@ const MAX_MUSE_WS_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const MAX_MUSE_ASSEMBLED_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
 
 pub const MUSE_WS_OPERATION_DEADLINE_SECS: u64 = 360;
-pub const DEFAULT_MUSE_WS_HEARTBEAT_SECS: u64 = 25;
+pub const DEFAULT_MUSE_WS_HEARTBEAT_SECS: u64 = 10;
 
 fn ws_heartbeat_interval() -> Duration {
     let secs = std::env::var("GW_MUSEAI_WS_HEARTBEAT_SECS")
@@ -677,7 +677,12 @@ pub fn send_museai_request(
 
 #[cfg(test)]
 mod tests {
-    use super::build_ws_request;
+    use super::{build_ws_request, DEFAULT_MUSE_WS_HEARTBEAT_SECS};
+
+    #[test]
+    fn default_ws_heartbeat_is_10_seconds_for_carrier_nat_safety() {
+        assert_eq!(DEFAULT_MUSE_WS_HEARTBEAT_SECS, 10);
+    }
 
     #[test]
     fn ws_request_omits_muse_cookie_on_metaaivm_hosts_but_keeps_loopback_mock_cookie() {

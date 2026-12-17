@@ -1,0 +1,142 @@
+name: Muse AI Video Strict CI
+
+on:
+  push:
+    branches:
+      - main
+      - "feat/**"
+      - "fix/**"
+      - "feat*"
+      - "fix*"
+    paths:
+      - "src/modules/builtins/museai/**"
+      - "src/video_template/**"
+      - "tests/muse/**"
+      - "tests/video_template/**"
+      - "tests/muse_video_pipeline_e2e.rs"
+      - "scripts/verify_muse_multithread_smoke.py"
+      - ".github/workflows/museai-video-ci.yml"
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "src/modules/builtins/museai/**"
+      - "src/video_template/**"
+      - "tests/muse/**"
+      - "tests/video_template/**"
+      - "tests/muse_video_pipeline_e2e.rs"
+      - "scripts/verify_muse_multithread_smoke.py"
+      - ".github/workflows/museai-video-ci.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  muse_lint_and_architecture:
+    name: "Muse AI (Strict Lint, <=800L Clean Arch & 10s WS Heartbeat)"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust stable toolchain
+        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+
+      - name: Cache Cargo artifacts
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: muse-strict-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            muse-strict-${{ runner.os }}-
+            cargo-${{ runner.os }}-
+
+      - name: Enforce unsafe_code forbid, <800-line Muse ceiling, 10s WS heartbeat & smoke syntax
+        run: |
+          python3 -m py_compile scripts/verify_muse_multithread_smoke.py
+          python3 - <<'PY'
+          import pathlib, sys
+
+          cargo_toml = pathlib.Path("Cargo.toml").read_text(encoding="utf-8")
+          assert 'unsafe_code = "forbid"' in cargo_toml, "Cargo.toml must enforce unsafe_code = 'forbid'"
+
+          transport = pathlib.Path("src/modules/builtins/museai/transport.rs").read_text(encoding="utf-8")
+          assert "pub const DEFAULT_MUSE_WS_HEARTBEAT_SECS: u64 = 10;" in transport, \
+              "DEFAULT_MUSE_WS_HEARTBEAT_SECS must be 10s"
+
+          smoke = pathlib.Path("scripts/verify_muse_multithread_smoke.py").read_text(encoding="utf-8")
+          assert "if not is_video:" in smoke, "Live video smoke payload must not attach 1x1 PNG"
+
+          over = []
+          for root in ("src/modules/builtins/museai", "tests/muse_video_pipeline_e2e.rs"):
+              p = pathlib.Path(root)
+              files = [p] if p.is_file() else sorted(p.rglob("*.rs"))
+              for f in files:
+                  lines = len(f.read_text(encoding="utf-8").splitlines())
+                  if lines >= 800:
+                      over.append((str(f), lines))
+          if over:
+              print("ERROR: Muse files exceeding <800-line Clean Architecture ceiling:", over)
+              sys.exit(1)
+          print("Muse AI Clean Architecture, 10s WS heartbeat & smoke verifier checks OK")
+          PY
+
+      - name: Check rustfmt
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy strict (-D warnings)
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+  muse_video_pipeline_e2e_and_smoke:
+    name: "Muse AI (Noise XX, Multi-Scene FFmpeg Video E2E & Multi-Thread Smoke)"
+    runs-on: ubuntu-latest
+    needs: muse_lint_and_architecture
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust stable toolchain
+        run: rustup toolchain install stable --profile minimal
+
+      - name: Install FFmpeg & FFprobe
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
+          ffmpeg -version | head -n 1
+          ffprobe -version | head -n 1
+
+      - name: Cache Cargo artifacts
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: muse-strict-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            muse-strict-${{ runner.os }}-
+            cargo-${{ runner.os }}-
+
+      - name: Run Noise XX + 6-scene FFmpeg video pipeline E2E suite
+        run: cargo test --locked --test muse_video_pipeline_e2e -- --nocapture
+
+      - name: Run Muse & multi-scene video_template integration suites
+        run: |
+          cargo test --locked --lib modules::builtins::museai::
+          cargo test --locked --test video_template
+          cargo test --locked --test muse
+
+      - name: Run 6-phase multi-threaded smoke self-test (Range 206, HEAD, singleflight JPEG & HMAC webhooks)
+        run: python3 scripts/verify_muse_multithread_smoke.py --selftest
