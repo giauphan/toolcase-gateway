@@ -2,6 +2,7 @@
 
 pub mod api_key;
 mod credentials;
+pub mod external_guard;
 pub mod handlers;
 mod http_helpers;
 pub mod middleware;

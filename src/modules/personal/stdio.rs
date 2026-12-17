@@ -1,6 +1,10 @@
 //! Stdio-stream process communication, request forwarding, and response decoding.
 
 use super::cmd::{build_command, build_fallback_interpreter_command};
+use super::sendfile::{
+    extract_declared_content_length, extract_sendfile_directive, prepare_stdio_request_headers,
+    stream_sendfile_to_client, validate_allowed_sendfile_path,
+};
 use super::write_personal_error;
 use crate::gateway::modules::PersonalManifest;
 use crate::http::Request;
@@ -299,18 +303,7 @@ fn resolve_response_content_length(
     is_head: bool,
 ) -> u64 {
     if is_head && body_len == 0 {
-        if let Some(declared) = resp_val
-            .get("headers")
-            .and_then(|h| h.as_object())
-            .and_then(|h| {
-                h.iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
-                    .and_then(|(_, v)| {
-                        v.as_u64()
-                            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
-                    })
-            })
-        {
+        if let Some(declared) = extract_declared_content_length(resp_val) {
             return declared;
         }
     }
@@ -332,10 +325,11 @@ pub(crate) fn dispatch_stdio(
     let is_binary_req = std::str::from_utf8(&request.body).is_err()
         || crate::http::header_value(&request.headers, "content-type")
             .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("multipart/"));
+    let safe_headers = prepare_stdio_request_headers(&request.headers);
     let mut payload = serde_json::json!({
         "method": request.method,
         "path": full_subpath,
-        "headers": request.headers,
+        "headers": safe_headers,
         "body": String::from_utf8_lossy(&request.body),
     });
     if is_binary_req && !request.body.is_empty() {
@@ -367,11 +361,6 @@ pub(crate) fn dispatch_stdio(
         .filter(|s| (100..=599).contains(s))
         .unwrap_or(200) as u16;
 
-    let body_bytes = match decode_stdio_response_body(&resp_val) {
-        Ok(bytes) => bytes,
-        Err(msg) => return write_personal_error(client, 502, &msg),
-    };
-
     let content_type = resp_val
         .get("headers")
         .and_then(|h| h.as_object())
@@ -386,6 +375,31 @@ pub(crate) fn dispatch_stdio(
     let reason = status_reason_phrase(status);
     let extra_headers = build_forwarded_extra_headers(&resp_val);
     let is_head = request.method.eq_ignore_ascii_case("head");
+
+    if !is_head && matches!(status, 200 | 206) {
+        if let Some((raw_sf_path, sf_range)) = extract_sendfile_directive(&resp_val) {
+            let valid_path = match validate_allowed_sendfile_path(&raw_sf_path, manifest) {
+                Ok(p) => p,
+                Err(msg) => return write_personal_error(client, 502, &msg),
+            };
+            let declared_cl = extract_declared_content_length(&resp_val);
+            return stream_sendfile_to_client(
+                client,
+                status,
+                reason,
+                content_type,
+                &extra_headers,
+                declared_cl,
+                &valid_path,
+                sf_range,
+            );
+        }
+    }
+
+    let body_bytes = match decode_stdio_response_body(&resp_val) {
+        Ok(bytes) => bytes,
+        Err(msg) => return write_personal_error(client, 502, &msg),
+    };
     let content_len = resolve_response_content_length(&resp_val, body_bytes.len(), is_head);
 
     let header = format!(

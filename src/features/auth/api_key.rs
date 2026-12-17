@@ -306,7 +306,8 @@ fn extract_api_key_candidate(headers: &[(String, String)]) -> Option<&str> {
     header_value(headers, "x-api-key").map(str::trim)
 }
 
-/// Enforces global `GW_API_KEY` / `GW_API_KEYS` and least-privilege per-module `GW_MCP_MODULE_KEYS` / `GW_MCP_KEY_<MOD>`.
+/// Enforces global `GW_API_KEY` / `GW_API_KEYS`, least-privilege per-module `GW_MCP_MODULE_KEYS`,
+/// and external/reverse-proxied authentication on media & personal-module routes.
 pub fn enforce_api_key(
     client: &mut TcpStream,
     request: &Request,
@@ -338,15 +339,19 @@ pub fn enforce_api_key(
         }
     }
 
-    let requires_global = guard.is_enabled()
-        && (is_protected_api_route(clean_path)
-            || is_personal_module_api_route(request, store, clean_path));
+    let is_personal_api = is_personal_module_api_route(request, store, clean_path);
+    let requires_global =
+        guard.is_enabled() && (is_protected_api_route(clean_path) || is_personal_api);
     let requires_scoped = matches!(
         mcp_target,
         Some(Some(ref target_id)) if guard.has_scoped_key_for_module(target_id)
     );
+    let requires_external_lock = store.snapshot().ui_auth_enabled
+        && !super::external_guard::external_public_media_allowed()
+        && (super::external_guard::is_external_locked_route(clean_path) || is_personal_api)
+        && super::external_guard::is_external_client_request(client, &request.headers);
 
-    if !requires_global && !requires_scoped && path_token.is_none() {
+    if !requires_global && !requires_scoped && !requires_external_lock && path_token.is_none() {
         return Ok(None);
     }
 

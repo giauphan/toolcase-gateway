@@ -10,10 +10,13 @@ on:
       - "fix*"
     paths:
       - "src/modules/builtins/museai/**"
+      - "src/modules/personal/**"
+      - "src/features/auth/**"
       - "src/video_template/**"
       - "tests/muse/**"
       - "tests/video_template/**"
       - "tests/muse_video_pipeline_e2e.rs"
+      - "tests/large_video_and_external_auth_e2e.rs"
       - "scripts/verify_muse_multithread_smoke.py"
       - ".github/workflows/museai-video-ci.yml"
   pull_request:
@@ -21,10 +24,13 @@ on:
       - main
     paths:
       - "src/modules/builtins/museai/**"
+      - "src/modules/personal/**"
+      - "src/features/auth/**"
       - "src/video_template/**"
       - "tests/muse/**"
       - "tests/video_template/**"
       - "tests/muse_video_pipeline_e2e.rs"
+      - "tests/large_video_and_external_auth_e2e.rs"
       - "scripts/verify_muse_multithread_smoke.py"
       - ".github/workflows/museai-video-ci.yml"
   workflow_dispatch:
@@ -81,7 +87,13 @@ jobs:
           assert "if not is_video:" in smoke, "Live video smoke payload must not attach 1x1 PNG"
 
           over = []
-          for root in ("src/modules/builtins/museai", "tests/muse_video_pipeline_e2e.rs"):
+          for root in (
+              "src/modules/builtins/museai",
+              "src/modules/personal",
+              "src/features/auth",
+              "tests/muse_video_pipeline_e2e.rs",
+              "tests/large_video_and_external_auth_e2e.rs",
+          ):
               p = pathlib.Path(root)
               files = [p] if p.is_file() else sorted(p.rglob("*.rs"))
               for f in files:
@@ -89,7 +101,7 @@ jobs:
                   if lines >= 800:
                       over.append((str(f), lines))
           if over:
-              print("ERROR: Muse files exceeding <800-line Clean Architecture ceiling:", over)
+              print("ERROR: Muse/Auth files exceeding <800-line Clean Architecture ceiling:", over)
               sys.exit(1)
           print("Muse AI Clean Architecture, 10s WS heartbeat, Rustls CryptoProvider & smoke verifier checks OK")
           PY
@@ -131,8 +143,10 @@ jobs:
             muse-strict-${{ runner.os }}-
             cargo-${{ runner.os }}-
 
-      - name: Run Noise XX + 6-scene FFmpeg video pipeline E2E suite
-        run: cargo test --locked --test muse_video_pipeline_e2e -- --nocapture
+      - name: Run Noise XX + 6-scene FFmpeg video pipeline & 80MiB Sendfile/Auth E2E suites
+        run: |
+          cargo test --locked --test muse_video_pipeline_e2e -- --nocapture
+          cargo test --locked --test large_video_and_external_auth_e2e -- --nocapture
 
       - name: Run Muse & multi-scene video_template integration suites
         run: |
