@@ -103,7 +103,6 @@ fn shared_design_tokens_and_favicon_support_get_head_and_fail_closed_unknown_pat
     let fixture = make_fixture("DesignSystemPass123!");
     let store = &fixture.store;
 
-    // GET /gateway-ui/tokens.css
     let (tok_head, tok_body) = send_req("GET", "/gateway-ui/tokens.css", &[], b"", store);
     assert_eq!(tok_head.status, 200);
     assert!(header_value(&tok_head.headers, "content-type")
@@ -146,12 +145,10 @@ fn shared_design_tokens_and_favicon_support_get_head_and_fail_closed_unknown_pat
         }
     }
 
-    // HEAD /gateway-ui/tokens.css returns 200 with empty body
     let (tok_h, tok_h_body) = send_req("HEAD", "/gateway-ui/tokens.css", &[], b"", store);
     assert_eq!(tok_h.status, 200);
     assert!(tok_h_body.is_empty());
 
-    // GET & HEAD /gateway-ui/favicon.svg
     let (fav_head, fav_body) = send_req("GET", "/gateway-ui/favicon.svg", &[], b"", store);
     assert_eq!(fav_head.status, 200);
     assert!(header_value(&fav_head.headers, "content-type")
@@ -163,7 +160,6 @@ fn shared_design_tokens_and_favicon_support_get_head_and_fail_closed_unknown_pat
     assert_eq!(fav_h.status, 200);
     assert!(fav_h_body.is_empty());
 
-    // Unknown and traversal asset paths fail closed with 404
     for invalid in [
         "/gateway-ui/does-not-exist.css",
         "/gateway-ui/../Cargo.toml",
@@ -182,7 +178,6 @@ fn login_and_logout_pages_include_unified_shell_theme_toggle_and_security_header
     let fixture = make_fixture("ShellCheckPass123!");
     let store = &fixture.store;
 
-    // 1. /login shell & headers
     let (login_head, login_body) = send_req("GET", "/login", &[], b"", store);
     assert_eq!(login_head.status, 200);
     assert_eq!(
@@ -201,7 +196,6 @@ fn login_and_logout_pages_include_unified_shell_theme_toggle_and_security_header
         assert!(login_html.contains(needle), "/login missing {needle}");
     }
 
-    // 2. Authenticate and inspect GET /logout confirmation page
     let (auth_head, _) = send_req(
         "POST",
         "/api/v1/auth/login",
@@ -270,7 +264,6 @@ fn unified_settings_hub_command_palette_and_muse_accounts_shell_contracts() {
         .expect("gw_session cookie")
         .to_string();
 
-    // 1. /dashboard includes single-sidebar Settings Hub, horizontal topbar switcher, sub-tabs, command palette, sticky save bars & password toggles
     let (dash_head, dash_body) = send_req("GET", "/dashboard", &[("Cookie", &cookie)], b"", store);
     assert_eq!(dash_head.status, 200);
     let dash_html = String::from_utf8_lossy(&dash_body);
@@ -301,7 +294,6 @@ fn unified_settings_hub_command_palette_and_muse_accounts_shell_contracts() {
         );
     }
 
-    // 1b. /gateway-ui/dashboard.css & /gateway-ui/dashboard.js enforce single-sidebar layout & pinned-direct deduplication
     let (css_head, css_body) = send_req(
         "GET",
         "/gateway-ui/dashboard.css",
@@ -336,6 +328,10 @@ fn unified_settings_hub_command_palette_and_muse_accounts_shell_contracts() {
         "studio.css .wrap/.wrap-narrow must expand full fluid width without artificial max-width cap"
     );
     assert!(studio_css.contains("max-width: none;"));
+    assert!(
+        studio_css.contains("repeat(auto-fit, minmax(180px, 1fr))"),
+        "studio.css .kpis must auto-fit 5 Muse pool KPI cards without inline styles"
+    );
 
     let (js_head, js_body) = send_req(
         "GET",
@@ -350,7 +346,7 @@ fn unified_settings_hub_command_palette_and_muse_accounts_shell_contracts() {
         assert!(dash_js.contains(needle), "dashboard.js missing {needle}");
     }
 
-    // 2. /muse-accounts uses unified topbar shell, auth.js, theme-toggle, KPIs, and password toggles
+    // 2. /muse-accounts & /gateway-ui/muse-accounts.js enforce v0.19.0 7d Video Quota UI contracts
     let (ma_head, ma_body) = send_req("GET", "/muse-accounts", &[("Cookie", &cookie)], b"", store);
     assert_eq!(ma_head.status, 200);
     let ma_html = String::from_utf8_lossy(&ma_body);
@@ -364,15 +360,42 @@ fn unified_settings_hub_command_palette_and_muse_accounts_shell_contracts() {
         "id=\"theme-toggle\"",
         "id=\"ui-logout-btn\"",
         "class=\"kpis\"",
+        "id=\"kpi-video-ready\"",
+        "id=\"btn-reset-video\"",
+        "7d Video Quota",
         "pw-toggle-btn",
     ] {
         assert!(
             ma_html.contains(needle),
-            "/muse-accounts missing unified shell element: {needle}"
+            "/muse-accounts missing unified shell/quota element: {needle}"
         );
     }
 
-    // 3. /modules/omniroute/config includes live field filter, sticky save footer, and Settings Hub navigation
+    let (ma_js_head, ma_js_body) = send_req(
+        "GET",
+        "/gateway-ui/muse-accounts.js",
+        &[("Cookie", &cookie)],
+        b"",
+        store,
+    );
+    assert_eq!(ma_js_head.status, 200);
+    let ma_js = String::from_utf8_lossy(&ma_js_body);
+    for needle in [
+        "kpi-video-ready",
+        "btn-reset-video",
+        "scope: \"video\"",
+        "clips_7d",
+        "seconds_7d",
+        "video_region_blocked",
+        "on_video_cooldown",
+        "Active (Chat/Img)",
+    ] {
+        assert!(
+            ma_js.contains(needle),
+            "muse-accounts.js missing 7d video quota client contract: {needle}"
+        );
+    }
+
     let (mc_head, mc_body) = send_req(
         "GET",
         "/modules/omniroute/config",
@@ -399,13 +422,11 @@ fn setup_and_unverified_password_change_enforce_typed_errors_and_commit_time_abs
     let cfg = store.snapshot();
     let auth = store.ui_auth();
 
-    // Short password returns typed Validation error (HTTP 400 on endpoint)
     assert!(matches!(
         auth.setup_initial_admin_checked(&cfg, "admin", "short"),
         Err(SetupAdminError::Validation(_))
     ));
 
-    // Initial setup succeeds once, then rejects repeats with AlreadyConfigured (HTTP 403)
     assert_eq!(
         auth.setup_initial_admin_checked(&cfg, "alice", "ValidInitial123!")
             .expect("initial setup"),
@@ -416,8 +437,6 @@ fn setup_and_unverified_password_change_enforce_typed_errors_and_commit_time_abs
         Err(SetupAdminError::AlreadyConfigured)
     );
 
-    // Concurrent absent-credential password change (`expected_version = None`) must fail closed
-    // with StaleCredentials once initial setup has committed credentials.
     assert_eq!(
         auth.save_credentials_and_rotate_sessions_checked(
             &cfg,

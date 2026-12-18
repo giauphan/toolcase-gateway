@@ -1,22 +1,31 @@
 //! Integration & E2E verification for toolcase-gateway v0.19.0 + muse-ai v0.4.0 sync:
 //! 1. Capability-scoped 7-day rolling video limit + country/region blocks keeping Chat/Image active.
 //! 2. Durable SQLite 7-day video clip ledger (`mod_muse_ai__video_clip_ledger`) + lowest-`clips_7d` routing.
-//! 3. Dashboard `/api/v1/dashboard/muse/accounts` telemetry, scoped cooldown reset, and `/muse-accounts` UI.
-//! 4. Muse Video 2 single-clip `11..=30s` planning & verbatim Dec 2026 limit classification.
+//! 3. Dashboard `/api/v1/dashboard/muse/accounts` & `/api/v1/dashboard/overview` telemetry + 4-scope reset.
+//! 4. Muse Video 2 single-clip `11..=30s` planning, Post-Probe I2V Auto-Continuation (`video2_fallback.rs`),
+//!    30-account (`> 16` legacy cap) failover + HTTP `412` global cooldown, and `> 45 MiB` H.264 `+faststart` normalization.
 
-use std::fs;
-use std::io::{Read, Write};
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::Path;
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use toolcase_gateway::config::{Config, ConfigStore};
 use toolcase_gateway::museai::accounts::{
     CooldownResetScope, MuseAccount, MuseAccountPool, MuseVideoLedger, PoolCapability,
-    ROLLING_VIDEO_WINDOW_SECS,
+    DEFAULT_7D_FALLBACK_COOLDOWN_SECS, MIN_7D_ROLLING_COOLDOWN_SECS, ROLLING_VIDEO_WINDOW_SECS,
 };
 use toolcase_gateway::museai::chat::{
     classify_muse_limit_text, is_muse_video_region_unsupported_text, ArtifactWait, MuseLimitKind,
 };
-use toolcase_gateway::museai::video::{build_video_prompt, parse_multi_scene_plan};
+use toolcase_gateway::museai::video::{
+    build_video_prompt, create_video_with_completion, ensure_video_aspect_ratio,
+    parse_multi_scene_plan, probe_video_duration_secs, video_media_path,
+    TELEGRAM_SAFE_VIDEO_MAX_BYTES,
+};
 use toolcase_gateway::routes::route_request;
 use toolcase_gateway::storage::{DatabaseEngine, SqliteStorage, StorageRepository};
 
@@ -74,6 +83,85 @@ fn sample_account(id: &str, label: &str) -> MuseAccount {
     }
 }
 
+fn write_synthetic_mp4(dest: &Path, color: &str, duration_secs: &str) {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).expect("mkdir parent");
+    }
+    let v_src = format!("color=c={color}:s=720x1280:d={duration_secs}:r=24");
+    let a_src = format!("sine=frequency=440:duration={duration_secs}");
+    let status = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            &v_src,
+            "-f",
+            "lavfi",
+            "-i",
+            &a_src,
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
+        ])
+        .arg(dest)
+        .status()
+        .expect("spawn ffmpeg");
+    assert!(status.success(), "ffmpeg synthetic mp4 must succeed");
+}
+
+fn append_iso_bmff_free_box(mp4_path: &Path, box_size_bytes: u32) {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(mp4_path)
+        .expect("open mp4");
+    let orig_len = file.seek(SeekFrom::End(0)).expect("seek end");
+    file.write_all(&box_size_bytes.to_be_bytes())
+        .expect("write box size");
+    file.write_all(b"free").expect("write free fourcc");
+    file.set_len(orig_len + u64::from(box_size_bytes))
+        .expect("extend free box");
+    file.flush().expect("flush");
+}
+
+fn top_level_mp4_atoms(mp4_path: &Path) -> Vec<String> {
+    let mut file = fs::File::open(mp4_path).expect("open mp4");
+    let total_len = file.metadata().expect("metadata").len();
+    let mut pos = 0_u64;
+    let mut atoms = Vec::new();
+    while pos + 8 <= total_len {
+        file.seek(SeekFrom::Start(pos)).expect("seek");
+        let mut hdr = [0_u8; 8];
+        file.read_exact(&mut hdr).expect("read hdr");
+        let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+        let fourcc = String::from_utf8_lossy(&hdr[4..8]).to_string();
+        let box_len = if size32 == 1 {
+            let mut ext = [0_u8; 8];
+            file.read_exact(&mut ext).expect("read ext");
+            u64::from_be_bytes(ext)
+        } else if size32 == 0 {
+            total_len - pos
+        } else {
+            u64::from(size32)
+        };
+        atoms.push(fourcc);
+        if box_len < 8 {
+            break;
+        }
+        pos = pos.saturating_add(box_len);
+    }
+    atoms
+}
+
 #[test]
 fn capability_scoped_7d_ledger_persists_across_reopen_and_routes_lowest_clips_7d() {
     let tmp = std::env::temp_dir().join(format!("tg_v0190_ledger_{}", uuid::Uuid::new_v4()));
@@ -111,7 +199,7 @@ fn capability_scoped_7d_ledger_persists_across_reopen_and_routes_lowest_clips_7d
         "acc-a",
         "Your video limit for the last 7 days has been reached. Please try again later.",
     );
-    assert!((6 * 3600..=ROLLING_VIDEO_WINDOW_SECS).contains(&cd_secs));
+    assert!((MIN_7D_ROLLING_COOLDOWN_SECS..=ROLLING_VIDEO_WINDOW_SECS).contains(&cd_secs));
     pool.mark_video_region_blocked(
         "acc-b",
         "video generation is not available for the country/region this account is in",
@@ -160,7 +248,7 @@ fn capability_scoped_7d_ledger_persists_across_reopen_and_routes_lowest_clips_7d
 }
 
 #[test]
-fn dashboard_muse_accounts_exposes_7d_video_telemetry_and_scoped_cooldown_reset() {
+fn dashboard_muse_accounts_and_overview_expose_7d_video_telemetry_and_all_reset_scopes() {
     let tmp = std::env::temp_dir().join(format!("tg_v0190_dash_{}", uuid::Uuid::new_v4()));
     fs::create_dir_all(&tmp).expect("mkdir");
     let db_path = tmp.join("gateway.db");
@@ -180,7 +268,8 @@ fn dashboard_muse_accounts_exposes_7d_video_telemetry_and_scoped_cooldown_reset(
     let upsert = serde_json::json!({
         "accounts": [
             sample_account("acc-1", "Muse US-1"),
-            sample_account("acc-2", "MuseVN-Region")
+            sample_account("acc-2", "MuseVN-Region"),
+            sample_account("acc-3", "Muse HTTP-412")
         ]
     });
     let (st_add, _) = send_http(
@@ -202,15 +291,29 @@ fn dashboard_muse_accounts_exposes_7d_video_telemetry_and_scoped_cooldown_reset(
         "acc-2",
         "video generation is not available for the country/region this account is in",
     );
+    store
+        .muse_pool()
+        .mark_cooldown_for("acc-3", 10_800, "Muse chat returned HTTP 412");
 
     let (st_list, list_body) = send_http("GET", "/api/v1/dashboard/muse/accounts", b"", &store);
     assert_eq!(st_list, 200);
     let snap: serde_json::Value = serde_json::from_slice(&list_body).unwrap();
-    assert_eq!(snap["total_accounts"], 2);
+    assert_eq!(snap["total_accounts"], 3);
     assert_eq!(snap["healthy_accounts"], 2);
+    assert_eq!(snap["cooldown_accounts"], 1);
     assert_eq!(snap["video_eligible_accounts"], 0);
     assert_eq!(snap["video_cooldown_accounts"], 1);
     assert_eq!(snap["video_region_blocked_accounts"], 1);
+
+    let (st_ov, ov_body) = send_http("GET", "/api/v1/dashboard/overview", b"", &store);
+    assert_eq!(st_ov, 200);
+    let ov: serde_json::Value = serde_json::from_slice(&ov_body).unwrap();
+    assert_eq!(ov["providers"]["museai"]["video_eligible_accounts"], 0);
+    assert_eq!(ov["providers"]["museai"]["video_cooldown_accounts"], 1);
+    assert_eq!(
+        ov["providers"]["museai"]["video_region_blocked_accounts"],
+        1
+    );
 
     let acc1 = snap["accounts"]
         .as_array()
@@ -230,10 +333,34 @@ fn dashboard_muse_accounts_exposes_7d_video_telemetry_and_scoped_cooldown_reset(
         &store,
     );
     assert_eq!(st_reset_vid, 200);
-    let snap_after: serde_json::Value = serde_json::from_slice(&reset_vid_body).unwrap();
-    assert_eq!(snap_after["video_eligible_accounts"], 1);
-    assert_eq!(snap_after["video_cooldown_accounts"], 0);
-    assert_eq!(snap_after["video_region_blocked_accounts"], 1);
+    let snap_vid: serde_json::Value = serde_json::from_slice(&reset_vid_body).unwrap();
+    assert_eq!(snap_vid["video_eligible_accounts"], 1);
+    assert_eq!(snap_vid["video_cooldown_accounts"], 0);
+    assert_eq!(snap_vid["video_region_blocked_accounts"], 1);
+    assert_eq!(snap_vid["cooldown_accounts"], 1);
+
+    let (st_reset_reg, reset_reg_body) = send_http(
+        "POST",
+        "/api/v1/dashboard/muse/accounts/reset-cooldown",
+        br#"{"id":"acc-2","scope":"region"}"#,
+        &store,
+    );
+    assert_eq!(st_reset_reg, 200);
+    let snap_reg: serde_json::Value = serde_json::from_slice(&reset_reg_body).unwrap();
+    assert_eq!(snap_reg["video_eligible_accounts"], 2);
+    assert_eq!(snap_reg["video_region_blocked_accounts"], 0);
+    assert_eq!(snap_reg["cooldown_accounts"], 1);
+
+    let (st_reset_glb, reset_glb_body) = send_http(
+        "POST",
+        "/api/v1/dashboard/muse/accounts/reset-cooldown",
+        br#"{"scope":"global"}"#,
+        &store,
+    );
+    assert_eq!(st_reset_glb, 200);
+    let snap_glb: serde_json::Value = serde_json::from_slice(&reset_glb_body).unwrap();
+    assert_eq!(snap_glb["video_eligible_accounts"], 3);
+    assert_eq!(snap_glb["cooldown_accounts"], 0);
 
     let (st_bad_scope, _) = send_http(
         "POST",
@@ -247,6 +374,7 @@ fn dashboard_muse_accounts_exposes_7d_video_telemetry_and_scoped_cooldown_reset(
     assert_eq!(st_html, 200);
     let html = String::from_utf8_lossy(&html_bytes);
     assert!(html.contains("id=\"kpi-video-ready\""));
+    assert!(html.contains("id=\"btn-reset-video\""));
     assert!(html.contains("7d Video Quota"));
     assert!(!html.contains("style=\""));
 
@@ -299,4 +427,160 @@ fn muse_video_2_single_clip_30s_planning_and_limit_classifiers_match_empirical_c
     assert!(is_muse_video_region_unsupported_text(
         "当前帐号所在地区不支持视频生成"
     ));
+}
+
+#[test]
+fn muse_video_2_post_probe_i2v_auto_continuation_stitches_short_single_clip() {
+    let state_dir = std::env::temp_dir().join(format!("tg_v0190_v2fb_{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&state_dir).unwrap();
+    std::env::set_var("GW_STATE_DIR", &state_dir);
+
+    let job_id = format!("vid-tg-v2fb-{}", uuid::Uuid::new_v4());
+    let req_body = serde_json::to_vec(&serde_json::json!({
+        "id": job_id,
+        "model": "muse-video",
+        "aspect_ratio": "9:16",
+        "duration": 20,
+        "prompt": "Lantern boat drifting across Hoi An river at dusk"
+    }))
+    .unwrap();
+
+    let turns = Arc::new(AtomicUsize::new(0));
+    let turns_cl = Arc::clone(&turns);
+    let result =
+        create_video_with_completion(&req_body, &Config::default(), move |bytes, _cfg, _wait| {
+            let turn = turns_cl.fetch_add(1, Ordering::SeqCst);
+            let parsed: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+            let target_job = parsed["job_id"].as_str().unwrap();
+            let clip_dest = video_media_path(target_job);
+            if turn == 0 {
+                write_synthetic_mp4(&clip_dest, "midnightblue", "2");
+            } else {
+                assert!(
+                    parsed.get("attachment_items").is_some(),
+                    "continuation turn {turn} must carry extracted last-frame I2V attachment"
+                );
+                write_synthetic_mp4(&clip_dest, "darkslategray", "2");
+            }
+            Ok(serde_json::json!({
+                "choices": [{
+                    "message": {
+                        "content": format!("sandbox:///workspace/{target_job}.mp4")
+                    }
+                }]
+            })
+            .to_string())
+        })
+        .expect("20s single-clip returning 2s must auto-continue via I2V and stitch");
+
+    assert_eq!(result["status"], "completed");
+    assert_eq!(turns.load(Ordering::SeqCst), 3);
+    let final_path = video_media_path(&job_id);
+    let stitched_dur = probe_video_duration_secs(&final_path).expect("probe stitched fallback mp4");
+    assert!(
+        stitched_dur >= 5.5,
+        "stitched output must combine all 3 parts (~6s), got {stitched_dur}"
+    );
+    assert!(
+        !final_path
+            .with_file_name(format!("{job_id}-part1.mp4"))
+            .exists(),
+        "temporary -part1.mp4 must be cleaned up after stitching"
+    );
+
+    fs::remove_dir_all(state_dir).ok();
+}
+
+#[test]
+fn oversized_45mib_mp4_normalizes_to_telegram_safe_h264_faststart() {
+    let dir = std::env::temp_dir().join(format!("tg_v0190_45mib_{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&dir).unwrap();
+
+    let small_mp4 = dir.join("compliant_15s.mp4");
+    write_synthetic_mp4(&small_mp4, "forestgreen", "2");
+    let small_before = fs::metadata(&small_mp4).unwrap().len();
+    assert!(small_before < TELEGRAM_SAFE_VIDEO_MAX_BYTES);
+    ensure_video_aspect_ratio(&small_mp4, "9:16").expect("small mp4 fast-path");
+    assert_eq!(fs::metadata(&small_mp4).unwrap().len(), small_before);
+
+    let large_mp4 = dir.join("oversized_30s.mp4");
+    write_synthetic_mp4(&large_mp4, "darkslateblue", "2");
+    append_iso_bmff_free_box(&large_mp4, 46 * 1024 * 1024);
+    assert!(fs::metadata(&large_mp4).unwrap().len() > TELEGRAM_SAFE_VIDEO_MAX_BYTES);
+
+    ensure_video_aspect_ratio(&large_mp4, "9:16").expect("normalize >45 MiB mp4");
+    let after_len = fs::metadata(&large_mp4).unwrap().len();
+    assert!(after_len <= TELEGRAM_SAFE_VIDEO_MAX_BYTES);
+    assert!(
+        after_len < 2 * 1024 * 1024,
+        "normalized MP4 must shrink safely under 45 MiB, got {after_len}"
+    );
+    let dur = probe_video_duration_secs(&large_mp4).expect("probe normalized mp4");
+    assert!(
+        dur >= 1.8,
+        "normalized duration must remain intact, got {dur}"
+    );
+
+    let atoms = top_level_mp4_atoms(&large_mp4);
+    let moov_idx = atoms.iter().position(|a| a == "moov").expect("moov atom");
+    let mdat_idx = atoms.iter().position(|a| a == "mdat").expect("mdat atom");
+    assert!(
+        moov_idx < mdat_idx,
+        "+faststart must place moov ahead of mdat, got {atoms:?}"
+    );
+
+    fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn thirty_account_pool_failover_reaches_past_16_cap_and_enforces_cooldown_clamps() {
+    let accounts: Vec<MuseAccount> = (1..=30)
+        .map(|i| sample_account(&format!("acc-{i:02}"), &format!("Pool {i:02}")))
+        .collect();
+    let pool = MuseAccountPool::new(accounts, 2, 120, 300);
+
+    for i in 1..=18 {
+        pool.mark_video_7d_limit_reached(&format!("acc-{i:02}"), "weekly video generation limit");
+    }
+    for i in 19..=20 {
+        pool.mark_video_region_blocked(
+            &format!("acc-{i:02}"),
+            "not available for the country/region",
+        );
+    }
+    pool.mark_cooldown_for("acc-21", 10_800, "Muse chat returned HTTP 412");
+
+    for i in 22..=29 {
+        let id = format!("acc-{i:02}");
+        for c in 1..=5 {
+            pool.record_video_clip_generated(&id, &format!("job-{c}"), 1, 10);
+        }
+    }
+    pool.record_video_clip_generated("acc-30", "job-low", 1, 15);
+
+    assert_eq!(pool.healthy_account_count(), 29);
+    assert_eq!(pool.cooldown_count(), 1);
+    assert_eq!(pool.video_cooldown_count(), 18);
+    assert_eq!(pool.video_region_blocked_count(), 2);
+    assert_eq!(pool.video_eligible_account_count(), 9);
+    assert_eq!(
+        pool.mark_video_7d_limit_reached("acc-01", "weekly video generation limit"),
+        DEFAULT_7D_FALLBACK_COOLDOWN_SECS
+    );
+
+    let picked = pool
+        .acquire_with_wait_for_capability(&[], None, PoolCapability::Video, Duration::from_secs(1))
+        .expect("must reach acc-30 past old 16-account ceiling");
+    assert_eq!(picked.account_id(), "acc-30");
+    drop(picked);
+
+    assert!(pool
+        .acquire_specific_account_for_capability("acc-01", PoolCapability::Chat)
+        .is_some());
+    assert!(pool
+        .acquire_specific_account_for_capability("acc-19", PoolCapability::Image)
+        .is_some());
+    assert!(pool
+        .acquire_specific_account_for_capability("acc-21", PoolCapability::Chat)
+        .is_none());
 }
