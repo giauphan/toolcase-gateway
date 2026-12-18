@@ -7,6 +7,9 @@ Guarantees:
     customer shop inventory are NEVER touched.
   - Only redeemed old 1B or 2B accounts (`seq_order ASC`) with saved `hatch_sess` cookies, strictly 1-to-1
     non-shared sessions, and verified live `vm_id`s are imported into Toolcase Gateway.
+  - Dead/missing saved cookies (redirect to `/login`, `missing_hasHatchAccess`, `401/403`, or missing `hatch_sess`
+    in profile) are automatically flagged `cookie_expired=1` in `muse_state.db` while transient network/proxy
+    errors leave `cookie_expired=0` untouched.
   - Any previously imported 0B / unredeemed account is automatically evicted from `museai_accounts` and, if
     healthy, restored back to `ready_for_invite=1, imported_to_shopbot=0` in `muse_state.db`.
 """
@@ -42,6 +45,22 @@ DEFAULT_SHOP_DB_PATH = Path("/home/ubuntu/projects/tg-shop-workflow/data/shop.db
 _LOOPBACK_HTTP_SCHEME = "http"
 _HATCH_SESS_RE = re.compile(r"(?:^|;\s*)hatch_sess=([^;\s]+)")
 _ZERO_BALANCE_PREFIXES = ("0b", "0 token", "0.0b", "free plan", "0 left")
+_PERMANENT_DEAD_COOKIE_REASONS = frozenset(
+    {
+        "cookie_expired_login_redirect",
+        "no_hatch_access_redirect",
+        "missing_hasHatchAccess",
+        "waitlist_not_admitted",
+        "ssr_http_401",
+        "ssr_http_403",
+        "session_auth_http_401",
+        "session_auth_http_403",
+        "auth_check_http_401",
+        "auth_check_http_403",
+        "ws_auth_http_401",
+        "ws_auth_http_403",
+    }
+)
 _RawAccountTuple = tuple[int, str, str, str, int, int, str]
 
 
@@ -62,10 +81,34 @@ class _PoolSeenSet:
     vm_ids: set[str]
 
 
+@dataclass
+class _ReplenishContext:
+    accounts: list[dict[str, Any]]
+    results: list[AccountCheckResult]
+    seen: _PoolSeenSet
+    proxy_url: str
+    fallback_proxies: list[str]
+    avail_emails: set[str]
+    shop_db: Path
+    state_dir: Path
+    now_iso: str
+    verify_fn: Callable[..., AccountCheckResult]
+
+
 def extract_hatch_sess_token(cookie_header: str) -> str:
     """Extract raw `hatch_sess` token value from a Cookie header for deduplication."""
     match = _HATCH_SESS_RE.search(cookie_header or "")
     return match.group(1).strip() if match else ""
+
+
+def is_permanent_cookie_failure(reason: str) -> bool:
+    """Return True if `verify_account_status` failed due to a definitively expired/revoked cookie or gate."""
+    clean = (reason or "").strip()
+    if not clean:
+        return False
+    if clean in _PERMANENT_DEAD_COOKIE_REASONS:
+        return True
+    return clean.startswith("ban_or_verification_gate:")
 
 
 def is_zero_token_balance_marker(raw_balance: Any) -> bool:
@@ -115,6 +158,63 @@ def _parse_payload_details(raw_payload: Any) -> tuple[dict[str, Any], dict[str, 
     raw_det = item.get("details")
     det = dict(raw_det) if isinstance(raw_det, dict) else {}
     return item, det
+
+
+def _mark_cookie_expired_row(
+    mconn: sqlite3.Connection,
+    email_low: str,
+    item: dict[str, Any],
+    det: dict[str, Any],
+    reason: str,
+    now_iso: str,
+) -> None:
+    det["last_studio_probe_reason"] = (reason or "cookie_expired")[:160]
+    det["cookie_expired_at"] = now_iso
+    item["details"] = det
+    mconn.execute(
+        "UPDATE accounts SET cookie_expired=1, ready_for_invite=0, payload_json=? "
+        "WHERE LOWER(genro_email)=? AND cookie_expired=0",
+        (json.dumps(item), email_low),
+    )
+
+
+def reconcile_dead_pool_cookies_in_state_db(
+    results: list[AccountCheckResult],
+    *,
+    muse_reg_dir: Path | None,
+) -> int:
+    """Flag `cookie_expired=1` in `muse_state.db` for existing Studio pool accounts with permanently dead cookies."""
+    if muse_reg_dir is None or not results:
+        return 0
+    dead = [
+        (r.label.strip().lower(), r.reason)
+        for r in results
+        if not r.active and "@" in r.label and is_permanent_cookie_failure(r.reason)
+    ]
+    if not dead:
+        return 0
+    muse_db = muse_reg_dir / "cache" / "muse_state.db"
+    if not muse_db.is_file():
+        return 0
+    flagged = 0
+    now_iso = datetime.now(timezone.utc).isoformat()
+    try:
+        with closing(sqlite3.connect(muse_db.resolve(), timeout=5.0)) as mconn:
+            for email_low, reason in dead:
+                row = mconn.execute(
+                    "SELECT cookie_expired, payload_json FROM accounts WHERE LOWER(genro_email)=?",
+                    (email_low,),
+                ).fetchone()
+                if row is None or int(row[0] or 0) != 0:
+                    continue
+                item, det = _parse_payload_details(row[1])
+                _mark_cookie_expired_row(mconn, email_low, item, det, reason, now_iso)
+                flagged += 1
+            if flagged > 0:
+                mconn.commit()
+    except (sqlite3.Error, OSError):
+        return flagged
+    return flagged
 
 
 def _restore_or_retire_evicted_blank_row(
@@ -303,8 +403,10 @@ def _candidate_priority(email_low: str, tier_upper: str, avail_emails: set[str])
 
 
 def _stage_single_row(
+    mconn: sqlite3.Connection,
     row: _RawAccountTuple,
     muse_reg_dir: Path,
+    now_iso: str,
 ) -> tuple[int, str, str, _PoolCandidate] | None:
     seq_order, raw_email, inv_code, tok_tier, inv_red, rdy_inv, raw_payload = row
     ge = str(raw_email or "").strip().lower()
@@ -323,24 +425,28 @@ def _stage_single_row(
     cookie = _load_saved_profile_cookie(item, muse_reg_dir)
     hatch_tok = extract_hatch_sess_token(cookie)
     if not cookie or not hatch_tok:
+        if item.get("storage_state_file") or item.get("cookies_file"):
+            _mark_cookie_expired_row(mconn, ge, item, det, "missing_hatch_sess_in_profile", now_iso)
         return None
     tier = str(tok_tier or "").strip().upper()
     return seq_order, tier, hatch_tok, _PoolCandidate(ge, item, det, cookie, hatch_tok)
 
 
 def _prepare_unique_old_candidates(
+    mconn: sqlite3.Connection,
     raw_rows: list[_RawAccountTuple],
     muse_reg_dir: Path,
     avail_emails: set[str],
     sold_or_resv: set[str],
     seen: _PoolSeenSet,
+    now_iso: str,
 ) -> list[_PoolCandidate]:
-    """Filter eligible 1B/2B rows and reject any cross-account shared `hatch_sess` cookies."""
+    """Filter eligible 1B/2B rows, flag missing `hatch_sess` files, and reject cross-account shared cookies."""
     staged: list[tuple[int, int, _PoolCandidate]] = []
     hatch_counts: Counter[str] = Counter()
 
     for row in raw_rows:
-        parsed = _stage_single_row(row, muse_reg_dir)
+        parsed = _stage_single_row(mconn, row, muse_reg_dir, now_iso)
         if parsed is None:
             continue
         seq_order, tier, hatch_tok, cand = parsed
@@ -350,6 +456,7 @@ def _prepare_unique_old_candidates(
         prio = _candidate_priority(cand.email, tier, avail_emails)
         staged.append((prio, seq_order, cand))
 
+    mconn.commit()
     staged.sort(key=lambda entry: (entry[0], entry[1]))
     return [
         cand
@@ -360,9 +467,7 @@ def _prepare_unique_old_candidates(
 
 def _probe_candidate_batch(
     batch: list[_PoolCandidate],
-    proxy_url: str,
-    fallback_proxies: list[str],
-    verify_fn: Callable[..., AccountCheckResult],
+    ctx: _ReplenishContext,
 ) -> list[AccountCheckResult]:
     def _run_one(idx_and_cand: tuple[int, _PoolCandidate]) -> AccountCheckResult:
         idx, cand = idx_and_cand
@@ -371,10 +476,10 @@ def _probe_candidate_batch(
             "label": cand.email,
             "base_url": "https://muse.ai",
             "cookie": cand.cookie,
-            "proxy_url": _build_account_proxy(proxy_url, 900 + idx),
+            "proxy_url": _build_account_proxy(ctx.proxy_url, 900 + idx),
             "enabled": True,
         }
-        return verify_fn(probe_cand, fallback_proxies=fallback_proxies)
+        return ctx.verify_fn(probe_cand, fallback_proxies=ctx.fallback_proxies)
 
     indexed = list(enumerate(batch, 1))
     if len(indexed) <= 1:
@@ -415,26 +520,18 @@ def _commit_verified_candidate(
     mconn: sqlite3.Connection,
     cand: _PoolCandidate,
     res: AccountCheckResult,
-    *,
-    accounts: list[dict[str, Any]],
-    results: list[AccountCheckResult],
-    seen: _PoolSeenSet,
+    ctx: _ReplenishContext,
     cursor_idx: int,
-    proxy_url: str,
-    now_iso: str,
-    avail_emails: set[str],
-    shop_db: Path,
-    state_dir: Path,
 ) -> int:
-    acc_id, slot_idx = _next_available_account_id(seen.ids, cursor_idx)
+    acc_id, slot_idx = _next_available_account_id(ctx.seen.ids, cursor_idx)
     res.account_id = acc_id
-    accounts.append(
+    ctx.accounts.append(
         {
             "id": acc_id,
             "label": cand.email,
             "base_url": "https://muse.ai",
             "cookie": cand.cookie,
-            "proxy_url": _build_account_proxy(proxy_url, slot_idx),
+            "proxy_url": _build_account_proxy(ctx.proxy_url, slot_idx),
             "vm_id": res.vm_id,
             "ws_url": res.ws_url or f"wss://{res.vm_id}.metaaivm.com/",
             "access_token": "",
@@ -442,17 +539,17 @@ def _commit_verified_candidate(
             "enabled": True,
         }
     )
-    results.append(res)
-    seen.ids.add(acc_id)
-    seen.labels.add(cand.email)
-    seen.hatch_tokens.add(cand.hatch_tok)
-    seen.vm_ids.add(res.vm_id)
+    ctx.results.append(res)
+    ctx.seen.ids.add(acc_id)
+    ctx.seen.labels.add(cand.email)
+    ctx.seen.hatch_tokens.add(cand.hatch_tok)
+    ctx.seen.vm_ids.add(res.vm_id)
     try:
-        _mark_imported_to_gateway(mconn, cand, now_iso)
+        _mark_imported_to_gateway(mconn, cand, ctx.now_iso)
     except sqlite3.Error:
         pass
-    if cand.email in avail_emails and shop_db.is_file():
-        reserve_1b_for_studio(cand.email, shop_db=shop_db, state_dir=state_dir)
+    if cand.email in ctx.avail_emails and ctx.shop_db.is_file():
+        reserve_1b_for_studio(cand.email, shop_db=ctx.shop_db, state_dir=ctx.state_dir)
     return slot_idx + 1
 
 
@@ -491,24 +588,29 @@ def _resolve_default_proxy_url(cfg_data: Mapping[str, Any], accounts: list[dict[
     return str(cfg_data.get("museai_proxy_url") or "").strip()
 
 
+def _record_dead_probe_if_permanent(
+    mconn: sqlite3.Connection,
+    cand: _PoolCandidate,
+    res: AccountCheckResult,
+    now_iso: str,
+) -> None:
+    if res.active or not is_permanent_cookie_failure(res.reason):
+        return
+    try:
+        _mark_cookie_expired_row(mconn, cand.email, cand.item, cand.details, res.reason, now_iso)
+        mconn.commit()
+    except sqlite3.Error:
+        pass
+
+
 def _drain_verified_batches(
     mconn: sqlite3.Connection,
     candidates: list[_PoolCandidate],
-    *,
     needed: int,
-    accounts: list[dict[str, Any]],
-    results: list[AccountCheckResult],
-    seen: _PoolSeenSet,
-    proxy_url: str,
-    fallback_proxies: list[str],
-    avail_emails: set[str],
-    shop_db: Path,
-    state_dir: Path,
-    verify_fn: Callable[..., AccountCheckResult],
+    ctx: _ReplenishContext,
 ) -> list[str]:
     added_labels: list[str] = []
     cursor_idx = 1
-    now_iso = datetime.now(timezone.utc).isoformat()
     probed = 0
     max_probes = max(24, needed * 4)
     pos = 0
@@ -518,25 +620,13 @@ def _drain_verified_batches(
         batch = candidates[pos : pos + batch_sz]
         pos += batch_sz
         probed += len(batch)
-        for cand, res in zip(batch, _probe_candidate_batch(batch, proxy_url, fallback_proxies, verify_fn)):
-            if len(added_labels) >= needed:
-                break
-            if not (res.active and is_valid_vm_id(res.vm_id)) or res.vm_id in seen.vm_ids:
+        for cand, res in zip(batch, _probe_candidate_batch(batch, ctx)):
+            if not (res.active and is_valid_vm_id(res.vm_id)):
+                _record_dead_probe_if_permanent(mconn, cand, res, ctx.now_iso)
                 continue
-            cursor_idx = _commit_verified_candidate(
-                mconn,
-                cand,
-                res,
-                accounts=accounts,
-                results=results,
-                seen=seen,
-                cursor_idx=cursor_idx,
-                proxy_url=proxy_url,
-                now_iso=now_iso,
-                avail_emails=avail_emails,
-                shop_db=shop_db,
-                state_dir=state_dir,
-            )
+            if len(added_labels) >= needed or res.vm_id in ctx.seen.vm_ids:
+                continue
+            cursor_idx = _commit_verified_candidate(mconn, cand, res, ctx, cursor_idx)
             added_labels.append(cand.email)
     return added_labels
 
@@ -565,28 +655,25 @@ def replenish_old_1b_2b_studio_pool(
         return []
 
     needed = min(max_add_per_run, max(1, target_active - active_cnt))
-    seen = _build_seen_set(accounts, results)
-    proxy_url = _resolve_default_proxy_url(cfg_data, accounts)
     sold_or_resv, avail_emails = _load_shop_inventory_sets(shop_db)
+    ctx = _ReplenishContext(
+        accounts=accounts,
+        results=results,
+        seen=_build_seen_set(accounts, results),
+        proxy_url=_resolve_default_proxy_url(cfg_data, accounts),
+        fallback_proxies=fallback_proxies,
+        avail_emails=avail_emails,
+        shop_db=shop_db,
+        state_dir=state_dir,
+        now_iso=datetime.now(timezone.utc).isoformat(),
+        verify_fn=verify_fn,
+    )
 
     try:
         with closing(sqlite3.connect(muse_db.resolve(), timeout=5.0)) as mconn:
             candidates = _prepare_unique_old_candidates(
-                _query_raw_1b_2b_rows(mconn), muse_reg_dir, avail_emails, sold_or_resv, seen
+                mconn, _query_raw_1b_2b_rows(mconn), muse_reg_dir, avail_emails, sold_or_resv, ctx.seen, ctx.now_iso
             )
-            return _drain_verified_batches(
-                mconn,
-                candidates,
-                needed=needed,
-                accounts=accounts,
-                results=results,
-                seen=seen,
-                proxy_url=proxy_url,
-                fallback_proxies=fallback_proxies,
-                avail_emails=avail_emails,
-                shop_db=shop_db,
-                state_dir=state_dir,
-                verify_fn=verify_fn,
-            )
+            return _drain_verified_batches(mconn, candidates, needed, ctx)
     except (sqlite3.Error, OSError):
         return []
