@@ -1,36 +1,40 @@
-//! Thread-safe round-robin pool coordinator for Muse AI accounts.
+//! Thread-safe round-robin pool coordinator for Muse AI accounts with capability-scoped
+//! cooldowns (`Video` vs. `Chat`/`Image`) and persistent 7-day rolling video ledger support.
 
+use super::cooldown::{current_unix_secs, AccountQuotaState, PoolCapability};
+use super::ledger::{AccountVideoWindowStats, MuseVideoLedger};
 use super::selector::{select_account_by_strategy, AccountCandidate, RotationStrategy};
-use super::types::{CachedMuseSession, MuseAccount, MuseAccountSummary};
+use super::types::{CachedMuseSession, MuseAccount};
 use crate::config::Config;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
-struct MuseAccountEntry {
-    account: MuseAccount,
-    generation: u64,
-    session_generation: u64,
-    in_flight: usize,
-    cooldown_until: Option<Instant>,
-    last_error: Option<String>,
-    cached_session: Option<CachedMuseSession>,
+pub(super) struct MuseAccountEntry {
+    pub(super) account: MuseAccount,
+    pub(super) generation: u64,
+    pub(super) session_generation: u64,
+    pub(super) in_flight: usize,
+    pub(super) quota: AccountQuotaState,
+    pub(super) window: AccountVideoWindowStats,
+    pub(super) cached_session: Option<CachedMuseSession>,
 }
 
-struct MuseAccountPoolState {
-    entries: RwLock<Vec<MuseAccountEntry>>,
-    counter: AtomicUsize,
-    next_generation: AtomicU64,
-    next_session_generation: AtomicU64,
-    max_concurrent_per_account: AtomicUsize,
-    cooldown_secs: AtomicU64,
-    session_cache_ttl_secs: AtomicU64,
-    round_robin_enabled: AtomicBool,
-    rotation_strategy: AtomicU8,
-    pool_wait_timeout_secs: AtomicU64,
-    wait_lock: Mutex<()>,
-    wait_cv: Condvar,
+pub(super) struct MuseAccountPoolState {
+    pub(super) entries: RwLock<Vec<MuseAccountEntry>>,
+    pub(super) ledger: RwLock<Option<Arc<MuseVideoLedger>>>,
+    pub(super) counter: AtomicUsize,
+    pub(super) next_generation: AtomicU64,
+    pub(super) next_session_generation: AtomicU64,
+    pub(super) max_concurrent_per_account: AtomicUsize,
+    pub(super) cooldown_secs: AtomicU64,
+    pub(super) session_cache_ttl_secs: AtomicU64,
+    pub(super) round_robin_enabled: AtomicBool,
+    pub(super) rotation_strategy: AtomicU8,
+    pub(super) pool_wait_timeout_secs: AtomicU64,
+    pub(super) wait_lock: Mutex<()>,
+    pub(super) wait_cv: Condvar,
 }
 
 /// RAII lease representing an active slot on a Muse account.
@@ -89,10 +93,10 @@ impl Drop for MuseAccountLease {
     }
 }
 
-/// Thread-safe round-robin pool of Muse AI accounts with per-account concurrency limits and cooldowns.
+/// Thread-safe round-robin pool of Muse AI accounts with capability-scoped cooldowns.
 #[derive(Clone)]
 pub struct MuseAccountPool {
-    state: Arc<MuseAccountPoolState>,
+    pub(super) state: Arc<MuseAccountPoolState>,
 }
 
 impl MuseAccountPool {
@@ -121,8 +125,8 @@ impl MuseAccountPool {
                 generation: gen_seq,
                 session_generation: gen_seq,
                 in_flight: 0,
-                cooldown_until: None,
-                last_error: None,
+                quota: AccountQuotaState::default(),
+                window: AccountVideoWindowStats::default(),
                 cached_session: None,
             });
             gen_seq += 1;
@@ -130,6 +134,7 @@ impl MuseAccountPool {
         Self {
             state: Arc::new(MuseAccountPoolState {
                 entries: RwLock::new(entries),
+                ledger: RwLock::new(None),
                 counter: AtomicUsize::new(0),
                 next_generation: AtomicU64::new(gen_seq),
                 next_session_generation: AtomicU64::new(gen_seq),
@@ -166,6 +171,43 @@ impl MuseAccountPool {
         pool
     }
 
+    /// Attaches a SQLite ledger and hydrates persisted cooldowns, region blocks, and 7-day clip stats.
+    pub fn attach_ledger(&self, ledger: Arc<MuseVideoLedger>) {
+        let now_inst = Instant::now();
+        let now_epoch = current_unix_secs();
+        let quotas = ledger.load_quota_states();
+        let windows = ledger.window_stats_all(now_epoch);
+        if let Ok(mut lg) = self.state.ledger.write() {
+            *lg = Some(ledger);
+        }
+        if let Ok(mut guard) = self.state.entries.write() {
+            for entry in guard.iter_mut() {
+                if let Some(row) = quotas.get(&entry.account.id) {
+                    entry.quota.hydrate_from_persisted(row, now_inst, now_epoch);
+                }
+                if let Some(w) = windows.get(&entry.account.id) {
+                    entry.window = *w;
+                }
+            }
+        }
+    }
+
+    pub(super) fn active_ledger(&self) -> Option<Arc<MuseVideoLedger>> {
+        self.state.ledger.read().ok().and_then(|g| g.clone())
+    }
+
+    pub fn refresh_ledger_windows(&self) {
+        let Some(ledger) = self.active_ledger() else {
+            return;
+        };
+        let windows = ledger.window_stats_all(current_unix_secs());
+        if let Ok(mut guard) = self.state.entries.write() {
+            for entry in guard.iter_mut() {
+                entry.window = windows.get(&entry.account.id).copied().unwrap_or_default();
+            }
+        }
+    }
+
     pub fn update_limits(
         &self,
         max_concurrent_per_account: usize,
@@ -181,12 +223,9 @@ impl MuseAccountPool {
         self.state
             .session_cache_ttl_secs
             .store(session_cache_ttl_secs, Ordering::Relaxed);
-        if let Ok(_wait_guard) = self.state.wait_lock.lock() {
-            self.state.wait_cv.notify_all();
-        }
+        self.notify_waiters();
     }
 
-    /// Updates round-robin rotation policy and pool concurrency wait timeout atomically.
     pub fn update_routing_policy(
         &self,
         round_robin_enabled: bool,
@@ -202,9 +241,7 @@ impl MuseAccountPool {
         self.state
             .pool_wait_timeout_secs
             .store(pool_wait_timeout_secs.max(1), Ordering::Relaxed);
-        if let Ok(_wait_guard) = self.state.wait_lock.lock() {
-            self.state.wait_cv.notify_all();
-        }
+        self.notify_waiters();
     }
 
     pub fn round_robin_enabled(&self) -> bool {
@@ -219,13 +256,18 @@ impl MuseAccountPool {
         self.state.pool_wait_timeout_secs.load(Ordering::Relaxed)
     }
 
-    fn notify_waiters(&self) {
+    pub(super) fn notify_waiters(&self) {
         if let Ok(_wait_guard) = self.state.wait_lock.lock() {
             self.state.wait_cv.notify_all();
         }
     }
 
-    fn specific_account_waitable(&self, account_id: &str, now: Instant) -> bool {
+    fn specific_account_waitable(
+        &self,
+        account_id: &str,
+        capability: PoolCapability,
+        now: Instant,
+    ) -> bool {
         self.state
             .entries
             .read()
@@ -234,13 +276,21 @@ impl MuseAccountPool {
                     item.account.id == account_id
                         && item.account.enabled
                         && item.account.has_credentials()
-                        && item.cooldown_until.map_or(true, |until| until <= now)
+                        && item.quota.is_eligible_for(capability, now)
                 })
             })
             .unwrap_or(false)
     }
 
     pub fn unexcluded_healthy_account_count(&self, exclude_ids: &[&str]) -> usize {
+        self.unexcluded_eligible_account_count(exclude_ids, PoolCapability::Chat)
+    }
+
+    pub fn unexcluded_eligible_account_count(
+        &self,
+        exclude_ids: &[&str],
+        capability: PoolCapability,
+    ) -> usize {
         let now = Instant::now();
         self.state
             .entries
@@ -250,7 +300,7 @@ impl MuseAccountPool {
                     .filter(|item| {
                         item.account.enabled
                             && item.account.has_credentials()
-                            && item.cooldown_until.map_or(true, |until| until <= now)
+                            && item.quota.is_eligible_for(capability, now)
                             && !exclude_ids.contains(&item.account.id.as_str())
                     })
                     .count()
@@ -258,22 +308,36 @@ impl MuseAccountPool {
             .unwrap_or(0)
     }
 
-    /// Wait up to `timeout` for a lease using a condition variable instead of busy-polling.
     pub fn acquire_with_wait(
         &self,
         exclude_ids: &[&str],
         specific_id: Option<&str>,
         timeout: Duration,
     ) -> std::io::Result<MuseAccountLease> {
+        self.acquire_with_wait_for_capability(
+            exclude_ids,
+            specific_id,
+            PoolCapability::Chat,
+            timeout,
+        )
+    }
+
+    /// Waits up to `timeout` for a capability-eligible account lease.
+    pub fn acquire_with_wait_for_capability(
+        &self,
+        exclude_ids: &[&str],
+        specific_id: Option<&str>,
+        capability: PoolCapability,
+        timeout: Duration,
+    ) -> std::io::Result<MuseAccountLease> {
         let try_acquire = || {
             if let Some(acc_id) = specific_id {
-                self.acquire_specific_account(acc_id)
+                self.acquire_specific_account_for_capability(acc_id, capability)
             } else {
-                self.acquire_next_account(exclude_ids)
+                self.acquire_next_account_for_capability(exclude_ids, capability)
             }
         };
 
-        // Fast path: uncontended acquisition without touching wait_lock.
         if let Some(lease) = try_acquire() {
             return Ok(lease);
         }
@@ -285,22 +349,24 @@ impl MuseAccountPool {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         loop {
-            // Check capacity while holding wait_lock so a concurrent lease Drop
-            // cannot notify between the failed check and wait_timeout.
             if let Some(lease) = try_acquire() {
                 return Ok(lease);
             }
             let now = Instant::now();
             if let Some(acc_id) = specific_id {
-                if !self.specific_account_waitable(acc_id, now) {
+                if !self.specific_account_waitable(acc_id, capability, now) {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::PermissionDenied,
                         format!("Muse account '{acc_id}' is unavailable, disabled, or on cooldown"),
                     ));
                 }
-            } else if self.unexcluded_healthy_account_count(exclude_ids) == 0 {
-                let msg = if self.healthy_account_count() == 0 {
-                    "All Muse accounts are disabled or on cooldown"
+            } else if self.unexcluded_eligible_account_count(exclude_ids, capability) == 0 {
+                let msg = if self.eligible_account_count(capability) == 0 {
+                    if capability == PoolCapability::Video && self.healthy_account_count() > 0 {
+                        "All Muse accounts have reached their 7-day video limit, region block, or video cooldown"
+                    } else {
+                        "All Muse accounts are disabled or on cooldown"
+                    }
                 } else {
                     "No remaining unexcluded healthy Muse accounts available"
                 };
@@ -351,7 +417,7 @@ impl MuseAccountPool {
             .unwrap_or(false)
     }
 
-    pub fn healthy_account_count(&self) -> usize {
+    pub fn eligible_account_count(&self, capability: PoolCapability) -> usize {
         let now = Instant::now();
         self.state
             .entries
@@ -361,11 +427,19 @@ impl MuseAccountPool {
                     .filter(|item| {
                         item.account.enabled
                             && item.account.has_credentials()
-                            && item.cooldown_until.map_or(true, |until| until <= now)
+                            && item.quota.is_eligible_for(capability, now)
                     })
                     .count()
             })
             .unwrap_or(0)
+    }
+
+    pub fn healthy_account_count(&self) -> usize {
+        self.eligible_account_count(PoolCapability::Chat)
+    }
+
+    pub fn video_eligible_account_count(&self) -> usize {
+        self.eligible_account_count(PoolCapability::Video)
     }
 
     pub fn cooldown_count(&self) -> usize {
@@ -375,7 +449,32 @@ impl MuseAccountPool {
             .read()
             .map(|e| {
                 e.iter()
-                    .filter(|item| item.cooldown_until.is_some_and(|until| until > now))
+                    .filter(|item| item.quota.is_on_global_cooldown(now))
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    pub fn video_cooldown_count(&self) -> usize {
+        let now = Instant::now();
+        self.state
+            .entries
+            .read()
+            .map(|e| {
+                e.iter()
+                    .filter(|item| item.quota.is_on_video_cooldown(now))
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    pub fn video_region_blocked_count(&self) -> usize {
+        self.state
+            .entries
+            .read()
+            .map(|e| {
+                e.iter()
+                    .filter(|item| item.quota.video_region_blocked)
                     .count()
             })
             .unwrap_or(0)
@@ -394,8 +493,15 @@ impl MuseAccountPool {
         self.healthy_account_count().saturating_mul(max_per)
     }
 
-    /// Acquires the least-loaded healthy account, breaking ties by round-robin rotation.
     pub fn acquire_next_account(&self, exclude_ids: &[&str]) -> Option<MuseAccountLease> {
+        self.acquire_next_account_for_capability(exclude_ids, PoolCapability::Chat)
+    }
+
+    pub fn acquire_next_account_for_capability(
+        &self,
+        exclude_ids: &[&str],
+        capability: PoolCapability,
+    ) -> Option<MuseAccountLease> {
         let max_per = self.max_concurrent_per_account();
         let now = Instant::now();
         let mut guard = self.state.entries.write().ok()?;
@@ -404,11 +510,7 @@ impl MuseAccountPool {
             return None;
         }
         for entry in guard.iter_mut() {
-            if let Some(until) = entry.cooldown_until {
-                if until <= now {
-                    entry.cooldown_until = None;
-                }
-            }
+            entry.quota.clear_expired(now);
         }
         let round_robin_enabled = self.round_robin_enabled();
         let strategy = self.rotation_strategy();
@@ -417,6 +519,7 @@ impl MuseAccountPool {
         } else {
             0
         };
+        let is_video = capability == PoolCapability::Video;
         let selected_idx = select_account_by_strategy(
             len,
             start,
@@ -430,8 +533,9 @@ impl MuseAccountPool {
                     id: entry.account.id.as_str(),
                     enabled: entry.account.enabled,
                     has_credentials: entry.account.has_credentials(),
-                    on_cooldown: entry.cooldown_until.is_some_and(|until| until > now),
+                    on_cooldown: !entry.quota.is_eligible_for(capability, now),
                     in_flight: entry.in_flight,
+                    clips_7d: if is_video { entry.window.clips_7d } else { 0 },
                 }
             },
         )?;
@@ -451,8 +555,15 @@ impl MuseAccountPool {
         })
     }
 
-    /// Acquires a specific account (used for `reply_thread_id` CVM affinity).
     pub fn acquire_specific_account(&self, account_id: &str) -> Option<MuseAccountLease> {
+        self.acquire_specific_account_for_capability(account_id, PoolCapability::Chat)
+    }
+
+    pub fn acquire_specific_account_for_capability(
+        &self,
+        account_id: &str,
+        capability: PoolCapability,
+    ) -> Option<MuseAccountLease> {
         let max_per = self.max_concurrent_per_account();
         let now = Instant::now();
         let mut guard = self.state.entries.write().ok()?;
@@ -462,14 +573,8 @@ impl MuseAccountPool {
         if !entry.account.has_credentials() {
             return None;
         }
-        if let Some(until) = entry.cooldown_until {
-            if until <= now {
-                entry.cooldown_until = None;
-            } else {
-                return None;
-            }
-        }
-        if entry.in_flight >= max_per {
+        entry.quota.clear_expired(now);
+        if !entry.quota.is_eligible_for(capability, now) || entry.in_flight >= max_per {
             return None;
         }
         entry.in_flight += 1;
@@ -480,301 +585,5 @@ impl MuseAccountPool {
             cached_session: entry.cached_session.clone(),
             state: Arc::clone(&self.state),
         })
-    }
-
-    pub fn session_generation(&self, account_id: &str) -> Option<u64> {
-        let guard = self.state.entries.read().ok()?;
-        guard
-            .iter()
-            .find(|e| e.account.id == account_id)
-            .map(|e| e.session_generation)
-    }
-
-    pub fn get_fresh_cached_session(&self, account_id: &str) -> Option<CachedMuseSession> {
-        let ttl = self.session_cache_ttl_secs();
-        let guard = self.state.entries.read().ok()?;
-        guard
-            .iter()
-            .find(|e| e.account.id == account_id)
-            .and_then(|e| e.cached_session.as_ref())
-            .filter(|c| c.is_fresh(ttl))
-            .cloned()
-    }
-
-    pub fn update_session_cache(&self, account_id: &str, config: &Config) {
-        self.update_session_cache_for_generation(account_id, None, config);
-    }
-
-    pub fn update_session_cache_for_generation(
-        &self,
-        account_id: &str,
-        expected_session_generation: Option<u64>,
-        config: &Config,
-    ) {
-        if let Ok(mut guard) = self.state.entries.write() {
-            if let Some(entry) = guard.iter_mut().find(|e| e.account.id == account_id) {
-                if let Some(expected_gen) = expected_session_generation {
-                    if entry.session_generation != expected_gen {
-                        return;
-                    }
-                }
-                let credentials_match =
-                    if !entry.account.cookie.is_empty() || !config.museai_cookie.is_empty() {
-                        entry.account.cookie == config.museai_cookie
-                    } else {
-                        entry.account.access_token == config.museai_access_token
-                    };
-                if !credentials_match || entry.account.base_url != config.museai_base_url {
-                    return;
-                }
-                entry.cached_session = Some(CachedMuseSession {
-                    ws_url: config.museai_ws_url.clone(),
-                    vm_id: config.museai_vm_id.clone(),
-                    access_token: config.museai_access_token.clone(),
-                    notary_token: config.museai_notary_token.clone(),
-                    cached_at: Instant::now(),
-                });
-                entry.last_error = None;
-            }
-        }
-    }
-
-    pub fn invalidate_session_cache(&self, account_id: &str) {
-        if let Ok(mut guard) = self.state.entries.write() {
-            if let Some(entry) = guard.iter_mut().find(|e| e.account.id == account_id) {
-                entry.cached_session = None;
-            }
-        }
-    }
-
-    pub fn mark_cooldown(&self, account_id: &str, reason: &str) {
-        let secs = self.state.cooldown_secs.load(Ordering::Relaxed);
-        self.mark_cooldown_for(account_id, secs, reason);
-    }
-
-    pub fn mark_cooldown_for(&self, account_id: &str, secs: u64, reason: &str) {
-        let bounded = secs.min(86_400 * 365);
-        let now = Instant::now();
-        let until = now.checked_add(Duration::from_secs(bounded)).unwrap_or(now);
-        self.mark_cooldown_until(account_id, until, reason);
-    }
-
-    #[doc(hidden)]
-    pub fn mark_cooldown_until(&self, account_id: &str, until: Instant, reason: &str) {
-        let mut changed = false;
-        if let Ok(mut guard) = self.state.entries.write() {
-            if let Some(entry) = guard.iter_mut().find(|e| e.account.id == account_id) {
-                entry.cooldown_until = Some(until);
-                entry.cached_session = None;
-                entry.last_error = Some(reason.chars().take(240).collect());
-                changed = true;
-            }
-        }
-        if changed {
-            self.notify_waiters();
-        }
-    }
-
-    pub fn clear_cooldown(&self, account_id: Option<&str>) {
-        let mut changed = false;
-        if let Ok(mut guard) = self.state.entries.write() {
-            for entry in guard.iter_mut() {
-                if account_id.map_or(true, |id| entry.account.id == id) {
-                    entry.cooldown_until = None;
-                    entry.last_error = None;
-                    changed = true;
-                }
-            }
-        }
-        if changed {
-            self.notify_waiters();
-        }
-    }
-
-    pub fn set_account_enabled(&self, account_id: &str, enabled: bool) -> bool {
-        let mut updated = false;
-        if let Ok(mut guard) = self.state.entries.write() {
-            if let Some(entry) = guard.iter_mut().find(|e| e.account.id == account_id) {
-                entry.account.enabled = enabled;
-                if enabled {
-                    entry.cooldown_until = None;
-                }
-                updated = true;
-            }
-        }
-        if updated {
-            self.notify_waiters();
-        }
-        updated
-    }
-
-    pub fn remove_account(&self, account_id: &str) -> bool {
-        let mut removed = false;
-        if let Ok(mut guard) = self.state.entries.write() {
-            let before = guard.len();
-            guard.retain(|e| e.account.id != account_id);
-            removed = guard.len() < before;
-        }
-        if removed {
-            self.notify_waiters();
-        }
-        removed
-    }
-
-    /// Upserts accounts into the pool. Returns the number of newly added accounts.
-    pub fn upsert_accounts(&self, new_accounts: Vec<MuseAccount>) -> usize {
-        let Ok(mut guard) = self.state.entries.write() else {
-            return 0;
-        };
-        let mut added = 0;
-        for (idx, raw) in new_accounts.into_iter().enumerate() {
-            let mut norm = raw.normalized(guard.len() + idx);
-            if !norm.has_credentials() {
-                continue;
-            }
-            let by_id = guard.iter().position(|e| e.account.id == norm.id);
-            let by_cookie = if norm.cookie.is_empty() {
-                None
-            } else {
-                guard.iter().position(|e| e.account.cookie == norm.cookie)
-            };
-            if let (Some(id_pos), Some(cookie_pos)) = (by_id, by_cookie) {
-                if id_pos != cookie_pos {
-                    // Preserve unique cookie identity across distinct pool entries.
-                    continue;
-                }
-            }
-            let existing_pos = by_id.or(by_cookie);
-            if let Some(pos) = existing_pos {
-                let existing = &mut guard[pos];
-                // Preserve existing entry identity (and active lease affinity) when matched by cookie.
-                if by_id.is_none() {
-                    norm.id = existing.account.id.clone();
-                    if norm.label == "default" && !existing.account.label.is_empty() {
-                        norm.label = existing.account.label.clone();
-                    }
-                }
-                let credentials_changed = existing.account.cookie != norm.cookie
-                    || (norm.cookie.is_empty()
-                        && existing.account.access_token != norm.access_token)
-                    || existing.account.base_url != norm.base_url;
-                let session_inputs_changed = credentials_changed
-                    || existing.account.access_token != norm.access_token
-                    || existing.account.notary_token != norm.notary_token
-                    || existing.account.ws_url != norm.ws_url
-                    || existing.account.vm_id != norm.vm_id
-                    || existing.account.proxy_url != norm.proxy_url;
-                if credentials_changed {
-                    existing.generation =
-                        self.state.next_generation.fetch_add(1, Ordering::Relaxed);
-                    existing.in_flight = 0;
-                }
-                if session_inputs_changed {
-                    existing.session_generation = self
-                        .state
-                        .next_session_generation
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-                existing.account = norm;
-                existing.cooldown_until = None;
-                existing.cached_session = None;
-                existing.last_error = None;
-            } else {
-                let gen_id = self.state.next_generation.fetch_add(1, Ordering::Relaxed);
-                let session_gen_id = self
-                    .state
-                    .next_session_generation
-                    .fetch_add(1, Ordering::Relaxed);
-                guard.push(MuseAccountEntry {
-                    account: norm,
-                    generation: gen_id,
-                    session_generation: session_gen_id,
-                    in_flight: 0,
-                    cooldown_until: None,
-                    last_error: None,
-                    cached_session: None,
-                });
-                added += 1;
-            }
-        }
-        drop(guard);
-        self.notify_waiters();
-        added
-    }
-
-    /// Synchronizes the legacy `"default"` account from single-account `Config` fields.
-    pub fn upsert_default_from_config(&self, config: &Config) {
-        if let Some(default_acc) = MuseAccount::from_config_default(config) {
-            self.upsert_accounts(vec![default_acc]);
-        }
-    }
-
-    /// Resolves an effective `Config` (including fresh cached session) for a specific account ID.
-    pub fn effective_config_for_account(&self, account_id: &str, base: &Config) -> Option<Config> {
-        let ttl = self.session_cache_ttl_secs();
-        let guard = self.state.entries.read().ok()?;
-        let entry = guard.iter().find(|e| e.account.id == account_id)?;
-        let mut cfg = entry.account.apply_to_config(base);
-        if let Some(ref cached) = entry.cached_session {
-            if cached.is_fresh(ttl) {
-                cached.apply_to_config(&mut cfg);
-            }
-        }
-        Some(cfg)
-    }
-
-    /// Returns effective `Config` snapshots for all enabled credentialed accounts in the pool.
-    pub fn enabled_account_configs(&self, base: &Config) -> Vec<(String, Config)> {
-        let ttl = self.session_cache_ttl_secs();
-        let Ok(guard) = self.state.entries.read() else {
-            return Vec::new();
-        };
-        guard
-            .iter()
-            .filter(|e| e.account.enabled && e.account.has_credentials())
-            .map(|e| {
-                let mut cfg = e.account.apply_to_config(base);
-                if let Some(ref cached) = e.cached_session {
-                    if cached.is_fresh(ttl) {
-                        cached.apply_to_config(&mut cfg);
-                    }
-                }
-                (e.account.id.clone(), cfg)
-            })
-            .collect()
-    }
-
-    pub fn accounts(&self) -> Vec<MuseAccount> {
-        self.state
-            .entries
-            .read()
-            .map(|g| g.iter().map(|e| e.account.clone()).collect())
-            .unwrap_or_default()
-    }
-
-    pub fn summaries(&self) -> Vec<MuseAccountSummary> {
-        self.summaries_at(Instant::now())
-    }
-
-    #[doc(hidden)]
-    pub fn summaries_at(&self, now: Instant) -> Vec<MuseAccountSummary> {
-        let ttl = self.session_cache_ttl_secs();
-        let Ok(guard) = self.state.entries.read() else {
-            return Vec::new();
-        };
-        guard
-            .iter()
-            .map(|e| {
-                MuseAccountSummary::from_state(
-                    &e.account,
-                    e.cached_session.as_ref(),
-                    ttl,
-                    e.in_flight,
-                    e.cooldown_until,
-                    e.last_error.as_ref(),
-                    now,
-                )
-            })
-            .collect()
     }
 }

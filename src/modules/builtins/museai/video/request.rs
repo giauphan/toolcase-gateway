@@ -508,13 +508,14 @@ pub fn parse_and_validate_video_request(request_body: &[u8]) -> io::Result<Valid
         full_prompt.push_str(&format!(" Avoid: {neg}."));
     }
 
-    let (allocated_job_id, request_val) = build_request_payload(
+    let (allocated_job_id, mut request_val) = build_request_payload(
         &body,
         &full_prompt,
         &attachments,
         existing_job.as_ref(),
         request_body,
     )?;
+    request_val["duration"] = serde_json::Value::from(duration);
 
     let request_json = serde_json::to_vec(&request_val)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;

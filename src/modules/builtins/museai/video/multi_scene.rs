@@ -229,6 +229,8 @@ fn build_clip_request_payload(
     let mut request_val = serde_json::json!({
         "model": "muse",
         "job_id": clip_job_id,
+        "duration": scene.duration,
+        "scene_index": scene.index,
         "messages": [{"role": "user", "content": full_prompt}]
     });
     if !attachments.is_empty() {
@@ -320,6 +322,7 @@ fn parse_clip_completion(
     Ok((raw_video_url, thread_id))
 }
 
+/// Executes a multi-scene video plan using the default FFmpeg infrastructure adapter.
 pub fn execute_multi_scene_request<F>(
     req: ValidatedVideoRequest,
     plan: MultiScenePlan,
@@ -492,6 +495,7 @@ fn bootstrap_or_recall_series_memory(req: &ValidatedVideoRequest) -> Option<Vide
     save_video_memory(&rec).ok().or(Some(rec))
 }
 
+/// Executes a multi-scene video plan sequentially against an injected [`VideoStitcherPort`].
 pub fn execute_multi_scene_with_stitcher<S, F>(
     req: ValidatedVideoRequest,
     plan: MultiScenePlan,

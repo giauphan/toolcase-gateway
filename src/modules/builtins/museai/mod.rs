@@ -19,7 +19,10 @@ pub mod video;
 pub mod webhook;
 pub mod ws_proxy;
 
-pub use accounts::{MuseAccount, MuseAccountPool, MuseAccountSummary};
+pub use accounts::{
+    CooldownResetScope, MuseAccount, MuseAccountPool, MuseAccountSummary, MuseVideoLedger,
+    PoolCapability,
+};
 pub use approval::{ApprovalCoordinator, CoordinateResult, MuseSentinelClient, SentinelClient};
 pub use chat::{request_museai_chat_completion, request_museai_chat_completion_with_pool};
 pub use handlers::{

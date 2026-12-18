@@ -13,6 +13,7 @@ mod request;
 mod response;
 pub mod scenes;
 mod url;
+mod video2_fallback;
 
 pub use attachment::*;
 pub use ffmpeg::*;

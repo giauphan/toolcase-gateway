@@ -1,14 +1,14 @@
 //! Pure domain load-balancing policy for Muse AI account selection.
 //!
 //! Zero I/O, zero synchronization primitives, and zero heap allocations:
-//! selects the eligible account with the lowest active `in_flight` count,
-//! breaking ties by round-robin distance from the rotation cursor.
+//! selects the eligible account with the lowest rolling 7-day clip load (`clips_7d`)
+//! and lowest active `in_flight` count, breaking ties by round-robin distance.
 
 /// Rotation strategy for selecting an eligible Muse account from the pool.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[repr(u8)]
 pub enum RotationStrategy {
-    /// Picks the lowest `in_flight` eligible account, breaking ties by round-robin offset.
+    /// Picks the lowest `(clips_7d, in_flight)` eligible account, breaking ties by round-robin offset.
     #[default]
     LeastLoadedRoundRobin = 0,
     /// Strictly cycles through eligible accounts in round-robin cursor order.
@@ -41,7 +41,7 @@ impl RotationStrategy {
     }
 }
 
-/// Zero-copy snapshot of an account's scheduling eligibility and active load.
+/// Zero-copy snapshot of an account's scheduling eligibility, active load, and 7-day video usage.
 #[derive(Clone, Copy, Debug)]
 pub struct AccountCandidate<'a> {
     pub id: &'a str,
@@ -49,6 +49,7 @@ pub struct AccountCandidate<'a> {
     pub has_credentials: bool,
     pub on_cooldown: bool,
     pub in_flight: usize,
+    pub clips_7d: u32,
 }
 
 impl AccountCandidate<'_> {
@@ -62,9 +63,6 @@ impl AccountCandidate<'_> {
 }
 
 /// Selects an eligible account index according to `round_robin_enabled` and `strategy`.
-///
-/// When `round_robin_enabled` is false, selection always starts at index 0 (primary-first
-/// failover) instead of rotating around `start`.
 pub fn select_account_by_strategy<'a, F>(
     len: usize,
     start: usize,
@@ -92,7 +90,7 @@ where
         return None;
     }
 
-    let mut best: Option<(usize, usize)> = None; // (index, in_flight)
+    let mut best: Option<(usize, (u32, usize))> = None; // (index, (clips_7d, in_flight))
     for step in 0..len {
         let idx = (origin + step) % len;
         let candidate = candidate_at(idx);
@@ -102,14 +100,14 @@ where
         if !round_robin_enabled {
             return Some(idx);
         }
+        let score = (candidate.clips_7d, candidate.in_flight);
         let is_better = match best {
             None => true,
-            Some((_, best_load)) => candidate.in_flight < best_load,
+            Some((_, best_score)) => score < best_score,
         };
         if is_better {
-            best = Some((idx, candidate.in_flight));
-            if candidate.in_flight == 0 {
-                // Optimal load (idle) at the earliest round-robin offset.
+            best = Some((idx, score));
+            if score == (0, 0) {
                 break;
             }
         }
@@ -155,6 +153,7 @@ mod tests {
             has_credentials: true,
             on_cooldown: false,
             in_flight,
+            clips_7d: 0,
         }
     }
 
@@ -165,9 +164,24 @@ mod tests {
             make_candidate("acc-b", 0),
             make_candidate("acc-c", 2),
         ];
-        // Cursor starts at 0 ("acc-a", load=1), but "acc-b" has load=0.
         let picked = select_least_loaded_round_robin(pool.len(), 0, 3, &[], |i| pool[i]);
         assert_eq!(picked, Some(1));
+    }
+
+    #[test]
+    fn prefers_lower_7d_video_clip_count_across_idle_accounts() {
+        let mut pool = [
+            make_candidate("acc-a", 0),
+            make_candidate("acc-b", 0),
+            make_candidate("acc-c", 0),
+        ];
+        pool[0].clips_7d = 8;
+        pool[1].clips_7d = 5;
+        pool[2].clips_7d = 2;
+        assert_eq!(
+            select_least_loaded_round_robin(pool.len(), 0, 2, &[], |i| pool[i]),
+            Some(2)
+        );
     }
 
     #[test]
@@ -202,7 +216,6 @@ mod tests {
         ];
         pool[0].enabled = false;
         pool[1].on_cooldown = true;
-        // acc-c excluded, acc-d saturated (2 == max_per=2), acc-e eligible (1 < 2)
         let picked = select_least_loaded_round_robin(pool.len(), 0, 2, &["acc-c"], |i| pool[i]);
         assert_eq!(picked, Some(4));
     }
@@ -227,7 +240,6 @@ mod tests {
             make_candidate("acc-b", 0),
             make_candidate("acc-c", 0),
         ];
-        // Even though acc-a has load=1 (< max=3), strict RoundRobin starts at origin=0 -> picks acc-a.
         assert_eq!(
             select_account_by_strategy(
                 pool.len(),
@@ -261,7 +273,6 @@ mod tests {
             make_candidate("acc-b", 0),
             make_candidate("acc-c", 0),
         ];
-        // Primary acc-a still has capacity (1 < 2), so cursor=2 still picks acc-a.
         assert_eq!(
             select_account_by_strategy(
                 pool.len(),
@@ -274,7 +285,6 @@ mod tests {
             ),
             Some(0)
         );
-        // Once primary is saturated (2 == 2), failover picks acc-b.
         pool[0].in_flight = 2;
         assert_eq!(
             select_account_by_strategy(

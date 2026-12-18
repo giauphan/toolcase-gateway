@@ -472,6 +472,13 @@ where
         let validated = has_video_media(&req.allocated_job_id);
         if validated {
             let local_path = super::media::video_media_path(&req.allocated_job_id);
+            super::video2_fallback::maybe_extend_short_single_clip(
+                &req,
+                &local_path,
+                prepared_memory.as_ref(),
+                config,
+                &request_completion,
+            );
             if let Err(e) = super::ffmpeg::ensure_video_aspect_ratio(&local_path, &req.aspect_ratio)
             {
                 crate::runtime::logger::log_message(
