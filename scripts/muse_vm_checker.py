@@ -40,6 +40,7 @@ BAN_MARKERS = (
 _HAS_HATCH_RE = re.compile(r'"hasHatchAccess"\s*:\s*true\b')
 _WAITLIST_ADMITTED_RE = re.compile(r'"waitlistStatus"\s*:\s*(?:"admitted"|null\b)')
 _INVALID_VM_IDS = {"", ".", "vm-438"}
+_MIME_JSON = "application/json"
 _DEFAULT_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36"
@@ -61,6 +62,12 @@ class AccountCheckResult:
     reloaded_cookie: bool = False
 
 
+def _create_tls12_context() -> ssl.SSLContext:
+    ctx = ssl.create_default_context()
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    return ctx
+
+
 def is_valid_vm_id(vm_id: str | None) -> bool:
     return bool(vm_id) and vm_id.strip() not in _INVALID_VM_IDS
 
@@ -80,21 +87,12 @@ def extract_vm_and_ws_from_session(session: dict[str, Any]) -> tuple[str, str, s
     if preferred is None and vms and isinstance(vms[0], dict):
         preferred = vms[0]
 
-    vm_id = str(
-        session.get("vm_id")
-        or (preferred.get("vm_id") or preferred.get("id") if preferred else "")
-        or ""
-    ).strip()
-    ws_url = str(
-        session.get("endpoint_url")
-        or (preferred.get("endpoint_url") if preferred else "")
-        or ""
-    ).strip()
-    notary = str(
-        session.get("notary_token")
-        or (preferred.get("notary_token") if preferred else "")
-        or ""
-    ).strip()
+    pref_vm = (preferred.get("vm_id") or preferred.get("id")) if preferred else ""
+    pref_ws = preferred.get("endpoint_url") if preferred else ""
+    pref_notary = preferred.get("notary_token") if preferred else ""
+    vm_id = str(session.get("vm_id") or pref_vm or "").strip()
+    ws_url = str(session.get("endpoint_url") or pref_ws or "").strip()
+    notary = str(session.get("notary_token") or pref_notary or "").strip()
     return vm_id, ws_url, notary
 
 
@@ -177,6 +175,14 @@ def _https_proxy_http_call(
     return int(code_str), eff_url.strip(), body
 
 
+def _encode_request_body(method: str, json_body: dict[str, Any] | None) -> bytes | None:
+    if json_body is not None:
+        return json.dumps(json_body).encode("utf-8")
+    if method.upper() == "POST":
+        return b""
+    return None
+
+
 def http_call(
     url: str,
     *,
@@ -188,17 +194,13 @@ def http_call(
 ) -> tuple[int, str, str]:
     hdrs = {"User-Agent": _DEFAULT_UA, **(headers or {})}
     if json_body is not None:
-        hdrs.setdefault("Content-Type", "application/json")
+        hdrs.setdefault("Content-Type", _MIME_JSON)
     if proxy_url and proxy_url.lower().startswith("https://"):
         return _https_proxy_http_call(
             url, method=method, headers=hdrs, json_body=json_body, proxy_url=proxy_url, timeout=timeout
         )
     opener = _build_opener(proxy_url)
-    data = (
-        json.dumps(json_body).encode("utf-8")
-        if json_body is not None
-        else (b"" if method.upper() == "POST" else None)
-    )
+    data = _encode_request_body(method, json_body)
     req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
     try:
         with opener.open(req, timeout=timeout) as resp:
@@ -209,15 +211,23 @@ def http_call(
         return exc.code, str(exc.geturl()), body
 
 
+def _extract_cookie_list(raw: Any) -> list[Any]:
+    if isinstance(raw, dict):
+        cookies = raw.get("cookies", [])
+        return cookies if isinstance(cookies, list) else []
+    if isinstance(raw, list):
+        return raw
+    return []
+
+
 def _load_cookies_from_profile(cookies_file: Path) -> str:
     if not cookies_file.exists():
         return ""
     try:
         raw = json.loads(cookies_file.read_text(encoding="utf-8"))
-        items = raw.get("cookies", []) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
         pairs: list[str] = []
         seen: set[str] = set()
-        for ck in items:
+        for ck in _extract_cookie_list(raw):
             if not isinstance(ck, dict):
                 continue
             dom = str(ck.get("domain") or "").lower()
@@ -269,7 +279,7 @@ def _try_reload_cookie_via_rpc(
 ) -> str:
     if not email or "@" not in email or not rpc_url:
         return ""
-    headers = {"Accept": "application/json"}
+    headers = {"Accept": _MIME_JSON}
     if rpc_key:
         headers["Authorization"] = f"Bearer {rpc_key}"
         headers["X-API-Key"] = rpc_key
@@ -319,7 +329,7 @@ def _open_ws_tunnel_socket(
         return None, "skip"
     sock: socket.socket | ssl.SSLSocket = socket.create_connection((pu.hostname, pu.port), timeout=10.0)
     if pu.scheme.lower() == "https":
-        sock = ssl.create_default_context().wrap_socket(sock, server_hostname=pu.hostname)
+        sock = _create_tls12_context().wrap_socket(sock, server_hostname=pu.hostname)
     auth_hdr = ""
     if pu.username is not None:
         cred = f"{urllib.parse.unquote(pu.username)}:{urllib.parse.unquote(pu.password or '')}"
@@ -341,21 +351,19 @@ def _open_ws_tunnel_socket(
     return sock, "ok"
 
 
-def _check_ws_noise_upgrade(
+def _fetch_ws_auth_token(
     base_url: str,
-    vm_id: str,
     cookie: str,
     proxy_url: str | None,
     http_fn: Callable[..., tuple[int, str, str]],
-) -> tuple[bool, str]:
-    """Verify POST /api/auth/check token minting + wss://hatch.metaaivm.com/v1/noise HTTP 101 upgrade."""
+) -> tuple[str, str]:
     try:
         st, _, raw_auth = http_fn(
             f"{base_url}/api/auth/check",
             method="POST",
             headers={
                 "Cookie": cookie,
-                "Accept": "application/json",
+                "Accept": _MIME_JSON,
                 "Origin": base_url,
                 "Referer": f"{base_url}/",
                 "sec-fetch-dest": "empty",
@@ -366,16 +374,50 @@ def _check_ws_noise_upgrade(
             timeout=12.0,
         )
     except Exception as exc:
-        return False, f"auth_check_network_error:{exc}"
+        return "", f"auth_check_network_error:{exc}"
 
     if st != 200:
-        return False, f"auth_check_http_{st}"
+        return "", f"auth_check_http_{st}"
     try:
         tok = str(json.loads(raw_auth or "{}").get("access_token") or "").strip()
     except ValueError:
-        return False, "auth_check_invalid_json"
+        return "", "auth_check_invalid_json"
     if not tok:
-        return False, "auth_check_empty_token"
+        return "", "auth_check_empty_token"
+    return tok, "ok"
+
+
+def _close_sockets_quietly(*socks: socket.socket | ssl.SSLSocket | None) -> None:
+    for s in socks:
+        if s is not None:
+            try:
+                s.close()
+            except OSError:
+                pass
+
+
+def _parse_ws_handshake_response(wresp: str) -> tuple[bool, str]:
+    first_line = wresp.splitlines()[0] if wresp else ""
+    parts = first_line.split()
+    code = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
+    if code in (101, 502):
+        return True, "ok"
+    if code in (401, 403):
+        return False, f"ws_auth_http_{code}"
+    return False, f"ws_upgrade_http_{code}"
+
+
+def _check_ws_noise_upgrade(
+    base_url: str,
+    vm_id: str,
+    cookie: str,
+    proxy_url: str | None,
+    http_fn: Callable[..., tuple[int, str, str]],
+) -> tuple[bool, str]:
+    """Verify POST /api/auth/check token minting + wss://hatch.metaaivm.com/v1/noise HTTP 101 upgrade."""
+    tok, auth_reason = _fetch_ws_auth_token(base_url, cookie, proxy_url, http_fn)
+    if not tok:
+        return False, auth_reason
     if http_fn is not http_call:
         return True, "ok"
 
@@ -391,7 +433,7 @@ def _check_ws_noise_upgrade(
             return True, "ok"
         if raw_sock is None:
             return False, status_msg
-        tls_sock = ssl.create_default_context().wrap_socket(raw_sock, server_hostname=ws_host)
+        tls_sock = _create_tls12_context().wrap_socket(raw_sock, server_hostname=ws_host)
         raw_sock = None
         wkey = base64.b64encode(os.urandom(16)).decode()
         upgrade_req = (
@@ -405,24 +447,11 @@ def _check_ws_noise_upgrade(
             f"User-Agent: {_DEFAULT_UA}\r\n\r\n"
         )
         tls_sock.sendall(upgrade_req.encode())
-        wresp = tls_sock.recv(4096).decode(errors="replace")
-        first_line = wresp.splitlines()[0] if wresp else ""
-        parts = first_line.split()
-        code = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
-        if code in (101, 502):
-            return True, "ok"
-        if code in (401, 403):
-            return False, f"ws_auth_http_{code}"
-        return False, f"ws_upgrade_http_{code}"
+        return _parse_ws_handshake_response(tls_sock.recv(4096).decode(errors="replace"))
     except Exception as exc:
         return False, f"ws_upgrade_error:{exc}"
     finally:
-        for s in (tls_sock, raw_sock):
-            if s is not None:
-                try:
-                    s.close()
-                except OSError:
-                    pass
+        _close_sockets_quietly(tls_sock, raw_sock)
 
 
 def _check_ssr_active(
@@ -470,7 +499,7 @@ def _wake_vm_if_needed(
             method="POST",
             headers={
                 "Cookie": cookie,
-                "Accept": "application/json",
+                "Accept": _MIME_JSON,
                 "Origin": base_url,
                 "Referer": f"{base_url}/",
             },
@@ -480,6 +509,67 @@ def _wake_vm_if_needed(
         )
     except Exception:
         pass
+
+
+def _resolve_session_vm(
+    account: dict[str, Any],
+    sess: dict[str, Any],
+    http_fn: Callable[..., tuple[int, str, str]],
+) -> tuple[str, str, str, str]:
+    vm_id, ws_url, notary_token = extract_vm_and_ws_from_session(sess)
+    if is_valid_vm_id(vm_id):
+        return vm_id, ws_url, notary_token, ""
+    stored_vm = str(account.get("vm_id") or "").strip()
+    issue = sess.get("vm_resolution_issue")
+    is_retryable = (
+        sess.get("status") == "unavailable"
+        and isinstance(issue, dict)
+        and issue.get("kind") == "retryable"
+    )
+    if http_fn is http_call and is_retryable and is_valid_vm_id(stored_vm):
+        fallback_ws = str(account.get("ws_url") or f"wss://{stored_vm}.metaaivm.com/").strip()
+        return stored_vm, fallback_ws, notary_token, ""
+    return "", "", "", f"vm_unavailable:{issue or sess.get('status')}"
+
+
+def _probe_single_proxy_session(
+    account: dict[str, Any],
+    base_url: str,
+    cookie: str,
+    proxy: str | None,
+    http_fn: Callable[..., tuple[int, str, str]],
+) -> tuple[tuple[str, str, str, str] | None, str, bool]:
+    """Return `(resolved_tuple, reason, fatal_auth)`."""
+    try:
+        st, _, body = http_fn(
+            f"{base_url}/api/session?vm_state=live",
+            method="GET",
+            headers={"Cookie": cookie, "Accept": _MIME_JSON, "Origin": base_url, "Referer": f"{base_url}/"},
+            proxy_url=proxy,
+            timeout=15.0,
+        )
+    except Exception as exc:
+        return None, f"session_proxy_error:{exc}", False
+
+    if st in (401, 403):
+        return None, f"session_auth_http_{st}", True
+    if st != 200:
+        return None, f"session_http_{st}", False
+    try:
+        sess = json.loads(body)
+    except ValueError:
+        return None, "session_invalid_json", False
+
+    vm_id, ws_url, notary_token, err_reason = _resolve_session_vm(account, sess, http_fn)
+    if not vm_id:
+        return None, err_reason, False
+
+    _wake_vm_if_needed(base_url, vm_id, str(sess.get("vm_state") or ""), cookie, proxy, http_fn)
+    if http_fn is http_call:
+        ws_ok, ws_reason = _check_ws_noise_upgrade(base_url, vm_id, cookie, proxy, http_fn)
+        if not ws_ok:
+            return None, ws_reason, False
+    return (vm_id, ws_url, notary_token, proxy or "direct"), "active", False
 
 
 def _probe_session_across_proxies(
@@ -492,62 +582,16 @@ def _probe_session_across_proxies(
     last_reason = "unknown_error"
     ws_auth_fails = 0
     for proxy in proxy_candidates:
-        try:
-            st, _, body = http_fn(
-                f"{base_url}/api/session?vm_state=live",
-                method="GET",
-                headers={
-                    "Cookie": cookie,
-                    "Accept": "application/json",
-                    "Origin": base_url,
-                    "Referer": f"{base_url}/",
-                },
-                proxy_url=proxy,
-                timeout=15.0,
-            )
-        except Exception as exc:
-            last_reason = f"session_proxy_error:{exc}"
-            continue
-
-        if st in (401, 403):
-            return None, f"session_auth_http_{st}"
-        if st != 200:
-            last_reason = f"session_http_{st}"
-            continue
-
-        try:
-            sess = json.loads(body)
-        except ValueError:
-            last_reason = "session_invalid_json"
-            continue
-
-        vm_id, ws_url, notary_token = extract_vm_and_ws_from_session(sess)
-        if not is_valid_vm_id(vm_id):
-            stored_vm = str(account.get("vm_id") or "").strip()
-            issue = sess.get("vm_resolution_issue")
-            is_retryable = (
-                sess.get("status") == "unavailable"
-                and isinstance(issue, dict)
-                and issue.get("kind") == "retryable"
-            )
-            if http_fn is http_call and is_retryable and is_valid_vm_id(stored_vm):
-                vm_id = stored_vm
-                ws_url = str(account.get("ws_url") or f"wss://{vm_id}.metaaivm.com/").strip()
-            else:
-                last_reason = f"vm_unavailable:{issue or sess.get('status')}"
-                continue
-
-        _wake_vm_if_needed(base_url, vm_id, str(sess.get("vm_state") or ""), cookie, proxy, http_fn)
-        if http_fn is http_call:
-            ws_ok, ws_reason = _check_ws_noise_upgrade(base_url, vm_id, cookie, proxy, http_fn)
-            if not ws_ok:
-                last_reason = ws_reason
-                ws_auth_fails += 1
-                if ws_reason in ("ws_auth_http_401", "ws_auth_http_403") and ws_auth_fails >= 2:
-                    break
-                continue
-
-        return (vm_id, ws_url, notary_token, proxy or "direct"), "active"
+        resolved, reason, fatal_auth = _probe_single_proxy_session(account, base_url, cookie, proxy, http_fn)
+        if resolved is not None:
+            return resolved, "active"
+        last_reason = reason
+        if fatal_auth:
+            return None, last_reason
+        if reason in ("ws_auth_http_401", "ws_auth_http_403"):
+            ws_auth_fails += 1
+            if ws_auth_fails >= 2:
+                break
     return None, last_reason
 
 

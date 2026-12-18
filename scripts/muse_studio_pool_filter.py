@@ -16,6 +16,7 @@ from __future__ import annotations
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -41,6 +42,24 @@ DEFAULT_SHOP_DB_PATH = Path("/home/ubuntu/projects/tg-shop-workflow/data/shop.db
 _LOOPBACK_HTTP_SCHEME = "http"
 _HATCH_SESS_RE = re.compile(r"(?:^|;\s*)hatch_sess=([^;\s]+)")
 _ZERO_BALANCE_PREFIXES = ("0b", "0 token", "0.0b", "free plan", "0 left")
+_RawAccountTuple = tuple[int, str, str, str, int, int, str]
+
+
+@dataclass
+class _PoolCandidate:
+    email: str
+    item: dict[str, Any]
+    details: dict[str, Any]
+    cookie: str
+    hatch_tok: str
+
+
+@dataclass
+class _PoolSeenSet:
+    ids: set[str]
+    labels: set[str]
+    hatch_tokens: set[str]
+    vm_ids: set[str]
 
 
 def extract_hatch_sess_token(cookie_header: str) -> str:
@@ -101,20 +120,22 @@ def _parse_payload_details(raw_payload: Any) -> tuple[dict[str, Any], dict[str, 
 def _restore_or_retire_evicted_blank_row(
     mconn: sqlite3.Connection,
     email_low: str,
-    row: sqlite3.Row,
+    invite_redeemed: int,
+    invite_code: str,
+    cookie_expired: int,
+    raw_payload: str,
     acc_entry: Mapping[str, Any],
 ) -> None:
     """Restore healthy mistakenly imported 0B blank accounts to ready_for_invite=1; retire dead cookies."""
-    if int(row["invite_redeemed"] or 0) != 0 and str(row["invite_code"] or "").strip():
+    if invite_redeemed != 0 and invite_code.strip():
         return
-    item, det = _parse_payload_details(row["payload_json"])
+    item, det = _parse_payload_details(raw_payload)
     if det.get("imported_target") != "toolcase_gateway":
         return
     det.pop("imported_target", None)
     det.pop("imported_at", None)
     was_enabled = acc_entry.get("enabled", True) is not False
-    is_fresh = int(row["cookie_expired"] or 0) == 0
-    if was_enabled and is_fresh:
+    if was_enabled and cookie_expired == 0:
         det["ready_for_invite_bot"] = True
         item["details"] = det
         mconn.execute(
@@ -122,14 +143,50 @@ def _restore_or_retire_evicted_blank_row(
             "WHERE LOWER(genro_email)=?",
             (json.dumps(item), email_low),
         )
-    else:
-        det["ready_for_invite_bot"] = False
-        item["details"] = det
-        mconn.execute(
-            "UPDATE accounts SET ready_for_invite=0, cookie_expired=1, payload_json=? "
-            "WHERE LOWER(genro_email)=?",
-            (json.dumps(item), email_low),
-        )
+        return
+    det["ready_for_invite_bot"] = False
+    item["details"] = det
+    mconn.execute(
+        "UPDATE accounts SET ready_for_invite=0, cookie_expired=1, payload_json=? "
+        "WHERE LOWER(genro_email)=?",
+        (json.dumps(item), email_low),
+    )
+
+
+def _evaluate_account_for_eviction(
+    mconn: sqlite3.Connection,
+    acc: dict[str, Any],
+) -> bool:
+    """Return True if `acc` should be kept, or False if evicted (reconciling `muse_state.db`)."""
+    label = str(acc.get("label") or "").strip()
+    if "@" not in label:
+        return True
+    row = mconn.execute(
+        "SELECT invite_redeemed, invite_code, token_tier, cookie_expired, payload_json "
+        "FROM accounts WHERE LOWER(genro_email)=LOWER(?)",
+        (label,),
+    ).fetchone()
+    if row is None:
+        return True
+    inv_red, inv_code, tok_tier, ck_exp, raw_payload = (
+        int(row[0] or 0),
+        str(row[1] or ""),
+        str(row[2] or ""),
+        int(row[3] or 0),
+        str(row[4] or "{}"),
+    )
+    _, det = _parse_payload_details(raw_payload)
+    eligible, _ = is_funded_1b_2b_account(
+        invite_redeemed=inv_red,
+        ready_for_invite=0,
+        invite_code=inv_code,
+        token_tier=tok_tier,
+        details=det,
+    )
+    if eligible:
+        return True
+    _restore_or_retire_evicted_blank_row(mconn, label.lower(), inv_red, inv_code, ck_exp, raw_payload, acc)
+    return False
 
 
 def evict_ineligible_studio_accounts(
@@ -149,36 +206,14 @@ def evict_ineligible_studio_accounts(
     evicted_labels: list[str] = []
     try:
         with closing(sqlite3.connect(muse_db.resolve(), timeout=5.0)) as mconn:
-            mconn.row_factory = sqlite3.Row
             for acc in accounts:
-                label = str(acc.get("label") or "").strip()
+                if _evaluate_account_for_eviction(mconn, acc):
+                    kept.append(acc)
+                    continue
                 acc_id = str(acc.get("id") or "").strip()
-                if "@" not in label:
-                    kept.append(acc)
-                    continue
-                row = mconn.execute(
-                    "SELECT invite_redeemed, ready_for_invite, invite_code, token_tier, "
-                    "cookie_expired, payload_json FROM accounts WHERE LOWER(genro_email)=LOWER(?)",
-                    (label,),
-                ).fetchone()
-                if row is None:
-                    kept.append(acc)
-                    continue
-                _, det = _parse_payload_details(row["payload_json"])
-                eligible, _ = is_funded_1b_2b_account(
-                    invite_redeemed=row["invite_redeemed"],
-                    ready_for_invite=0,
-                    invite_code=row["invite_code"],
-                    token_tier=row["token_tier"],
-                    details=det,
-                )
-                if eligible:
-                    kept.append(acc)
-                    continue
                 if acc_id:
                     evicted_ids.append(acc_id)
-                evicted_labels.append(label.lower())
-                _restore_or_retire_evicted_blank_row(mconn, label.lower(), row, acc)
+                evicted_labels.append(str(acc.get("label") or "").strip().lower())
             if evicted_labels:
                 mconn.commit()
     except (sqlite3.Error, OSError):
@@ -244,81 +279,98 @@ def _next_available_account_id(existing_ids: set[str], start_idx: int) -> tuple[
 
 def _mark_imported_to_gateway(
     mconn: sqlite3.Connection,
-    email_low: str,
-    item: dict[str, Any],
-    det: dict[str, Any],
+    cand: _PoolCandidate,
     now_iso: str,
 ) -> None:
-    det["imported_target"] = "toolcase_gateway"
-    det["imported_at"] = now_iso
-    det["ready_for_invite_bot"] = False
-    item["details"] = det
+    cand.details["imported_target"] = "toolcase_gateway"
+    cand.details["imported_at"] = now_iso
+    cand.details["ready_for_invite_bot"] = False
+    cand.item["details"] = cand.details
     mconn.execute(
         "UPDATE accounts SET imported_to_shopbot=1, ready_for_invite=0, payload_json=? "
         "WHERE LOWER(genro_email)=?",
-        (json.dumps(item), email_low),
+        (json.dumps(cand.item), cand.email),
     )
     mconn.commit()
 
 
+def _candidate_priority(email_low: str, tier_upper: str, avail_emails: set[str]) -> int:
+    if email_low not in avail_emails:
+        return 0
+    if tier_upper == "1B":
+        return 1
+    return 2
+
+
+def _stage_single_row(
+    row: _RawAccountTuple,
+    muse_reg_dir: Path,
+) -> tuple[int, str, str, _PoolCandidate] | None:
+    seq_order, raw_email, inv_code, tok_tier, inv_red, rdy_inv, raw_payload = row
+    ge = str(raw_email or "").strip().lower()
+    if not ge:
+        return None
+    item, det = _parse_payload_details(raw_payload)
+    eligible, _ = is_funded_1b_2b_account(
+        invite_redeemed=inv_red,
+        ready_for_invite=rdy_inv,
+        invite_code=inv_code,
+        token_tier=tok_tier,
+        details=det,
+    )
+    if not eligible:
+        return None
+    cookie = _load_saved_profile_cookie(item, muse_reg_dir)
+    hatch_tok = extract_hatch_sess_token(cookie)
+    if not cookie or not hatch_tok:
+        return None
+    tier = str(tok_tier or "").strip().upper()
+    return seq_order, tier, hatch_tok, _PoolCandidate(ge, item, det, cookie, hatch_tok)
+
+
 def _prepare_unique_old_candidates(
-    raw_rows: list[sqlite3.Row],
+    raw_rows: list[_RawAccountTuple],
     muse_reg_dir: Path,
     avail_emails: set[str],
     sold_or_resv: set[str],
-    existing_labels: set[str],
-    existing_hatch: set[str],
-) -> list[tuple[str, dict[str, Any], dict[str, Any], str, str]]:
+    seen: _PoolSeenSet,
+) -> list[_PoolCandidate]:
     """Filter eligible 1B/2B rows and reject any cross-account shared `hatch_sess` cookies."""
-    staged: list[tuple[int, int, str, dict[str, Any], dict[str, Any], str, str]] = []
+    staged: list[tuple[int, int, _PoolCandidate]] = []
     hatch_counts: Counter[str] = Counter()
 
     for row in raw_rows:
-        ge = str(row["genro_email"] or "").strip().lower()
-        if not ge:
+        parsed = _stage_single_row(row, muse_reg_dir)
+        if parsed is None:
             continue
-        item, det = _parse_payload_details(row["payload_json"])
-        eligible, _ = is_funded_1b_2b_account(
-            invite_redeemed=row["invite_redeemed"],
-            ready_for_invite=row["ready_for_invite"],
-            invite_code=row["invite_code"],
-            token_tier=row["token_tier"],
-            details=det,
-        )
-        if not eligible:
-            continue
-        cookie = _load_saved_profile_cookie(item, muse_reg_dir)
-        hatch_tok = extract_hatch_sess_token(cookie)
-        if not cookie or not hatch_tok:
-            continue
+        seq_order, tier, hatch_tok, cand = parsed
         hatch_counts[hatch_tok] += 1
-        if ge in existing_labels or ge in sold_or_resv:
+        if cand.email in seen.labels or cand.email in sold_or_resv:
             continue
-        tier = str(row["token_tier"] or "").strip().upper()
-        priority = 0 if ge not in avail_emails else (1 if tier == "1B" else 2)
-        staged.append((priority, int(row["seq_order"] or 0), ge, item, det, cookie, hatch_tok))
+        prio = _candidate_priority(cand.email, tier, avail_emails)
+        staged.append((prio, seq_order, cand))
 
     staged.sort(key=lambda entry: (entry[0], entry[1]))
     return [
-        (ge, item, det, cookie, hatch_tok)
-        for _, _, ge, item, det, cookie, hatch_tok in staged
-        if hatch_counts[hatch_tok] == 1 and hatch_tok not in existing_hatch
+        cand
+        for _, _, cand in staged
+        if hatch_counts[cand.hatch_tok] == 1 and cand.hatch_tok not in seen.hatch_tokens
     ]
 
 
 def _probe_candidate_batch(
-    batch: list[tuple[str, dict[str, Any], dict[str, Any], str, str]],
+    batch: list[_PoolCandidate],
     proxy_url: str,
     fallback_proxies: list[str],
     verify_fn: Callable[..., AccountCheckResult],
 ) -> list[AccountCheckResult]:
-    def _run_one(idx_and_item: tuple[int, tuple[str, dict[str, Any], dict[str, Any], str, str]]) -> AccountCheckResult:
-        idx, (ge, _, _, cookie, _) = idx_and_item
+    def _run_one(idx_and_cand: tuple[int, _PoolCandidate]) -> AccountCheckResult:
+        idx, cand = idx_and_cand
         probe_cand = {
             "id": f"probe-{idx}",
-            "label": ge,
+            "label": cand.email,
             "base_url": "https://muse.ai",
-            "cookie": cookie,
+            "cookie": cand.cookie,
             "proxy_url": _build_account_proxy(proxy_url, 900 + idx),
             "enabled": True,
         }
@@ -329,6 +381,106 @@ def _probe_candidate_batch(
         return [_run_one(x) for x in indexed]
     with ThreadPoolExecutor(max_workers=min(8, len(indexed)), thread_name_prefix="muse-pool-add") as pool:
         return list(pool.map(_run_one, indexed))
+
+
+def _resolve_replenish_threshold(target_active: int, min_active: int | None) -> int:
+    if min_active is not None:
+        return min_active
+    if target_active <= 3:
+        return 1
+    return max(1, target_active - 1)
+
+
+def _build_seen_set(accounts: list[dict[str, Any]], results: list[AccountCheckResult]) -> _PoolSeenSet:
+    ids = {str(a.get("id") or "").strip() for a in accounts if str(a.get("id") or "").strip()}
+    labels = {str(a.get("label") or "").strip().lower() for a in accounts}
+    hatch_tokens = {
+        tok
+        for a in accounts
+        if (tok := extract_hatch_sess_token(str(a.get("cookie") or "")))
+    }
+    vm_ids = {
+        vm
+        for r in results
+        if (vm := str(r.vm_id or "").strip()) and is_valid_vm_id(vm)
+    } | {
+        vm
+        for a in accounts
+        if (vm := str(a.get("vm_id") or "").strip()) and is_valid_vm_id(vm)
+    }
+    return _PoolSeenSet(ids=ids, labels=labels, hatch_tokens=hatch_tokens, vm_ids=vm_ids)
+
+
+def _commit_verified_candidate(
+    mconn: sqlite3.Connection,
+    cand: _PoolCandidate,
+    res: AccountCheckResult,
+    *,
+    accounts: list[dict[str, Any]],
+    results: list[AccountCheckResult],
+    seen: _PoolSeenSet,
+    cursor_idx: int,
+    proxy_url: str,
+    now_iso: str,
+    avail_emails: set[str],
+    shop_db: Path,
+    state_dir: Path,
+) -> int:
+    acc_id, slot_idx = _next_available_account_id(seen.ids, cursor_idx)
+    res.account_id = acc_id
+    accounts.append(
+        {
+            "id": acc_id,
+            "label": cand.email,
+            "base_url": "https://muse.ai",
+            "cookie": cand.cookie,
+            "proxy_url": _build_account_proxy(proxy_url, slot_idx),
+            "vm_id": res.vm_id,
+            "ws_url": res.ws_url or f"wss://{res.vm_id}.metaaivm.com/",
+            "access_token": "",
+            "notary_token": res.notary_token or "",
+            "enabled": True,
+        }
+    )
+    results.append(res)
+    seen.ids.add(acc_id)
+    seen.labels.add(cand.email)
+    seen.hatch_tokens.add(cand.hatch_tok)
+    seen.vm_ids.add(res.vm_id)
+    try:
+        _mark_imported_to_gateway(mconn, cand, now_iso)
+    except sqlite3.Error:
+        pass
+    if cand.email in avail_emails and shop_db.is_file():
+        reserve_1b_for_studio(cand.email, shop_db=shop_db, state_dir=state_dir)
+    return slot_idx + 1
+
+
+def _query_raw_1b_2b_rows(mconn: sqlite3.Connection) -> list[_RawAccountTuple]:
+    rows = mconn.execute(
+        "SELECT seq_order, genro_email, invite_code, token_tier, invite_redeemed, "
+        "ready_for_invite, payload_json FROM accounts "
+        "WHERE status='SUCCESS' "
+        "AND invite_redeemed=1 "
+        "AND ready_for_invite=0 "
+        "AND TRIM(COALESCE(invite_code, '')) != '' "
+        "AND UPPER(TRIM(COALESCE(token_tier, ''))) IN ('1B', '2B') "
+        "AND cookie_expired=0 "
+        "AND has_profile_file=1 "
+        "ORDER BY seq_order ASC LIMIT 600"
+    ).fetchall()
+    return [
+        (
+            int(r[0] or 0),
+            str(r[1] or ""),
+            str(r[2] or ""),
+            str(r[3] or ""),
+            int(r[4] or 0),
+            int(r[5] or 0),
+            str(r[6] or "{}"),
+        )
+        for r in rows
+    ]
 
 
 def replenish_old_1b_2b_studio_pool(
@@ -347,7 +499,7 @@ def replenish_old_1b_2b_studio_pool(
 ) -> list[str]:
     """Pull verified OLD 1B or 2B accounts (`seq_order ASC`) with saved profile cookies into Studio pool."""
     active_cnt = sum(1 for r in results if r.active)
-    threshold = min_active if min_active is not None else (1 if target_active <= 3 else max(1, target_active - 1))
+    threshold = _resolve_replenish_threshold(target_active, min_active)
     if active_cnt > threshold or active_cnt >= target_active or muse_reg_dir is None:
         return []
     muse_db = muse_reg_dir / "cache" / "muse_state.db"
@@ -355,23 +507,7 @@ def replenish_old_1b_2b_studio_pool(
         return []
 
     needed = min(max_add_per_run, max(1, target_active - active_cnt))
-    existing_ids = {str(a.get("id") or "").strip() for a in accounts if str(a.get("id") or "").strip()}
-    existing_labels = {str(a.get("label") or "").strip().lower() for a in accounts}
-    existing_hatch = {
-        tok
-        for a in accounts
-        if (tok := extract_hatch_sess_token(str(a.get("cookie") or "")))
-    }
-    existing_vms = {
-        vm
-        for r in results
-        if (vm := str(r.vm_id or "").strip()) and is_valid_vm_id(vm)
-    } | {
-        vm
-        for a in accounts
-        if (vm := str(a.get("vm_id") or "").strip()) and is_valid_vm_id(vm)
-    }
-
+    seen = _build_seen_set(accounts, results)
     proxy_url = next(
         (str(a.get("proxy_url") or "").strip() for a in accounts if str(a.get("proxy_url") or "").strip()),
         str(cfg_data.get("museai_proxy_url") or "").strip(),
@@ -381,22 +517,8 @@ def replenish_old_1b_2b_studio_pool(
     added_labels: list[str] = []
     try:
         with closing(sqlite3.connect(muse_db.resolve(), timeout=5.0)) as mconn:
-            mconn.row_factory = sqlite3.Row
-            raw_rows = mconn.execute(
-                "SELECT seq_order, genro_email, invite_code, token_tier, invite_redeemed, "
-                "ready_for_invite, payload_json FROM accounts "
-                "WHERE status='SUCCESS' "
-                "AND invite_redeemed=1 "
-                "AND ready_for_invite=0 "
-                "AND TRIM(COALESCE(invite_code, '')) != '' "
-                "AND UPPER(TRIM(COALESCE(token_tier, ''))) IN ('1B', '2B') "
-                "AND cookie_expired=0 "
-                "AND has_profile_file=1 "
-                "ORDER BY seq_order ASC LIMIT 600"
-            ).fetchall()
-
             candidates = _prepare_unique_old_candidates(
-                raw_rows, muse_reg_dir, avail_emails, sold_or_resv, existing_labels, existing_hatch
+                _query_raw_1b_2b_rows(mconn), muse_reg_dir, avail_emails, sold_or_resv, seen
             )
             cursor_idx = 1
             now_iso = datetime.now(timezone.utc).isoformat()
@@ -405,47 +527,31 @@ def replenish_old_1b_2b_studio_pool(
             pos = 0
 
             while len(added_labels) < needed and probed < max_probes and pos < len(candidates):
-                rem_needed = needed - len(added_labels)
-                batch_sz = min(8, max_probes - probed, max(1, rem_needed + 2), len(candidates) - pos)
+                batch_sz = min(8, max_probes - probed, max(1, (needed - len(added_labels)) + 2), len(candidates) - pos)
                 batch = candidates[pos : pos + batch_sz]
                 pos += batch_sz
                 probed += len(batch)
 
-                probe_results = _probe_candidate_batch(batch, proxy_url, fallback_proxies, verify_fn)
-                for (ge, item, det, cookie, hatch_tok), res in zip(batch, probe_results):
+                for cand, res in zip(batch, _probe_candidate_batch(batch, proxy_url, fallback_proxies, verify_fn)):
                     if len(added_labels) >= needed:
                         break
-                    if not (res.active and is_valid_vm_id(res.vm_id)) or res.vm_id in existing_vms:
+                    if not (res.active and is_valid_vm_id(res.vm_id)) or res.vm_id in seen.vm_ids:
                         continue
-                    acc_id, slot_idx = _next_available_account_id(existing_ids, cursor_idx)
-                    res.account_id = acc_id
-                    cand = {
-                        "id": acc_id,
-                        "label": ge,
-                        "base_url": "https://muse.ai",
-                        "cookie": cookie,
-                        "proxy_url": _build_account_proxy(proxy_url, slot_idx),
-                        "vm_id": res.vm_id,
-                        "ws_url": res.ws_url or f"wss://{res.vm_id}.metaaivm.com/",
-                        "access_token": "",
-                        "notary_token": res.notary_token or "",
-                        "enabled": True,
-                    }
-                    accounts.append(cand)
-                    results.append(res)
-                    existing_ids.add(acc_id)
-                    existing_labels.add(ge)
-                    existing_hatch.add(hatch_tok)
-                    existing_vms.add(res.vm_id)
-                    cursor_idx = slot_idx + 1
-                    added_labels.append(ge)
-
-                    try:
-                        _mark_imported_to_gateway(mconn, ge, item, det, now_iso)
-                    except sqlite3.Error:
-                        pass
-                    if ge in avail_emails and shop_db.is_file():
-                        reserve_1b_for_studio(ge, shop_db=shop_db, state_dir=state_dir)
+                    cursor_idx = _commit_verified_candidate(
+                        mconn,
+                        cand,
+                        res,
+                        accounts=accounts,
+                        results=results,
+                        seen=seen,
+                        cursor_idx=cursor_idx,
+                        proxy_url=proxy_url,
+                        now_iso=now_iso,
+                        avail_emails=avail_emails,
+                        shop_db=shop_db,
+                        state_dir=state_dir,
+                    )
+                    added_labels.append(cand.email)
     except (sqlite3.Error, OSError):
         return added_labels
 
