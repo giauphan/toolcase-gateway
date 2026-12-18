@@ -315,7 +315,27 @@ fn unified_settings_hub_command_palette_and_muse_accounts_shell_contracts() {
         !dash_css.contains("grid-template-columns: 276px"),
         "dashboard.css must not allocate a second 276px vertical sidebar column"
     );
+    assert!(
+        !dash_css.contains("max-width: 1560px") && !dash_css.contains("max-width: 1380px"),
+        "dashboard.css main/.wrap must expand full fluid width without artificial max-width cap"
+    );
+    assert!(dash_css.contains("max-width: none;"));
     assert!(dash_css.contains("#view-providers.is-pinned-direct #provider-tabline"));
+
+    let (studio_head, studio_body) = send_req(
+        "GET",
+        "/gateway-ui/studio.css",
+        &[("Cookie", &cookie)],
+        b"",
+        store,
+    );
+    assert_eq!(studio_head.status, 200);
+    let studio_css = String::from_utf8_lossy(&studio_body);
+    assert!(
+        !studio_css.contains("max-width: 1080px") && !studio_css.contains("max-width: 860px"),
+        "studio.css .wrap/.wrap-narrow must expand full fluid width without artificial max-width cap"
+    );
+    assert!(studio_css.contains("max-width: none;"));
 
     let (js_head, js_body) = send_req(
         "GET",

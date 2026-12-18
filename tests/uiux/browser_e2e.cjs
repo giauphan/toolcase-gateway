@@ -198,13 +198,19 @@ async function harFailure(browser) {
 }
 
 async function moduleConfigAndDocsWorkflow(browser) {
-  const { context, page, pageErrors } = await newPage(browser, { width: 1440, height: 900 });
+  const { context, page, pageErrors } = await newPage(browser, { width: 1920, height: 1080 });
 
-  // 1. Module Configuration page (/modules/omniroute/config)
+  // 1. Module Configuration page (/modules/omniroute/config) — verify full fluid width on 1920px viewport
   await page.goto(`${baseUrl}/modules/omniroute/config`, { waitUntil: "domcontentloaded" });
   await page.locator("#dynamic-config-form").waitFor({ state: "visible" });
   await page.locator("#save-btn").waitFor({ state: "visible" });
   await page.waitForTimeout(250);
+  const cfgWrapBox = await page.locator("main.wrap").boundingBox();
+  assert.equal(
+    Boolean(cfgWrapBox && cfgWrapBox.width >= 1880),
+    true,
+    `Standalone studio .wrap must expand full fluid width on 1920px viewport (got ${cfgWrapBox ? cfgWrapBox.width : 0})`
+  );
   await page.screenshot({ path: path.join(SCREENSHOT_DIR, "module_config_desktop.png"), fullPage: true });
 
   // Theme toggle on module config
@@ -258,7 +264,11 @@ async function verifySingleSidebarAndPinnedMode(page) {
   assert.equal(await page.locator("#panel-jev").isVisible(), true);
   assert.equal(await page.locator("#provider-tabline").isVisible(), false);
   const panelBox = await page.locator("#panel-jev").boundingBox();
-  assert.equal(Boolean(panelBox && panelBox.x < 340), true, "Panel must sit flush beside main sidebar without a second sidebar or centering trench");
+  assert.equal(
+    Boolean(panelBox && panelBox.x < 340 && panelBox.width >= 1560),
+    true,
+    `Panel must sit flush beside main sidebar and stretch full fluid width on 1920px screen (got x=${panelBox ? panelBox.x : -1}, width=${panelBox ? panelBox.width : 0})`
+  );
   const providerSettingsLink = page.locator('.side-nav > [data-go="providers"]:not([data-tab])');
   assert.equal(
     await providerSettingsLink.evaluate((el) => el.classList.contains("active")),
@@ -281,13 +291,19 @@ async function verifySingleSidebarAndPinnedMode(page) {
 }
 
 async function dashboardOverviewAndNavigation(browser) {
-  const { context, page, pageErrors } = await newPage(browser, { width: 1440, height: 900 });
+  const { context, page, pageErrors } = await newPage(browser, { width: 1920, height: 1080 });
   await page.goto(`${baseUrl}/dashboard`, { waitUntil: "domcontentloaded" });
 
-  // 1. Verify Topbar & Shell
+  // 1. Verify Topbar, Shell & Full-Width Fluid Workspace on 1920px Monitor
   await page.locator(".brand").waitFor({ state: "visible" });
   assert.match(await page.locator(".brand-name").textContent(), /Gateway Dashboard/i);
   assert.equal(await page.locator("#view-overview").isVisible(), true);
+  const mainBox = await page.locator("#dashboard-main").boundingBox();
+  assert.equal(
+    Boolean(mainBox && mainBox.width >= 1630),
+    true,
+    `Dashboard main.wrap must expand full remaining viewport width beside 260px sidebar on 1920px screen (got ${mainBox ? mainBox.width : 0})`
+  );
 
   // 2. Verify Stats
   await page.locator("#omni-target").waitFor({ state: "visible" });
