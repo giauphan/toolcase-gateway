@@ -199,6 +199,8 @@
 
   let allModules = [];
   let renderedModules = [];
+  let activeProviderTabKey = "omni";
+  let providersPinnedDirectMode = false;
   let allCatalogItems = [];
   let cachedOverviewAccountRows = [];
   let activeAccountProviderFilter = "all";
@@ -267,31 +269,111 @@
     "settings-section": "settings"
   };
 
+  function resolveModuleTabKey(m) {
+    if (!m) return "";
+    return m.settings_tab || (m.id === "omniroute" ? "omni" : m.id);
+  }
+
+  function findModuleByTabKey(tabKey) {
+    if (!tabKey) return null;
+    return (allModules || []).find(function(m) {
+      return resolveModuleTabKey(m) === tabKey;
+    }) || null;
+  }
+
+  function findPinnedModuleByTab(tabKey) {
+    const m = findModuleByTabKey(tabKey);
+    return (m && m.menu_position === "sidebar") ? m : null;
+  }
+
+  function pushRouteHash(target, tab, isPinned) {
+    const nextHash = (target === "providers" && tab && isPinned)
+      ? ("provider-settings/" + encodeURIComponent(tab))
+      : target;
+    if (globalThis.history?.pushState) {
+      globalThis.history.pushState(null, "", "#" + nextHash);
+    } else {
+      globalThis.location.hash = nextHash;
+    }
+  }
+
+  function parseRouteHash(hash) {
+    const raw = (hash || "").replace(/^#/, "").trim();
+    const slashIdx = raw.indexOf("/");
+    const baseRaw = (slashIdx >= 0 ? raw.slice(0, slashIdx) : raw).toLowerCase();
+    const subTab = slashIdx >= 0 ? decodeURIComponent(raw.slice(slashIdx + 1)).trim() : "";
+    const view = ROUTE_ALIASES[baseRaw] || "overview";
+    if (baseRaw === "muse-settings") {
+      return { view: "providers", tab: "muse", pinnedDirect: false };
+    }
+    if (view === "providers" && subTab) {
+      return { view: "providers", tab: subTab, pinnedDirect: true };
+    }
+    return { view: view, tab: undefined, pinnedDirect: false };
+  }
+
   function normalizeRoute(hash) {
-    const raw = (hash || "").replace(/^#/, "").trim().toLowerCase();
-    return ROUTE_ALIASES[raw] || "overview";
+    return parseRouteHash(hash).view;
   }
 
   function getActiveProviderTabKey() {
+    if (activeProviderTabKey) return activeProviderTabKey;
     const activeTabEl = document.querySelector("#provider-tabline .tab.active");
     return activeTabEl ? activeTabEl.dataset.provider : "omni";
   }
 
   function isNavItemActiveForView(item, key, currentTab) {
     if (item.dataset.go !== key) return false;
-    if (key === "providers" && item.dataset.tab) {
-      return item.dataset.tab === currentTab;
+    if (key !== "providers") return true;
+    if (item.dataset.tab) {
+      return providersPinnedDirectMode && item.dataset.tab === currentTab;
     }
-    return true;
+    return !providersPinnedDirectMode;
+  }
+
+  function resolveBreadcrumbLabel(key) {
+    if (key === "providers" && providersPinnedDirectMode) {
+      const pinnedMod = findModuleByTabKey(getActiveProviderTabKey());
+      const modTitle = pinnedMod ? (pinnedMod.short_name || pinnedMod.name || pinnedMod.id) : getActiveProviderTabKey();
+      return "Gateway / Pinned Providers / " + modTitle;
+    }
+    return breadcrumbMap[key] || "Gateway / Overview";
   }
 
   function updateBreadcrumb(key) {
     const breadcrumb = byId("dashboard-breadcrumb");
     if (!breadcrumb) return;
-    const label = breadcrumbMap[key] || "Gateway / Overview";
+    const label = resolveBreadcrumbLabel(key);
     const parts = label.split(" / ");
     const last = parts.pop();
     breadcrumb.innerHTML = escapeHtml(parts.join(" / ")) + " / <span class=\"breadactive\">" + escapeHtml(last) + "</span>";
+  }
+
+  function syncSidebarNavHighlight(key, currentTab) {
+    document.querySelectorAll(".navitem, .ui-nav-link").forEach(function(item) {
+      const active = isNavItemActiveForView(item, key, currentTab);
+      item.classList.toggle("active", active);
+      if (active) item.setAttribute("aria-current", "page");
+      else item.removeAttribute("aria-current");
+    });
+  }
+
+  function syncProvidersViewChrome() {
+    const currentTab = getActiveProviderTabKey();
+    views.providers?.classList.toggle("is-pinned-direct", providersPinnedDirectMode);
+    byId("pinned-all-providers-link")?.classList.toggle("u-hidden", !providersPinnedDirectMode);
+    const filterInput = byId("provider-settings-filter");
+    if (filterInput) {
+      const mod = providersPinnedDirectMode ? findModuleByTabKey(currentTab) : null;
+      const modName = mod ? (mod.short_name || mod.name || mod.id) : "";
+      filterInput.placeholder = modName
+        ? ("Filter " + modName + " fields...")
+        : "Filter providers or fields...";
+    }
+    if (views.providers?.classList.contains("visible")) {
+      syncSidebarNavHighlight("providers", currentTab);
+      updateBreadcrumb("providers");
+    }
   }
 
   function closeMobileSidebar() {
@@ -300,7 +382,14 @@
     byId("menubtn")?.setAttribute("aria-expanded", "false");
   }
 
-  function navigateTo(viewKey, tabKey) {
+  function resolveHubDefaultProviderTab() {
+    const cur = getActiveProviderTabKey();
+    if (cur && byId("tab-" + cur)) return cur;
+    const firstHubTab = document.querySelector("#provider-tabline .tab");
+    return firstHubTab?.dataset?.provider || "omni";
+  }
+
+  function navigateTo(viewKey, tabKey, opts) {
     const key = normalizeRoute(viewKey);
     Object.keys(views).forEach(function(k) {
       if (views[k]) {
@@ -308,21 +397,21 @@
       }
     });
 
-    if (key === "providers" && tabKey) {
-      switchProviderTab(tabKey);
+    if (key === "providers") {
+      const explicitPinned = opts && typeof opts.pinnedDirect === "boolean"
+        ? opts.pinnedDirect
+        : Boolean(tabKey && findPinnedModuleByTab(tabKey));
+      providersPinnedDirectMode = explicitPinned;
+      const nextTab = tabKey || (providersPinnedDirectMode ? getActiveProviderTabKey() : resolveHubDefaultProviderTab());
+      switchProviderTab(nextTab);
+      syncProvidersViewChrome();
+    } else {
+      syncSidebarNavHighlight(key, null);
+      updateBreadcrumb(key);
     }
 
-    const currentTab = key === "providers" ? (tabKey || getActiveProviderTabKey()) : null;
-    document.querySelectorAll(".navitem, .ui-nav-link").forEach(function(item) {
-      const active = isNavItemActiveForView(item, key, currentTab);
-      item.classList.toggle("active", active);
-      if (active) item.setAttribute("aria-current", "page");
-      else item.removeAttribute("aria-current");
-    });
-
-    updateBreadcrumb(key);
     closeMobileSidebar();
-    window.scrollTo(0, 0);
+    globalThis.scrollTo(0, 0);
   }
 
   function switchMuseSubSection(sectionKey) {
@@ -352,28 +441,24 @@
   }
 
   function switchProviderTab(providerId, museSubSection) {
+    activeProviderTabKey = providerId || "omni";
     document.querySelectorAll("#provider-tabline .tab").forEach(function(tab) {
-      const active = tab.dataset.provider === providerId;
+      const active = tab.dataset.provider === activeProviderTabKey;
       tab.classList.toggle("active", active);
       tab.setAttribute("aria-selected", active ? "true" : "false");
     });
 
     document.querySelectorAll(".provider-panel").forEach(function(panel) {
-      const isCurrent = panel.id === ("panel-" + providerId);
+      const isCurrent = panel.id === ("panel-" + activeProviderTabKey);
       panel.classList.toggle("is-hidden", !isCurrent);
     });
 
-    if (providerId === "muse" && museSubSection) {
+    if (activeProviderTabKey === "muse" && museSubSection) {
       switchMuseSubSection(museSubSection);
     }
 
     if (views.providers?.classList.contains("visible")) {
-      document.querySelectorAll("#sidebar-pinned-modules .navitem").forEach(function(item) {
-        const active = item.dataset.tab === providerId;
-        item.classList.toggle("active", active);
-        if (active) item.setAttribute("aria-current", "page");
-        else item.removeAttribute("aria-current");
-      });
+      syncSidebarNavHighlight("providers", activeProviderTabKey);
     }
 
     applyProviderSettingsFilter();
@@ -430,9 +515,14 @@
     const activePanel = document.querySelector(".provider-panel:not(.is-hidden)");
     const matchedFields = filterActivePanelFields(activePanel, query);
     if (metaEl) {
-      metaEl.textContent = query
-        ? ("Showing " + matchedFields + " matching field(s) · " + visibleTabs + " provider tab(s)")
-        : "All providers & fields shown";
+      metaEl.classList.toggle("u-hidden", !query);
+      if (!query) {
+        metaEl.textContent = "All providers & fields shown";
+      } else if (providersPinnedDirectMode) {
+        metaEl.textContent = matchedFields + " matching field(s)";
+      } else {
+        metaEl.textContent = matchedFields + " field(s) · " + visibleTabs + " tab(s)";
+      }
     }
   }
 
@@ -522,8 +612,9 @@
     closeCommandPalette();
     const topsearch = byId("topsearch");
     if (topsearch) topsearch.value = "";
-    window.location.hash = item.view;
-    navigateTo(item.view, item.tab);
+    const isPinnedCmd = Boolean(item.view === "providers" && item.tab && findPinnedModuleByTab(item.tab));
+    pushRouteHash(item.view, item.tab, isPinnedCmd);
+    navigateTo(item.view, item.tab, { pinnedDirect: isPinnedCmd });
     if (item.view === "providers" && item.tab === "muse" && item.museSec) {
       switchMuseSubSection(item.museSec);
     }
@@ -891,13 +982,15 @@
 
     const goEl = e.target.closest("[data-go]");
     if (goEl) {
+      e.preventDefault();
       if (moduleDetailDialog?.open) {
         moduleDetailDialog.close();
       }
       const target = goEl.dataset.go;
       const tab = goEl.dataset.tab;
-      window.location.hash = target;
-      navigateTo(target, tab);
+      const isPinnedItem = Boolean(goEl.closest("#sidebar-pinned-modules")) || Boolean(tab && findPinnedModuleByTab(tab));
+      pushRouteHash(target, tab, isPinnedItem);
+      navigateTo(target, tab, { pinnedDirect: isPinnedItem });
       return;
     }
 
@@ -907,7 +1000,9 @@
 
     const tabBtn = e.target.closest(".tabline .tab");
     if (tabBtn?.dataset?.provider) {
+      providersPinnedDirectMode = false;
       switchProviderTab(tabBtn.dataset.provider);
+      syncProvidersViewChrome();
     }
   });
 
@@ -1970,11 +2065,12 @@
     const isProvidersView = views.providers?.classList.contains("visible");
     sidebarPinned.innerHTML = "<div class=\"sidebar-label ui-sidebar-label\">PINNED PROVIDERS</div>" +
       pinned.map(function(m) {
-        const tabKey = m.settings_tab || (m.id === "omniroute" ? "omni" : m.id);
+        const tabKey = resolveModuleTabKey(m);
         const icon = m.icon || "◫";
         const displayName = m.short_name || m.name;
-        const isActive = Boolean(isProvidersView && currentTab === tabKey);
-        return "<a class=\"navitem ui-nav-link" + (isActive ? " active" : "") + "\" data-go=\"providers\" data-tab=\"" + escapeHtml(tabKey) + "\" href=\"#provider-settings\" title=\"" + escapeHtml(m.name) + "\"" + (isActive ? " aria-current=\"page\"" : "") + ">" +
+        const isActive = Boolean(isProvidersView && providersPinnedDirectMode && currentTab === tabKey);
+        const hrefHash = "#provider-settings/" + encodeURIComponent(tabKey);
+        return "<a class=\"navitem ui-nav-link" + (isActive ? " active" : "") + "\" data-go=\"providers\" data-tab=\"" + escapeHtml(tabKey) + "\" href=\"" + escapeHtml(hrefHash) + "\" title=\"" + escapeHtml(m.name) + "\"" + (isActive ? " aria-current=\"page\"" : "") + ">" +
           "<span class=\"navicon\" aria-hidden=\"true\">" + escapeHtml(icon) + "</span>" +
           "<span>" + escapeHtml(displayName) + "</span>" +
         "</a>";
@@ -1990,9 +2086,12 @@
     btn.setAttribute("role", "tab");
     btn.setAttribute("aria-selected", currentTab === m.id ? "true" : "false");
     btn.id = "tab-" + m.id;
+    const rawLabel = m.id === "muse-ai" ? "Muse AI (Standalone)" : (m.short_name || m.name || m.id);
+    const ns = m.namespace || ("/" + m.id);
+    btn.title = rawLabel + " (" + ns + ")";
     const icon = escapeHtml(m.icon || "◫");
-    const title = escapeHtml(m.short_name || m.name || m.id);
-    const sub = escapeHtml(m.namespace || ("/" + m.id));
+    const title = escapeHtml(rawLabel);
+    const sub = escapeHtml(ns);
     btn.innerHTML = "<span class=\"tab-ico\" aria-hidden=\"true\">" + icon + "</span>" +
       "<span class=\"tab-body\"><span class=\"tab-title\">" + title + "</span><span class=\"tab-sub\">" + sub + "</span></span>";
     return btn;
@@ -2075,21 +2174,26 @@
     };
 
     const dynamicModules = [];
+    const hubTabModules = [];
     (modules || []).forEach(function(m) {
       if (builtinTabMap[m.id]) {
         tabline.appendChild(builtinTabMap[m.id]);
       } else {
         dynamicModules.push(m);
+        const pos = m.menu_position || "providers";
+        if (pos !== "sidebar" && pos !== "hidden") {
+          hubTabModules.push(m);
+        }
       }
     });
 
-    if (dynamicModules.length > 0) {
+    if (hubTabModules.length > 0) {
       const divider = document.createElement("div");
       divider.className = "settings-rail-divider";
       divider.dataset.dynamic = "true";
-      divider.textContent = "Installed Modules";
+      divider.setAttribute("aria-hidden", "true");
       tabline.appendChild(divider);
-      dynamicModules.forEach(function(m) {
+      hubTabModules.forEach(function(m) {
         tabline.appendChild(createDynamicProviderRailButton(m, currentTab));
       });
     }
@@ -2098,7 +2202,8 @@
       return renderDynamicModulePanelHtml(m, moduleConfigs?.[m.id] || {}, currentTab);
     }).join("");
 
-    applyProviderSettingsFilter();
+    switchProviderTab(currentTab);
+    syncProvidersViewChrome();
   }
 
   function collectDynamicFormValues(dynForm) {
@@ -2703,6 +2808,11 @@
         renderMcpControlPlane(data.mcp || {});
         allModules = data.modules || [];
         allCatalogItems = data.catalog || [];
+        if (modulesCountBadge) {
+          const activeCount = allModules.filter(function(m) { return m.status === "enabled"; }).length;
+          modulesCountBadge.textContent = String(activeCount);
+          modulesCountBadge.title = activeCount + " enabled / " + allModules.length + " installed";
+        }
         renderDynamicProviderMenus(allModules, data.module_configs || {});
         filterModules();
         renderCatalog(allCatalogItems);
@@ -3400,11 +3510,8 @@
 
   const GatewayConsole = {
     syncHashNavigation: function() {
-      const hash = window.location.hash;
-      const raw = (hash || "").replace(/^#/, "").trim().toLowerCase();
-      const targetKey = normalizeRoute(hash);
-      const tab = raw === "muse-settings" ? "muse" : undefined;
-      navigateTo(targetKey, tab);
+      const route = parseRouteHash(globalThis.location.hash);
+      navigateTo(route.view, route.tab, { pinnedDirect: route.pinnedDirect });
     },
     start: function() {
       document.documentElement.classList.add("ui-shell-ready");
@@ -3421,8 +3528,10 @@
       initJevConfigForm();
       initAddAccountForm();
       initAuthPasswordForm();
-      this.syncHashNavigation();
-      window.addEventListener("hashchange", this.syncHashNavigation.bind(this));
+      const boundSyncHash = this.syncHashNavigation.bind(this);
+      boundSyncHash();
+      globalThis.addEventListener("hashchange", boundSyncHash);
+      globalThis.addEventListener("popstate", boundSyncHash);
       loadOverview();
     }
   };
