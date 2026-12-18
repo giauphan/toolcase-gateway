@@ -178,13 +178,15 @@ a:hover {
 
 /* PAGE CONTAINER */
 .wrap {
-  max-width: 1080px;
-  margin: 0 auto;
-  padding: var(--sp-32) var(--sp-24) var(--sp-64);
+  max-width: none;
+  width: 100%;
+  margin: 0;
+  padding: var(--sp-24) var(--sp-32) var(--sp-64);
 }
 
 .wrap-narrow {
-  max-width: 860px;
+  max-width: none;
+  width: 100%;
 }
 
 .header-box {
@@ -235,7 +237,7 @@ a:hover {
   margin: 0;
   font-size: 14px;
   line-height: 20px;
-  max-width: 68ch;
+  max-width: none;
 }
 
 /* KPI STAT CARDS (Muse Multi-Account Manager & Studio Summaries) */
@@ -815,7 +817,7 @@ code {
   line-height: 20px;
   color: var(--text-secondary);
   margin: 0 0 var(--sp-12);
-  max-width: 68ch;
+  max-width: none;
 }
 
 .doc-prose li {

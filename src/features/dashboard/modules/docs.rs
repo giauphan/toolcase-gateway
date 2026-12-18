@@ -344,7 +344,7 @@ fn generate_doc_page_html(desc: &ModuleDescriptor) -> String {
 <title>{name} Documentation — Toolcase Gateway</title>
 <link rel="icon" type="image/svg+xml" href="/gateway-ui/favicon.svg">
 <link rel="stylesheet" href="/gateway-ui/tokens.css?v=1">
-<link rel="stylesheet" href="/gateway-ui/studio.css?v=2">
+<link rel="stylesheet" href="/gateway-ui/studio.css?v=5">
 <script defer src="/gateway-ui/auth.js?v=2"></script>
 <script defer src="/gateway-ui/studio.js?v=2"></script>
 <style>

@@ -98,7 +98,7 @@ button:disabled {
 .top-search-wrap {
   position: relative;
   flex: 1;
-  max-width: 440px;
+  max-width: 560px;
   margin-left: var(--sp-8);
 }
 
@@ -421,7 +421,7 @@ button:disabled {
 /* MAIN CONTENT */
 main, .wrap {
   margin: 0;
-  max-width: 1560px;
+  max-width: none;
   min-width: 0;
   padding: var(--sp-24) var(--sp-32) var(--sp-64);
   width: 100%;
@@ -456,7 +456,7 @@ h1 {
   font-weight: 700;
   letter-spacing: -0.025em;
   margin: 0 0 var(--sp-8);
-  max-width: 680px;
+  max-width: none;
 }
 
 h2 {
@@ -479,7 +479,7 @@ h3 {
   font-size: 14px;
   line-height: 20px;
   margin: 0;
-  max-width: 68ch;
+  max-width: none;
 }
 
 .actions {
@@ -652,7 +652,7 @@ h3 {
   font-size: 14px;
   line-height: 20px;
   margin: var(--sp-8) 0 var(--sp-16);
-  max-width: 68ch;
+  max-width: none;
 }
 
 .hint, .field-hint {
@@ -1923,7 +1923,7 @@ body.dark #toast.toast-err {
   font-size: 12px;
   line-height: 16px;
   margin-top: var(--sp-16);
-  max-width: 68ch;
+  max-width: none;
 }
 
 .mobile-only {
