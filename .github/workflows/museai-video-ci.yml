@@ -246,6 +246,11 @@ jobs:
           GW_TMP="$(mktemp -d)"
           GW_PID=""
           cleanup() {
+            rc=$?
+            if [ "$rc" -ne 0 ] && [ -f "$GW_TMP/gw.log" ]; then
+              echo "=== Gateway server log ==="
+              cat "$GW_TMP/gw.log" || true
+            fi
             if [ -n "$GW_PID" ] && kill -0 "$GW_PID" 2>/dev/null; then
               kill "$GW_PID" || true
             fi
@@ -261,22 +266,26 @@ jobs:
           )
 
           export NODE_PATH="$PW_DIR/node_modules"
-          export PLAYWRIGHT_EXECUTABLE_PATH="$(NODE_PATH="$PW_DIR/node_modules" node -e 'console.log(require("playwright").chromium.executablePath())')"
+          export PLAYWRIGHT_MODULE="$PW_DIR/node_modules/playwright"
+          export PLAYWRIGHT_EXECUTABLE_PATH="$(node -e 'console.log(require(process.env.PLAYWRIGHT_MODULE).chromium.executablePath())')"
 
           cat > "$GW_TMP/.env" <<'EOF'
-          GW_HOST=127.0.0.1
-          GW_PORT=28130
+          GW_LISTEN_HOST=127.0.0.1
+          GW_LISTEN_PORT=28130
           GW_UI_AUTH_ENABLED=true
           EOF
           chmod 600 "$GW_TMP/.env"
 
           (
             cd "$GW_TMP"
-            GW_STATE_DIR="$GW_TMP/.gw_state" "$GITHUB_WORKSPACE/target/debug/toolcase-gateway" >"$GW_TMP/gw.log" 2>&1
+            GW_ENV_FILE="$GW_TMP/.env" \
+            GW_STATE_DIR="$GW_TMP/.gw_state" \
+            GW_ENCRYPTION_KEY="$(openssl rand -hex 32)" \
+              "$GITHUB_WORKSPACE/target/debug/toolcase-gateway" >"$GW_TMP/gw.log" 2>&1
           ) &
           GW_PID=$!
 
-          for _ in $(seq 1 40); do
+          for _ in $(seq 1 60); do
             if curl -fsS http://127.0.0.1:28130/api/v1/auth/status >/dev/null 2>&1; then
               break
             fi
