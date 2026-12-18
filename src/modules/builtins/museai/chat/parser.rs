@@ -1,5 +1,23 @@
 use super::stream::MuseChatStream;
+use crate::providers::museai::media::ArtifactWait;
 use crate::providers::museai::video::{extract_url_from_text, is_raw_video_artifact_url};
+
+/// Fine-grained classification of Muse quota, rolling 7-day video limit, and region blocks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MuseLimitKind {
+    /// Rolling 7-day video generation limit (`HTTP 429` / `"weekly video generation limit"` / `"last 7 days"`).
+    /// Blocks video only; Chat and Image continue working.
+    VideoRolling7DayCap,
+    /// Legacy or transitional 24-hour video generation limit. Blocks video only.
+    VideoDaily24hCap,
+    /// Video-specific quota/cap without weekly/daily qualifier. Blocks video only.
+    VideoScopedCap,
+    /// Permanent account country/region video generation restriction (`HTTP 403` / `"country/region"`).
+    /// Blocks video permanently on this account; Chat and Image continue working.
+    VideoRegionUnsupported,
+    /// Account-wide weekly token or general credit/rate exhaustion (`HTTP 412` / token limit).
+    GlobalTokenOrRateLimit,
+}
 
 fn is_ignorable_event(val: &serde_json::Value) -> bool {
     if let Some(event) = val.get("event").and_then(|e| e.as_str()) {
@@ -45,11 +63,7 @@ fn extract_transcript_messages(messages: &[serde_json::Value]) -> Option<String>
             combined.push_str(text);
         }
     }
-    if !combined.is_empty() {
-        Some(combined)
-    } else {
-        None
-    }
+    (!combined.is_empty()).then_some(combined)
 }
 
 fn extract_payload_content(val: &serde_json::Value) -> Option<String> {
@@ -84,11 +98,7 @@ fn extract_fallback_video_text(val: &serde_json::Value) -> Option<String> {
         })
         .or_else(|| val.get("fallback_text").and_then(|f| f.as_str()))?;
 
-    if !fallback.is_empty() {
-        Some(format!("\nVideo: {fallback}\n"))
-    } else {
-        None
-    }
+    (!fallback.is_empty()).then(|| format!("\nVideo: {fallback}\n"))
 }
 
 fn extract_array_contents(val: &serde_json::Value, key: &str) -> Option<String> {
@@ -99,11 +109,7 @@ fn extract_array_contents(val: &serde_json::Value, key: &str) -> Option<String> 
             combined.push_str(&text);
         }
     }
-    if !combined.is_empty() {
-        Some(combined)
-    } else {
-        None
-    }
+    (!combined.is_empty()).then_some(combined)
 }
 
 pub fn parse_assistant_content_from_json(val: &serde_json::Value) -> Option<String> {
@@ -167,11 +173,7 @@ fn inspect_video_candidate(s: &str) -> Option<String> {
     } else {
         String::new()
     };
-    if !candidate.is_empty() && is_raw_video_artifact_url(&candidate) {
-        Some(candidate)
-    } else {
-        None
-    }
+    (!candidate.is_empty() && is_raw_video_artifact_url(&candidate)).then_some(candidate)
 }
 
 fn inspect_image_candidate(s: &str) -> Option<String> {
@@ -331,6 +333,83 @@ pub fn explicit_video_refusal(text: &str) -> bool {
     mentions_video_action && mentions_inability
 }
 
+/// Detects country/region video generation blocks (`HTTP 403` / `"country/region"` / `"所在地区不支持视频"`).
+pub fn is_muse_video_region_unsupported_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    const REGION_PHRASES: &[&str] = &[
+        "not available for the country/region",
+        "not available for the country",
+        "not available in your country",
+        "not available in your region",
+        "not available in the country",
+        "not supported in your country",
+        "not supported in your region",
+        "muse video region blocked",
+    ];
+    if REGION_PHRASES.iter().any(|p| lower.contains(p)) {
+        return true;
+    }
+    text.contains("所在地区不支持视频") || text.contains("地区不支持视频生成")
+}
+
+/// Classifies quota, rolling 7-day video limit, 24h video limit, and region restriction messages.
+pub fn classify_muse_limit_text(text: &str, wait: ArtifactWait) -> Option<MuseLimitKind> {
+    if is_muse_video_region_unsupported_text(text) {
+        return Some(MuseLimitKind::VideoRegionUnsupported);
+    }
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("http 412")
+        || lower.contains("out of credits")
+        || lower.contains("no credits remaining")
+        || lower.contains("credits exhausted")
+        || lower.contains("token limit")
+        || lower.contains("token quota")
+    {
+        return Some(MuseLimitKind::GlobalTokenOrRateLimit);
+    }
+
+    let mentions_video = lower.contains("video") || wait == ArtifactWait::Video;
+    let is_7d = lower.contains("weekly video generation limit")
+        || lower.contains("video limit for the last 7 days")
+        || lower.contains("video limit for the past 7 days")
+        || lower.contains("7-day")
+        || lower.contains("7 day")
+        || lower.contains("last 7 days")
+        || (lower.contains("weekly") && lower.contains("video") && lower.contains("limit"));
+    if is_7d && mentions_video {
+        return Some(MuseLimitKind::VideoRolling7DayCap);
+    }
+
+    let is_24h = lower.contains("24-hour")
+        || lower.contains("24 hour")
+        || lower.contains("24 hours")
+        || lower.contains("daily video")
+        || lower.contains("daily limit")
+        || lower.contains("reached your daily")
+        || lower.contains("try again tomorrow")
+        || lower.contains("come back tomorrow");
+    if is_24h && mentions_video {
+        return Some(MuseLimitKind::VideoDaily24hCap);
+    }
+
+    if !is_muse_quota_or_rate_limit_text(text) {
+        return None;
+    }
+
+    let explicit_video_cap = lower.contains("video limit")
+        || lower.contains("video generation limit")
+        || lower.contains("video quota")
+        || lower.contains("video_quota")
+        || lower.contains("too many videos")
+        || lower.contains("limit for video")
+        || lower.contains("maximum number of videos");
+    if explicit_video_cap {
+        return Some(MuseLimitKind::VideoScopedCap);
+    }
+
+    Some(MuseLimitKind::GlobalTokenOrRateLimit)
+}
+
 /// Detects Muse account/VM quota, usage-limit, credit exhaustion, or rate-limit responses.
 pub fn is_muse_quota_or_rate_limit_text(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
@@ -340,6 +419,9 @@ pub fn is_muse_quota_or_rate_limit_text(text: &str) -> bool {
         "rate-limit",
         "usage limit",
         "daily limit",
+        "weekly limit",
+        "weekly video generation limit",
+        "video limit for the last 7 days",
         "generation limit",
         "video limit",
         "image limit",
@@ -356,6 +438,7 @@ pub fn is_muse_quota_or_rate_limit_text(text: &str) -> bool {
         "reached your limit",
         "reached the limit",
         "reached your daily",
+        "reached your weekly",
         "hit your limit",
         "hit the limit",
         "exceeded your limit",
@@ -386,7 +469,7 @@ pub fn is_muse_quota_or_rate_limit_json(val: &serde_json::Value) -> bool {
             return false;
         }
         match v {
-            serde_json::Value::Number(n) => n.as_u64() == Some(429),
+            serde_json::Value::Number(n) => matches!(n.as_u64(), Some(412 | 429)),
             serde_json::Value::String(s) => {
                 let l = s.to_ascii_lowercase();
                 matches!(
@@ -397,6 +480,7 @@ pub fn is_muse_quota_or_rate_limit_json(val: &serde_json::Value) -> bool {
                         | "quota_exceeded"
                         | "vm_limit"
                         | "capacity_unavailable"
+                        | "412"
                         | "429"
                 ) || is_muse_quota_or_rate_limit_text(&l)
             }

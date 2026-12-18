@@ -57,7 +57,7 @@ fn spawn_pipe_reader<R: io::Read + Send + 'static>(pipe: Option<R>) -> thread::J
     })
 }
 
-fn run_command_with_timeout(cmd: &mut Command, timeout: Duration) -> io::Result<Output> {
+pub(crate) fn run_command_with_timeout(cmd: &mut Command, timeout: Duration) -> io::Result<Output> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -73,7 +73,6 @@ fn run_command_with_timeout(cmd: &mut Command, timeout: Duration) -> io::Result<
         }
     })?;
 
-    // Drain stdout and stderr concurrently so >64 KiB output cannot deadlock the child process.
     let stdout_handle = spawn_pipe_reader(child.stdout.take());
     let stderr_handle = spawn_pipe_reader(child.stderr.take());
 
@@ -227,7 +226,6 @@ pub struct VideoMediaMetadata {
     pub has_audio: bool,
 }
 
-/// Probes dimensions, duration, audio presence, and file size of a local MP4 for Telegram `sendVideo`.
 pub fn probe_local_video_metadata(video_path: &Path) -> Option<VideoMediaMetadata> {
     let file_size_bytes = fs::metadata(video_path).ok()?.len();
     if file_size_bytes == 0 {
@@ -271,20 +269,18 @@ pub fn load_or_probe_local_video_metadata(video_path: &Path) -> Option<VideoMedi
 }
 
 fn thumbnail_transcode_lock(thumb_path: &Path) -> &'static std::sync::Mutex<()> {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    use std::sync::{Mutex, OnceLock};
     const STRIPES: usize = 64;
-    static LOCKS: OnceLock<[Mutex<()>; STRIPES]> = OnceLock::new();
-    let table = LOCKS.get_or_init(|| std::array::from_fn(|_| Mutex::new(())));
-    let mut hasher = DefaultHasher::new();
-    thumb_path.hash(&mut hasher);
-    let idx = usize::try_from(hasher.finish() % (STRIPES as u64)).unwrap_or(0);
-    &table[idx]
+    static LOCKS: std::sync::OnceLock<[std::sync::Mutex<()>; STRIPES]> = std::sync::OnceLock::new();
+    let stripes = LOCKS.get_or_init(|| std::array::from_fn(|_| std::sync::Mutex::new(())));
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in thumb_path.to_string_lossy().as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    let idx = usize::try_from(hash & ((STRIPES - 1) as u64)).unwrap_or(0);
+    &stripes[idx]
 }
 
-/// Generates or returns a cached Telegram-compatible JPEG thumbnail (`<= 320px`, `< 200 KB`).
-/// Guarded by a 64-stripe singleflight lock to prevent concurrent `ffmpeg` thumbnail stampedes.
 pub fn ensure_video_thumbnail_jpeg(video_path: &Path, thumb_path: &Path) -> io::Result<PathBuf> {
     if thumb_path.is_file() && fs::metadata(thumb_path).is_ok_and(|m| m.len() > 0) {
         return Ok(thumb_path.to_path_buf());
@@ -380,7 +376,6 @@ pub fn extract_last_frame_png(video_path: &Path) -> io::Result<Vec<u8>> {
     }
 
     if !extracted {
-        // Only ultra-short (<0.25s) single-frame clips fall back to unseeked extraction.
         let mut fallback = Command::new("ffmpeg");
         fallback
             .args(["-y", "-loglevel", "error", "-i"])
@@ -510,7 +505,6 @@ fn run_normalized_reencode_concat(
 
     let mut filter = String::with_capacity(clip_paths.len() * 160);
     for (idx, path) in clip_paths.iter().enumerate() {
-        // Preserve Muse's native 24 fps cadence instead of forcing 24->30 fps judder.
         filter.push_str(&format!(
             "[{idx}:v]scale={target_w}:{target_h}:force_original_aspect_ratio=increase,\
              crop={target_w}:{target_h},setsar=1,fps=24,format=yuv420p[v{idx}];"
@@ -518,7 +512,7 @@ fn run_normalized_reencode_concat(
         if any_have_audio {
             let clip_has_audio = profiles
                 .get(idx)
-                .and_then(|p| p.as_ref())
+                .and_then(Option::as_ref)
                 .is_some_and(|prof| prof.has_audio);
             if clip_has_audio {
                 filter.push_str(&format!(
@@ -553,7 +547,6 @@ fn run_normalized_reencode_concat(
     if any_have_audio {
         cmd.args(["-map", "[outa]", "-c:a", "aac", "-ac", "2", "-b:a", "128k"]);
     }
-    // Cap video bitrate at 4.5 Mbps so 60s stitched videos remain safely under Telegram's 50 MB Bot API limit.
     cmd.args([
         "-c:v",
         "libx264",
@@ -585,13 +578,13 @@ fn run_normalized_reencode_concat(
     Ok(())
 }
 
-/// Concatenates one or more local MP4 clips sequentially into `output_path` atomically.
+/// Maximum MP4 size kept un-transcoded so 30s–60s Muse Video 2 clips stay safely under Telegram Bot API's 50 MB `sendVideo` cap.
+pub const TELEGRAM_SAFE_VIDEO_MAX_BYTES: u64 = 45 * 1024 * 1024;
+
 pub fn stitch_video_clips(clip_paths: &[PathBuf], output_path: &Path) -> io::Result<()> {
     stitch_video_clips_with_aspect(clip_paths, output_path, None)
 }
 
-/// Concatenates local MP4 clips sequentially into `output_path` and normalizes aspect ratio
-/// if any clip diverges from `requested_aspect_ratio`.
 pub fn stitch_video_clips_with_aspect(
     clip_paths: &[PathBuf],
     output_path: &Path,
@@ -628,16 +621,23 @@ pub fn stitch_video_clips_with_aspect(
         None => true,
     };
 
-    if clip_paths.len() == 1 && matches_target_aspect {
+    let total_input_bytes: u64 = clip_paths
+        .iter()
+        .filter_map(|p| fs::metadata(p).ok().map(|m| m.len()))
+        .sum();
+    let within_tg_limit = total_input_bytes <= TELEGRAM_SAFE_VIDEO_MAX_BYTES;
+
+    if clip_paths.len() == 1 && matches_target_aspect && within_tg_limit {
         fs::copy(&clip_paths[0], &tmp_out)?;
         return finalize_stitched_output(&tmp_out, output_path);
     }
 
     let compatible_for_copy = matches_target_aspect
+        && within_tg_limit
         && clip_paths.len() > 1
         && profiles
             .first()
-            .and_then(|p| p.as_ref())
+            .and_then(Option::as_ref)
             .is_some_and(|first| {
                 profiles
                     .iter()
@@ -671,7 +671,6 @@ pub fn stitch_video_clips_with_aspect(
     finalize_stitched_output(&tmp_out, output_path)
 }
 
-/// Ensures an existing local MP4 matches `requested_aspect_ratio` (no-op if already matching).
 pub fn ensure_video_aspect_ratio(
     video_path: &Path,
     requested_aspect_ratio: &str,
@@ -685,7 +684,10 @@ pub fn ensure_video_aspect_ratio(
     let Some(prof) = probe_clip_profile(video_path) else {
         return Ok(());
     };
-    if profile_matches_aspect_ratio(&prof, tw, th) {
+    let oversized = fs::metadata(video_path)
+        .map(|m| m.len() > TELEGRAM_SAFE_VIDEO_MAX_BYTES)
+        .unwrap_or(false);
+    if profile_matches_aspect_ratio(&prof, tw, th) && !oversized {
         return Ok(());
     }
     let clips = [video_path.to_path_buf()];

@@ -4,9 +4,10 @@ pub use crate::providers::museai::media::{
     is_vm_media_url, trim_trailing_punct, url_authority,
 };
 
-pub const SUPPORTED_MODELS: [&str; 10] = [
+pub const SUPPORTED_MODELS: [&str; 11] = [
     "muse",
     "muse-video",
+    "muse-video-2",
     "gen-3",
     "gen-2",
     "kling",
@@ -72,7 +73,12 @@ pub fn build_video_prompt_with_attachments(
     duration: u64,
     attachments: &[String],
 ) -> String {
-    let _ = (model, duration);
+    let _ = model;
+    let dur_prefix = if duration > 10 {
+        format!("{duration}-second ")
+    } else {
+        String::new()
+    };
     let ar_clause = format_aspect_ratio_instruction(aspect_ratio);
     let with_ar = if ar_clause.is_empty() {
         String::new()
@@ -81,17 +87,17 @@ pub fn build_video_prompt_with_attachments(
     };
     if attachments.is_empty() {
         format!(
-            "Create a video{with_ar} from this description if video generation is available: \"{prompt}\". Return a video artifact link when ready. Do not change sharing permissions."
+            "Create a {dur_prefix}video{with_ar} from this description if video generation is available: \"{prompt}\". Return a video artifact link when ready. Do not change sharing permissions."
         )
     } else if attachments.len() == 1 {
         format!(
-            "Create a video{with_ar} animated from this reference image ({}) and description if video generation is available: \"{prompt}\". Return a video artifact link when ready. Do not change sharing permissions.",
+            "Create a {dur_prefix}video{with_ar} animated from this reference image ({}) and description if video generation is available: \"{prompt}\". Return a video artifact link when ready. Do not change sharing permissions.",
             attachments[0]
         )
     } else {
         let refs = attachments.join(", ");
         format!(
-            "Create a video{with_ar} animated from these reference images ({refs}) and description if video generation is available: \"{prompt}\". Return a video artifact link when ready. Do not change sharing permissions."
+            "Create a {dur_prefix}video{with_ar} animated from these reference images ({refs}) and description if video generation is available: \"{prompt}\". Return a video artifact link when ready. Do not change sharing permissions."
         )
     }
 }
@@ -177,7 +183,7 @@ pub fn has_supported_video_extension(url: &str) -> bool {
 
 pub fn normalize_video_model(model: &str) -> &str {
     match model {
-        "muse-video" | "muse" => "muse-video",
+        "muse-video" | "muse-video-2" | "muse" => "muse-video",
         "gen-3" | "gen-2" | "kling" | "gen-4" | "gen-4.5" | "gen-4-turbo" | "aleph-2.0"
         | "ruby" => "muse-video",
         _ => model,

@@ -4,12 +4,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<meta name="description" content="Manage multiple Muse AI round-robin accounts: add, edit, import HAR, enable/disable, reset cooldowns, and delete.">
+<meta name="description" content="Manage multiple Muse AI round-robin accounts: add, edit, import HAR, enable/disable, inspect 7-day video quota, reset cooldowns, and delete.">
 <title>Muse Accounts — Multi-Account Pool Manager — Toolcase Gateway</title>
 <link rel="icon" type="image/svg+xml" href="/gateway-ui/favicon.svg">
 <link rel="stylesheet" href="/gateway-ui/tokens.css?v=4">
 <link rel="stylesheet" href="/gateway-ui/dashboard.css?v=7">
-<link rel="stylesheet" href="/gateway-ui/studio.css?v=5">
+<link rel="stylesheet" href="/gateway-ui/studio.css?v=6">
 <script defer src="/gateway-ui/auth.js?v=4"></script>
 </head>
 <body>
@@ -53,7 +53,7 @@
     <div class="header-box-row">
       <div>
         <h1 class="ui-hero-title">Muse Multi-Account Manager <span class="badge-studio">Pool</span></h1>
-        <p class="subtitle">Add, edit, import HARs, toggle, reset cooldowns, and remove Muse AI accounts sharing round-robin traffic across chat, image, and video endpoints.</p>
+        <p class="subtitle">Add, edit, import HARs, toggle, monitor rolling 7-day video quotas, reset capability-scoped cooldowns, and remove Muse AI accounts.</p>
       </div>
       <div class="btns">
         <a href="/dashboard#muse-settings" class="btn-secondary">Muse Subsystem Settings</a>
@@ -68,11 +68,15 @@
       <div class="kpi-value tabular-nums" id="kpi-total">0</div>
     </div>
     <div class="kpi kpi-ok">
-      <div class="kpi-label">Healthy</div>
+      <div class="kpi-label">Healthy (Chat/Img)</div>
       <div class="kpi-value tabular-nums" id="kpi-healthy">0</div>
     </div>
+    <div class="kpi kpi-ok">
+      <div class="kpi-label">Video Ready</div>
+      <div class="kpi-value tabular-nums" id="kpi-video-ready">0</div>
+    </div>
     <div class="kpi kpi-warn">
-      <div class="kpi-label">On Cooldown</div>
+      <div class="kpi-label">Cooldown (Global / Vid)</div>
       <div class="kpi-value tabular-nums" id="kpi-cooldown">0</div>
     </div>
     <div class="kpi">
@@ -86,6 +90,7 @@
       <h2 id="hdr-pool-list">1. Registered Muse Accounts</h2>
       <div class="btns">
         <button type="button" class="btn secondary" id="btn-refresh">⟳ Refresh</button>
+        <button type="button" class="btn secondary" id="btn-reset-video">Reset Video Cooldowns</button>
         <button type="button" class="btn secondary" id="btn-reset-all">Reset All Cooldowns</button>
       </div>
     </div>
@@ -98,12 +103,13 @@
             <th scope="col">Label &amp; ID</th>
             <th scope="col">VM ID &amp; WebSocket</th>
             <th scope="col">Credentials</th>
+            <th scope="col">7d Video Quota</th>
             <th scope="col">Status</th>
             <th scope="col">Actions</th>
           </tr>
         </thead>
         <tbody id="accounts-tbody">
-          <tr><td colspan="5" class="empty-hint">Loading Muse accounts…</td></tr>
+          <tr><td colspan="6" class="empty-hint">Loading Muse accounts…</td></tr>
         </tbody>
       </table>
     </div>
@@ -245,6 +251,6 @@
 </main>
 
 <script src="/gateway-ui/studio.js?v=4"></script>
-<script src="/gateway-ui/muse-accounts.js?v=4"></script>
+<script src="/gateway-ui/muse-accounts.js?v=5"></script>
 </body>
 </html>

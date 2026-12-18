@@ -110,6 +110,13 @@ pub(super) fn build_muse_account_pool(
     if pool.account_count() == 0 {
         pool.upsert_default_from_config(config);
     }
+    if let Some(db_path) = storage.sqlite_db_path() {
+        if let Ok(ledger) =
+            crate::providers::museai::accounts::MuseVideoLedger::open(db_path, "mod_muse_ai__")
+        {
+            pool.attach_ledger(Arc::new(ledger));
+        }
+    }
     pool
 }
 
@@ -201,7 +208,6 @@ fn apply_persistent_fallback(
     if let Some(ref enabled_map) = persistent.enabled_modules {
         reg.apply_enablement_map(enabled_map);
     }
-    // Re-apply SQLite stored module status to ensure SQLite remains authoritative for personal modules
     apply_stored_module_statuses(reg, stored_modules);
 
     if let Some(ref pos_map) = persistent.module_positions {
@@ -222,16 +228,13 @@ pub(super) fn build_module_registry(
     reg.set_uninstalled(uninstalled);
     let stored_modules = storage.get_stored_modules().unwrap_or_default();
 
-    // 1. Authoritative hydration from SQLite modules table
     hydrate_stored_modules(&mut reg, &stored_modules, Some(storage));
 
-    // 2. Discover modules on disk (addons, modules dir)
     let discovered = crate::gateway::installer::scan_and_register_modules(&mut reg, state_dir);
     for manifest in &discovered {
         let _ = storage.save_module_with_status(manifest, true);
     }
 
-    // 3. Fallback / supplementary configurations from persistent config (positions, configs, built-in enablement)
     if let Some(persistent) = persistent {
         apply_persistent_fallback(&mut reg, persistent, &stored_modules);
     }

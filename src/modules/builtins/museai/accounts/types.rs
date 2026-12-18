@@ -1,5 +1,7 @@
 //! Domain entities, session cache model, and environment parsing for Muse AI accounts.
 
+use super::cooldown::{AccountQuotaState, PoolCapability};
+use super::ledger::AccountVideoWindowStats;
 use crate::config::Config;
 use sha2::{Digest, Sha256};
 use std::time::{Duration, Instant};
@@ -77,8 +79,6 @@ impl MuseAccount {
             out.museai_base_url = self.base_url.clone();
         }
         out.museai_cookie = self.cookie.clone();
-        // Never inherit another account's WebSocket URL when this account leaves ws_url blank;
-        // session bootstrap will auto-detect this account's own endpoint_url from /api/session.
         out.museai_ws_url = self.ws_url.clone();
         out.museai_vm_id = self.vm_id.clone();
         out.museai_access_token = self.access_token.clone();
@@ -184,8 +184,18 @@ pub struct MuseAccountSummary {
     pub in_flight: usize,
     pub on_cooldown: bool,
     pub cooldown_remaining_secs: u64,
+    pub video_eligible: bool,
+    pub on_video_cooldown: bool,
+    pub video_cooldown_remaining_secs: u64,
+    pub video_region_blocked: bool,
+    pub clips_7d: u32,
+    pub seconds_7d: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_video_slot_at: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_video_error: Option<String>,
 }
 
 /// Parses `GW_MUSEAI_ACCOUNTS` (JSON array) or `GW_MUSEAI_COOKIES` (newline-separated `label:cookie` or `cookie`).
@@ -258,24 +268,24 @@ pub fn parse_labeled_cookie_line(
 }
 
 impl MuseAccountSummary {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn from_state(
         account: &MuseAccount,
         cached_session: Option<&CachedMuseSession>,
         ttl: u64,
         in_flight: usize,
-        cooldown_until: Option<std::time::Instant>,
-        last_error: Option<&String>,
-        now: std::time::Instant,
+        quota: &AccountQuotaState,
+        window: AccountVideoWindowStats,
+        now: Instant,
     ) -> Self {
-        let on_cooldown = cooldown_until.is_some_and(|until| until > now);
-        let remaining = if on_cooldown {
-            cooldown_until
-                .and_then(|until| until.checked_duration_since(now))
-                .map(|d| d.as_secs())
-                .unwrap_or(0)
-        } else {
-            0
-        };
+        let on_cooldown = quota.is_on_global_cooldown(now);
+        let remaining = quota.global_remaining_secs(now);
+        let on_video_cooldown = quota.is_on_video_cooldown(now);
+        let video_remaining = quota.video_remaining_secs(now);
+        let video_eligible = account.enabled
+            && account.has_credentials()
+            && quota.is_eligible_for(PoolCapability::Video, now);
+
         let fresh_cached = cached_session.filter(|c| c.is_fresh(ttl));
         let effective_vm_id = if !account.vm_id.is_empty() {
             account.vm_id.clone()
@@ -304,7 +314,15 @@ impl MuseAccountSummary {
             in_flight,
             on_cooldown,
             cooldown_remaining_secs: remaining,
-            last_error: last_error.cloned(),
+            video_eligible,
+            on_video_cooldown,
+            video_cooldown_remaining_secs: video_remaining,
+            video_region_blocked: quota.video_region_blocked,
+            clips_7d: window.clips_7d,
+            seconds_7d: window.seconds_7d,
+            next_video_slot_at: window.next_video_slot_at,
+            last_error: quota.last_error.clone(),
+            last_video_error: quota.last_video_error.clone(),
         }
     }
 }

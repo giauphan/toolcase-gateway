@@ -2,7 +2,9 @@
 
 use crate::config::ConfigStore;
 use crate::http::write_error;
-use crate::providers::museai::accounts::{parse_labeled_cookie_line, MuseAccount};
+use crate::providers::museai::accounts::{
+    parse_labeled_cookie_line, CooldownResetScope, MuseAccount,
+};
 use std::io::{self, Write};
 use std::net::TcpStream;
 
@@ -49,6 +51,9 @@ pub fn muse_pool_snapshot_json(store: &ConfigStore) -> serde_json::Value {
         "total_accounts": summaries.len(),
         "healthy_accounts": pool.healthy_account_count(),
         "cooldown_accounts": pool.cooldown_count(),
+        "video_eligible_accounts": pool.video_eligible_account_count(),
+        "video_cooldown_accounts": pool.video_cooldown_count(),
+        "video_region_blocked_accounts": pool.video_region_blocked_count(),
         "total_in_flight": pool.total_in_flight(),
         "total_capacity": pool.total_capacity(),
         "max_concurrent_per_account": pool.max_concurrent_per_account(),
@@ -294,12 +299,14 @@ pub fn handle_toggle_muse_account(
     }
 }
 
-fn parse_reset_cooldown_target(body: &[u8]) -> Result<Option<String>, String> {
+fn parse_reset_cooldown_target(
+    body: &[u8],
+) -> Result<(Option<String>, CooldownResetScope), String> {
     let trimmed = std::str::from_utf8(body)
         .map_err(|_| "Invalid UTF-8 request body".to_string())?
         .trim();
     if trimmed.is_empty() {
-        return Ok(None);
+        return Ok((None, CooldownResetScope::All));
     }
     let value: serde_json::Value =
         serde_json::from_slice(body).map_err(|err| format!("Invalid JSON: {err}"))?;
@@ -307,23 +314,38 @@ fn parse_reset_cooldown_target(body: &[u8]) -> Result<Option<String>, String> {
         .as_object()
         .ok_or_else(|| "Expected JSON object payload".to_string())?;
     if obj.is_empty() {
-        return Ok(None);
+        return Ok((None, CooldownResetScope::All));
     }
     for key in obj.keys() {
-        if key != "id" && key != "account_id" {
+        if key != "id" && key != "account_id" && key != "scope" {
             return Err(format!("Unsupported cooldown selector field '{key}'"));
         }
     }
-    let raw = obj
-        .get("id")
-        .or_else(|| obj.get("account_id"))
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| "Expected string 'id' or 'account_id' selector".to_string())?;
-    let s = raw.trim();
-    if s.is_empty() {
-        return Err("blank account selector is invalid".to_string());
-    }
-    Ok(Some(s.to_string()))
+    let scope = match obj.get("scope") {
+        None => CooldownResetScope::All,
+        Some(v) => {
+            let raw = v
+                .as_str()
+                .ok_or_else(|| "Expected string 'scope' field".to_string())?;
+            CooldownResetScope::parse_strict(raw)
+                .ok_or_else(|| format!("Unsupported cooldown scope '{raw}'"))?
+        }
+    };
+    let id = if obj.contains_key("id") || obj.contains_key("account_id") {
+        let raw = obj
+            .get("id")
+            .or_else(|| obj.get("account_id"))
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "Expected string 'id' or 'account_id' selector".to_string())?;
+        let s = raw.trim();
+        if s.is_empty() {
+            return Err("blank account selector is invalid".to_string());
+        }
+        Some(s.to_string())
+    } else {
+        None
+    };
+    Ok((id, scope))
 }
 
 #[derive(serde::Deserialize)]
@@ -463,10 +485,12 @@ pub fn handle_reset_muse_cooldown(
     body: &[u8],
     store: &ConfigStore,
 ) -> io::Result<()> {
-    let id = match parse_reset_cooldown_target(body) {
-        Ok(id) => id,
+    let (id, scope) = match parse_reset_cooldown_target(body) {
+        Ok(parsed) => parsed,
         Err(msg) => return write_error(client, 400, "Bad Request", &msg),
     };
-    store.muse_pool().clear_cooldown(id.as_deref());
+    store
+        .muse_pool()
+        .clear_cooldown_scoped(id.as_deref(), scope);
     write_json(client, &muse_pool_snapshot_json(store))
 }

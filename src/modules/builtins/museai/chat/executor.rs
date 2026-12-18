@@ -4,7 +4,7 @@ use super::media_sync::{
 use super::{
     build_muse_chat_request_with_items, debug_log, explicit_video_refusal,
     extract_attachment_items, is_content_policy_refusal, is_muse_quota_or_rate_limit_text,
-    summarize_muse_assistant_reason, MuseChatStream,
+    is_muse_video_region_unsupported_text, summarize_muse_assistant_reason, MuseChatStream,
 };
 use crate::config::Config;
 use crate::providers::museai::media::ArtifactWait;
@@ -101,16 +101,40 @@ fn drive_chat_stream(
             } => {
                 debug_log(&format!("Chat response HTTP status={status}"));
                 if !(200..300).contains(&status) {
+                    let body_snippet =
+                        summarize_muse_assistant_reason(&String::from_utf8_lossy(&body));
+                    if status == 403 && is_muse_video_region_unsupported_text(&body_snippet) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            format!("Muse video region blocked (HTTP 403): {body_snippet}"),
+                        ));
+                    }
                     if status == 401 || status == 403 {
                         return Err(io::Error::new(
                             io::ErrorKind::PermissionDenied,
                             format!("Muse chat stream authentication failed (HTTP {status}): cookie or session token expired"),
                         ));
                     }
-                    if status == 429 {
+                    if status == 412 {
+                        let suffix = if body_snippet.is_empty() {
+                            String::new()
+                        } else {
+                            format!(": {body_snippet}")
+                        };
                         return Err(io::Error::new(
                             io::ErrorKind::WouldBlock,
-                            "Muse chat returned HTTP 429 (account rate limit or quota exceeded)",
+                            format!("Muse chat returned HTTP 412 (account token quota exhausted){suffix}"),
+                        ));
+                    }
+                    if status == 429 {
+                        let suffix = if body_snippet.is_empty() {
+                            String::new()
+                        } else {
+                            format!(": {body_snippet}")
+                        };
+                        return Err(io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            format!("Muse chat returned HTTP 429 (account rate limit or quota exceeded){suffix}"),
                         ));
                     }
                     return Err(io::Error::other(format!(
@@ -212,6 +236,15 @@ fn verify_media_artifact_or_failover_error(
     }
 
     let reason = summarize_muse_assistant_reason(full_assistant_text);
+    if artifact_wait == ArtifactWait::Video
+        && is_muse_video_region_unsupported_text(full_assistant_text)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("Muse video region blocked: {reason}"),
+        ));
+    }
+
     if is_muse_quota_or_rate_limit_text(full_assistant_text) {
         let detail = if reason.is_empty() {
             format!("Muse account quota or rate limit reached during {kind_label} generation")
@@ -223,10 +256,6 @@ fn verify_media_artifact_or_failover_error(
         return Err(io::Error::new(io::ErrorKind::WouldBlock, detail));
     }
 
-    // When running inside `MuseAccountPool`, an account that finishes a video/image turn without
-    // producing an artifact (silent Muse video tool quota drop, VM capability limit, or silent
-    // CVM failure — excluding prompt safety/content-policy refusals) must return a retryable error
-    // so the pool cools down this account and rotates the scene/job to the next healthy account.
     if is_pooled_account && !is_content_policy_refusal(full_assistant_text) {
         let detail = if cap_refusal && !reason.is_empty() {
             format!("Muse {kind_label} generation unavailable on this account: {reason}")
@@ -348,7 +377,8 @@ pub(super) fn execute_museai_chat_attempt(
         (!extracted.is_empty()).then_some(extracted)
     };
 
-    let hit_quota = is_muse_quota_or_rate_limit_text(&full_assistant_text);
+    let hit_quota = is_muse_quota_or_rate_limit_text(&full_assistant_text)
+        || is_muse_video_region_unsupported_text(&full_assistant_text);
     match artifact_wait {
         ArtifactWait::Video
             if video_url.is_none()

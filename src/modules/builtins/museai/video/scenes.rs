@@ -1,5 +1,5 @@
 //! Domain types, validation, duration planning, and manifest persistence for multi-scene
-//! (up to 60-second) Muse AI video generation.
+//! (up to 60-second) and Muse Video 2 single-clip (up to 30-second) video generation.
 
 use super::attachment::{parse_and_validate_attachments, VideoAttachment};
 use crate::providers::museai::media::{validate_prompt_text, MAX_VIDEO_DURATION_SECS};
@@ -20,9 +20,11 @@ pub trait VideoStitcherPort {
     fn probe_duration_secs(&self, video_path: &Path) -> Option<f64>;
 }
 
-/// Maximum duration in seconds supported by a single Muse AI upstream video clip.
+/// Default per-scene duration in seconds for multi-scene screenplays (6 x 10s = 60s).
 pub const MAX_SINGLE_CLIP_SECS: u64 = 10;
-/// Maximum nember of sequential scenes in a single multi-scene short video job (6 x 10s = 60s).
+/// Maximum single-clip duration natively supported by Muse Video 2 (`30s`, verified Dec 2026).
+pub const MAX_VIDEO2_SINGLE_CLIP_SECS: u64 = 30;
+/// Maximum number of sequential scenes in a single multi-scene short video job.
 pub const MAX_MULTI_SCENE_COUNT: usize = 6;
 /// Maximum total duration across all scenes in a multi-scene video job.
 pub const MAX_MULTI_SCENE_TOTAL_SECS: u64 = MAX_VIDEO_DURATION_SECS;
@@ -38,7 +40,7 @@ pub struct SceneSpec {
     pub attachment_urls: Vec<String>,
 }
 
-/// Validated multi-scene generation plan decomposed into <=10s Muse clips.
+/// Validated multi-scene generation plan decomposed into sequential Muse clips.
 #[derive(Debug, Clone)]
 pub struct MultiScenePlan {
     pub scenes: Vec<SceneSpec>,
@@ -79,20 +81,56 @@ pub struct MultiSceneManifest {
     pub scenes: Vec<SceneProgressRecord>,
 }
 
-/// Splits a target duration (> 10s, <= 60s) into sequential clip durations each <= 10s.
+/// Splits a target duration (`<= 60s`) into sequential clip durations each `<= 10s`.
 pub fn split_duration_into_clips(total_secs: u64) -> Vec<u64> {
+    split_duration_into_clips_with_max(total_secs, MAX_SINGLE_CLIP_SECS)
+}
+
+/// Splits a target duration (`<= 60s`) into sequential clip durations each `<= max_clip_secs`.
+pub fn split_duration_into_clips_with_max(total_secs: u64, max_clip_secs: u64) -> Vec<u64> {
+    let cap = max_clip_secs.clamp(1, MAX_VIDEO2_SINGLE_CLIP_SECS);
     let clamped = total_secs.clamp(1, MAX_MULTI_SCENE_TOTAL_SECS);
     let mut remaining = clamped;
     let mut chunks = Vec::with_capacity(MAX_MULTI_SCENE_COUNT);
     while remaining > 0 {
-        let clip = remaining.min(MAX_SINGLE_CLIP_SECS);
+        let clip = remaining.min(cap);
         chunks.push(clip);
         remaining = remaining.saturating_sub(clip);
     }
     chunks
 }
 
-fn parse_scene_duration(value: Option<&serde_json::Value>) -> io::Result<u64> {
+/// Resolves the maximum single-clip duration for non-screenplay prompts (`30s` Muse Video 2 default).
+pub fn effective_single_clip_max_secs(body: &serde_json::Value) -> u64 {
+    if body.get("single_clip").and_then(|v| v.as_bool()) == Some(false) {
+        return MAX_SINGLE_CLIP_SECS;
+    }
+    if let Some(explicit) = body.get("max_clip_duration").and_then(|v| v.as_u64()) {
+        return explicit.clamp(MAX_SINGLE_CLIP_SECS, MAX_VIDEO2_SINGLE_CLIP_SECS);
+    }
+    if let Ok(raw) = std::env::var("GW_MUSEAI_MAX_SINGLE_CLIP_SECS") {
+        if let Ok(parsed) = raw.trim().parse::<u64>() {
+            return parsed.clamp(MAX_SINGLE_CLIP_SECS, MAX_VIDEO2_SINGLE_CLIP_SECS);
+        }
+    }
+    MAX_VIDEO2_SINGLE_CLIP_SECS
+}
+
+fn explicit_scene_duration_cap(body: &serde_json::Value) -> u64 {
+    if body
+        .get("model")
+        .and_then(|v| v.as_str())
+        .is_some_and(|m| m.trim().eq_ignore_ascii_case("muse-video-2"))
+    {
+        return MAX_VIDEO2_SINGLE_CLIP_SECS;
+    }
+    if let Some(explicit) = body.get("max_clip_duration").and_then(|v| v.as_u64()) {
+        return explicit.clamp(MAX_SINGLE_CLIP_SECS, MAX_VIDEO2_SINGLE_CLIP_SECS);
+    }
+    MAX_SINGLE_CLIP_SECS
+}
+
+fn parse_scene_duration(value: Option<&serde_json::Value>, max_secs: u64) -> io::Result<u64> {
     match value {
         None => Ok(MAX_SINGLE_CLIP_SECS),
         Some(v) => {
@@ -106,11 +144,11 @@ fn parse_scene_duration(value: Option<&serde_json::Value>) -> io::Result<u64> {
                     "scene duration must be a positive integer",
                 )
             })?;
-            if secs > MAX_SINGLE_CLIP_SECS {
+            if secs > max_secs {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     format!(
-                        "individual scene duration ({secs}s) exceeds Muse single-clip maximum of {MAX_SINGLE_CLIP_SECS} seconds"
+                        "individual scene duration ({secs}s) exceeds Muse single-clip maximum of {max_secs} seconds"
                     ),
                 ));
             }
@@ -164,6 +202,7 @@ pub fn extract_primary_prompt(body: &serde_json::Value) -> io::Result<String> {
 
 fn parse_explicit_scenes(
     scenes_val: &serde_json::Value,
+    scene_max_secs: u64,
     continuity: bool,
     base_attachments: &[VideoAttachment],
 ) -> io::Result<Option<MultiScenePlan>> {
@@ -207,7 +246,7 @@ fn parse_explicit_scenes(
             )
         })?;
         let prompt = validate_prompt_text(raw_prompt)?;
-        let duration = parse_scene_duration(item.get("duration"))?;
+        let duration = parse_scene_duration(item.get("duration"), scene_max_secs)?;
         total_duration = total_duration.saturating_add(duration);
 
         let title = item
@@ -245,7 +284,6 @@ fn parse_explicit_scenes(
         ));
     }
 
-    // If only a single scene <= 10s was passed, let the standard single-clip pipeline handle it.
     if specs.len() == 1 {
         return Ok(None);
     }
@@ -261,10 +299,11 @@ fn parse_explicit_scenes(
 fn build_auto_expanded_plan(
     prompt: &str,
     total_duration: u64,
+    chunk_max_secs: u64,
     continuity: bool,
     base_attachments: &[VideoAttachment],
 ) -> MultiScenePlan {
-    let chunks = split_duration_into_clips(total_duration);
+    let chunks = split_duration_into_clips_with_max(total_duration, chunk_max_secs);
     let total_scenes = chunks.len();
     let mut specs = Vec::with_capacity(total_scenes);
 
@@ -312,8 +351,9 @@ fn build_auto_expanded_plan(
     }
 }
 
-/// Parses an explicit `scenes` array or auto-expands requests with `duration > 10s`
-/// into a multi-scene plan of <=10s Muse clips. Returns `Ok(None)` for standard <=10s single clips.
+/// Parses an explicit `scenes` array, decomposes an inline multi-scene screenplay (`Cảnh 1..N` /
+/// `Scene 1..N`), or handles single-prompt Muse Video 2 single clips (`<= 30s` default, burning
+/// 1 weekly clip slot instead of 2–3) while auto-expanding longer durations (`> 30s`).
 pub fn parse_multi_scene_plan(
     body: &serde_json::Value,
     primary_prompt: &str,
@@ -324,7 +364,8 @@ pub fn parse_multi_scene_plan(
 
     if let Some(scenes_val) = body.get("scenes") {
         if !scenes_val.is_null() {
-            return parse_explicit_scenes(scenes_val, continuity, base_attachments);
+            let scene_cap = explicit_scene_duration_cap(body);
+            return parse_explicit_scenes(scenes_val, scene_cap, continuity, base_attachments);
         }
     }
 
@@ -340,10 +381,17 @@ pub fn parse_multi_scene_plan(
         }
     }
 
-    if requested_duration > MAX_SINGLE_CLIP_SECS {
+    let single_clip_max = effective_single_clip_max_secs(body);
+    if requested_duration > single_clip_max {
+        let chunk_max = body
+            .get("max_clip_duration")
+            .and_then(|v| v.as_u64())
+            .map(|n| n.clamp(MAX_SINGLE_CLIP_SECS, MAX_VIDEO2_SINGLE_CLIP_SECS))
+            .unwrap_or(MAX_SINGLE_CLIP_SECS);
         return Ok(Some(build_auto_expanded_plan(
             primary_prompt,
             requested_duration,
+            chunk_max,
             continuity,
             base_attachments,
         )));
@@ -352,14 +400,11 @@ pub fn parse_multi_scene_plan(
     Ok(None)
 }
 
-/// Returns the validated sidecar manifest path for a multi-scene video job.
-/// Uses a `.scenes` extension (not `.json`) so video job directory scans ignore sidecars.
 pub fn scene_manifest_path(job_id: &str) -> io::Result<PathBuf> {
     let base = super::super::lifecycle::job_file_path(job_id)?;
     Ok(base.with_extension("scenes"))
 }
 
-/// Atomically persists a multi-scene manifest to disk.
 pub fn save_scene_manifest(manifest: &MultiSceneManifest) -> io::Result<()> {
     let path = scene_manifest_path(&manifest.parent_job_id)?;
     let tmp_path = path.with_extension("scenes.tmp");
@@ -370,8 +415,6 @@ pub fn save_scene_manifest(manifest: &MultiSceneManifest) -> io::Result<()> {
     Ok(())
 }
 
-/// Loads a persisted multi-scene manifest if one exists for `job_id`.
-/// Falls back to legacy `.scenes.json` manifests if present.
 pub fn load_scene_manifest(job_id: &str) -> Option<MultiSceneManifest> {
     let path = scene_manifest_path(job_id).ok()?;
     let target = if path.is_file() {
@@ -388,7 +431,6 @@ pub fn load_scene_manifest(job_id: &str) -> Option<MultiSceneManifest> {
     serde_json::from_str(&data).ok()
 }
 
-/// Enriches a video job JSON payload with multi-scene progress and stitched metadata when present.
 pub fn enrich_video_response_with_scenes(job_id: &str, response: &mut serde_json::Value) {
     let Some(manifest) = load_scene_manifest(job_id) else {
         return;

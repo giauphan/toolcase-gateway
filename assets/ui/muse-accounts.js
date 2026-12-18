@@ -39,12 +39,32 @@
     return fallback + " (HTTP " + (result ? result.status : "?") + ")";
   }
 
+  function formatDurationShort(totalSecs) {
+    const secs = Math.max(0, Number(totalSecs) || 0);
+    if (secs >= 86400) {
+      const days = Math.floor(secs / 86400);
+      const hrs = Math.floor((secs % 86400) / 3600);
+      return days + "d " + hrs + "h";
+    }
+    if (secs >= 3600) {
+      const hrs = Math.floor(secs / 3600);
+      const mins = Math.floor((secs % 3600) / 60);
+      return hrs + "h " + mins + "m";
+    }
+    if (secs >= 60) {
+      return Math.ceil(secs / 60) + "m";
+    }
+    return secs + "s";
+  }
+
   const kpiTotal = byId("kpi-total");
   const kpiHealthy = byId("kpi-healthy");
+  const kpiVideoReady = byId("kpi-video-ready");
   const kpiCooldown = byId("kpi-cooldown");
   const kpiCapacity = byId("kpi-capacity");
   const tbody = byId("accounts-tbody");
   const btnRefresh = byId("btn-refresh");
+  const btnResetVideo = byId("btn-reset-video");
   const btnResetAll = byId("btn-reset-all");
   const listOk = byId("list-ok-msg");
   const listErr = byId("list-err-msg");
@@ -92,12 +112,48 @@
   function formatStatus(acc) {
     let label = acc.enabled ? "Active" : "Disabled";
     if (acc.on_cooldown) {
-      label = "Cooldown (" + acc.cooldown_remaining_secs + "s)";
+      label = "Global Cooldown (" + formatDurationShort(acc.cooldown_remaining_secs) + ")";
+    } else if (acc.enabled && (acc.video_region_blocked || acc.on_video_cooldown)) {
+      label = "Active (Chat/Img)";
     }
     if (acc.in_flight > 0) {
       return label + " · " + acc.in_flight + " running";
     }
     return label;
+  }
+
+  function formatVideoQuotaCell(acc) {
+    const clips = Number(acc.clips_7d) || 0;
+    const secs = Number(acc.seconds_7d) || 0;
+    const usage = clips + " clips · " + secs + "s";
+    let stateText = "Video Ready";
+    let badgeClass = "badge badge-ok tabular-nums";
+    if (!acc.enabled) {
+      stateText = "Disabled";
+      badgeClass = "badge badge-idle tabular-nums";
+    } else if (acc.video_region_blocked) {
+      stateText = "Region Blocked";
+      badgeClass = "badge badge-idle tabular-nums";
+    } else if (acc.on_video_cooldown) {
+      stateText = "7d Cap (" + formatDurationShort(acc.video_cooldown_remaining_secs) + ")";
+      badgeClass = "badge badge-accent tabular-nums";
+    } else if (acc.on_cooldown) {
+      stateText = "Token Cooldown";
+      badgeClass = "badge badge-idle tabular-nums";
+    }
+
+    let subHint = "";
+    if (acc.last_video_error && (acc.on_video_cooldown || acc.video_region_blocked)) {
+      subHint = "<div class=\"hint\">" + escapeHtml(acc.last_video_error) + "</div>";
+    } else if (acc.next_video_slot_at && clips > 0) {
+      const nowEpoch = Math.floor(Date.now() / 1000);
+      const rollOff = Math.max(0, Number(acc.next_video_slot_at) - nowEpoch);
+      if (rollOff > 0) {
+        subHint = "<div class=\"hint\">Next 7d slot in " + escapeHtml(formatDurationShort(rollOff)) + "</div>";
+      }
+    }
+
+    return "<div><span class=\"" + badgeClass + "\">" + escapeHtml(usage + " · " + stateText) + "</span></div>" + subHint;
   }
 
   function formatBadges(acc) {
@@ -119,14 +175,24 @@
 
     if (kpiTotal) kpiTotal.textContent = String(data.total_accounts != null ? data.total_accounts : accounts.length);
     if (kpiHealthy) kpiHealthy.textContent = String(data.healthy_accounts != null ? data.healthy_accounts : 0);
-    if (kpiCooldown) kpiCooldown.textContent = String(data.cooldown_accounts != null ? data.cooldown_accounts : 0);
+    if (kpiVideoReady) {
+      const fallbackVideoReady = accounts.filter(function(a) { return a && a.video_eligible; }).length;
+      kpiVideoReady.textContent = String(
+        data.video_eligible_accounts != null ? data.video_eligible_accounts : fallbackVideoReady
+      );
+    }
+    if (kpiCooldown) {
+      const globalCd = data.cooldown_accounts != null ? data.cooldown_accounts : 0;
+      const videoCd = data.video_cooldown_accounts != null ? data.video_cooldown_accounts : 0;
+      kpiCooldown.textContent = videoCd > 0 ? (globalCd + " / " + videoCd) : String(globalCd);
+    }
     if (kpiCapacity) {
       kpiCapacity.textContent = (data.total_in_flight || 0) + " / " + (data.total_capacity || 0);
     }
 
     if (!tbody) return;
     if (!accounts.length) {
-      tbody.innerHTML = "<tr><td colspan=\"5\" class=\"empty-hint\">No Muse accounts registered yet. Add one below or import a HAR file.</td></tr>";
+      tbody.innerHTML = "<tr><td colspan=\"6\" class=\"empty-hint\">No Muse accounts registered yet. Add one below or import a HAR file.</td></tr>";
       return;
     }
 
@@ -142,6 +208,7 @@
         "<td><strong>" + label + "</strong><div class=\"hint\"><code>" + id + "</code></div></td>" +
         "<td><code>" + vm + "</code>" + ws + "</td>" +
         "<td><span class=\"pill gray\">" + escapeHtml(formatBadges(acc)) + "</span></td>" +
+        "<td>" + formatVideoQuotaCell(acc) + "</td>" +
         "<td><span class=\"pill gray\">" + escapeHtml(formatStatus(acc)) + "</span>" + errHint + "</td>" +
         "<td>" +
           "<button type=\"button\" class=\"btn secondary\" data-action=\"edit\" data-id=\"" + id + "\">Edit</button> " +
@@ -292,6 +359,23 @@
 
   if (btnRefresh) {
     btnRefresh.addEventListener("click", loadAccounts);
+  }
+
+  if (btnResetVideo) {
+    btnResetVideo.addEventListener("click", function() {
+      showBox(listOk, "");
+      showBox(listErr, "");
+      postJson("/api/v1/dashboard/muse/accounts/reset-cooldown", { scope: "video" })
+        .then(function(res) {
+          if (!res.ok) {
+            showBox(listErr, extractError(res, "Failed to reset video cooldowns"));
+            return;
+          }
+          applyMutationSnapshot(res.json);
+          showBox(listOk, "Cleared 7-day video cooldown on all Muse accounts (global & region states preserved).");
+        })
+        .catch(function(err) { showBox(listErr, "Network error: " + err.message); });
+    });
   }
 
   if (btnResetAll) {
