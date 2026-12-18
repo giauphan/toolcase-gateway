@@ -270,7 +270,7 @@ fn unified_settings_hub_command_palette_and_muse_accounts_shell_contracts() {
         .expect("gw_session cookie")
         .to_string();
 
-    // 1. /dashboard includes Split-Pane Settings Hub, sub-tabs, command palette, sticky save bars & password toggles
+    // 1. /dashboard includes single-sidebar Settings Hub, horizontal topbar switcher, sub-tabs, command palette, sticky save bars & password toggles
     let (dash_head, dash_body) = send_req("GET", "/dashboard", &[("Cookie", &cookie)], b"", store);
     assert_eq!(dash_head.status, 200);
     let dash_html = String::from_utf8_lossy(&dash_body);
@@ -278,9 +278,15 @@ fn unified_settings_hub_command_palette_and_muse_accounts_shell_contracts() {
         !dash_html.contains("style="),
         "/dashboard must have zero inline styles"
     );
+    assert!(
+        !dash_html.contains("<aside class=\"settings-rail"),
+        "/dashboard must not render a second vertical <aside> sidebar inside Settings Hub"
+    );
     for needle in [
         "global-search-palette",
         "settings-hub-layout",
+        "settings-topbar",
+        "pinned-all-providers-link",
         "provider-settings-filter",
         "muse-subtabs",
         "gateway-settings-tabs",
@@ -293,6 +299,35 @@ fn unified_settings_hub_command_palette_and_muse_accounts_shell_contracts() {
             dash_html.contains(needle),
             "/dashboard missing upgraded UI element: {needle}"
         );
+    }
+
+    // 1b. /gateway-ui/dashboard.css & /gateway-ui/dashboard.js enforce single-sidebar layout & pinned-direct deduplication
+    let (css_head, css_body) = send_req(
+        "GET",
+        "/gateway-ui/dashboard.css",
+        &[("Cookie", &cookie)],
+        b"",
+        store,
+    );
+    assert_eq!(css_head.status, 200);
+    let dash_css = String::from_utf8_lossy(&css_body);
+    assert!(
+        !dash_css.contains("grid-template-columns: 276px"),
+        "dashboard.css must not allocate a second 276px vertical sidebar column"
+    );
+    assert!(dash_css.contains("#view-providers.is-pinned-direct #provider-tabline"));
+
+    let (js_head, js_body) = send_req(
+        "GET",
+        "/gateway-ui/dashboard.js",
+        &[("Cookie", &cookie)],
+        b"",
+        store,
+    );
+    assert_eq!(js_head.status, 200);
+    let dash_js = String::from_utf8_lossy(&js_body);
+    for needle in ["providersPinnedDirectMode", "syncProvidersViewChrome"] {
+        assert!(dash_js.contains(needle), "dashboard.js missing {needle}");
     }
 
     // 2. /muse-accounts uses unified topbar shell, auth.js, theme-toggle, KPIs, and password toggles

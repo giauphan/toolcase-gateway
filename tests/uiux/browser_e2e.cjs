@@ -237,6 +237,49 @@ async function moduleConfigAndDocsWorkflow(browser) {
   await context.close();
 }
 
+async function verifySingleSidebarAndPinnedMode(page) {
+  // Verify strictly 1 <aside> sidebar and horizontal top provider pill bar (no double vertical sidebar)
+  assert.equal(await page.locator("aside").count(), 1);
+  const tablineDir = await page.locator("#provider-tabline").evaluate(
+    (el) => globalThis.getComputedStyle(el).flexDirection
+  );
+  assert.equal(tablineDir, "row");
+
+  // Pin jev to sidebar temporarily and verify exclusive sidebar active highlight + hidden duplicate tabline
+  const pinRes = await page.request.post(`${baseUrl}/api/v1/dashboard/modules/position`, {
+    data: { id: "jev", menu_position: "sidebar", menu_order: 5 },
+  });
+  assert.equal(pinRes.ok(), true);
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await page.locator('#sidebar-pinned-modules [data-tab="jev"]').waitFor({ state: "visible" });
+
+  await page.locator('#sidebar-pinned-modules [data-tab="jev"]').click();
+  assert.equal(await page.locator("#view-providers").isVisible(), true);
+  assert.equal(await page.locator("#panel-jev").isVisible(), true);
+  assert.equal(await page.locator("#provider-tabline").isVisible(), false);
+  const panelBox = await page.locator("#panel-jev").boundingBox();
+  assert.equal(Boolean(panelBox && panelBox.x < 340), true, "Panel must sit flush beside main sidebar without a second sidebar or centering trench");
+  const providerSettingsLink = page.locator('.side-nav > [data-go="providers"]:not([data-tab])');
+  assert.equal(
+    await providerSettingsLink.evaluate((el) => el.classList.contains("active")),
+    false,
+    "Provider Settings link must not stay highlighted when a Pinned Provider is active"
+  );
+  assert.equal(
+    await page.locator('#sidebar-pinned-modules [data-tab="jev"]').evaluate((el) => el.classList.contains("active")),
+    true
+  );
+
+  // Clicking All Providers returns to the horizontal Provider Settings Hub
+  await page.locator("#pinned-all-providers-link").click();
+  assert.equal(await page.locator("#provider-tabline").isVisible(), true);
+  assert.equal(await providerSettingsLink.evaluate((el) => el.classList.contains("active")), true);
+
+  await page.request.post(`${baseUrl}/api/v1/dashboard/modules/position`, {
+    data: { id: "jev", menu_position: "providers", menu_order: 30 },
+  });
+}
+
 async function dashboardOverviewAndNavigation(browser) {
   const { context, page, pageErrors } = await newPage(browser, { width: 1440, height: 900 });
   await page.goto(`${baseUrl}/dashboard`, { waitUntil: "domcontentloaded" });
@@ -273,7 +316,7 @@ async function dashboardOverviewAndNavigation(browser) {
   assert.equal(await page.locator("#view-catalog").isVisible(), true);
   assert.match(await page.locator("#dashboard-breadcrumb").textContent(), /Catalog/);
 
-  // 7. Test Navigation to Provider Settings
+  // 7. Test Navigation to Provider Settings & Single-Sidebar Contract
   await page.locator('.side-nav [data-go="providers"]:not([data-tab])').click();
   assert.equal(await page.locator("#view-providers").isVisible(), true);
   assert.equal(await page.locator("#panel-omni").isVisible(), true);
@@ -282,6 +325,7 @@ async function dashboardOverviewAndNavigation(browser) {
   await page.locator("#tab-muse").click();
   assert.equal(await page.locator("#panel-muse").isVisible(), true);
   assert.equal(await page.locator("#panel-omni").isVisible(), false);
+  await verifySingleSidebarAndPinnedMode(page);
 
   // 8. Test Navigation to Accounts
   await page.locator('.side-nav [data-go="accounts"]').click();
@@ -359,8 +403,9 @@ async function dashboardModuleUpgradeQueueWorkflow(browser) {
     });
   });
 
-  await page.goto(`${baseUrl}/dashboard#modules-section`, { waitUntil: "domcontentloaded" });
+  await page.goto(`${baseUrl}/dashboard#modules-section`, { waitUntil: "load" });
   await page.locator("#view-modules").waitFor({ state: "visible" });
+  await page.waitForFunction(() => typeof globalThis.upgradeModule === "function");
 
   // 1. Enqueue upgrade via client queue API without blocking or waiting on the page
   await page.evaluate(() => {

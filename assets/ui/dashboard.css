@@ -420,8 +420,8 @@ button:disabled {
 
 /* MAIN CONTENT */
 main, .wrap {
-  margin: 0 auto;
-  max-width: 1380px;
+  margin: 0;
+  max-width: 1560px;
   min-width: 0;
   padding: var(--sp-24) var(--sp-32) var(--sp-64);
   width: 100%;
@@ -1085,24 +1085,28 @@ tbody tr:hover {
 
 .settings-hub-layout {
   display: grid;
-  grid-template-columns: 276px minmax(0, 1fr);
-  gap: var(--sp-24);
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--sp-16);
   align-items: start;
 }
 
 .settings-rail {
-  position: sticky;
-  top: 84px;
-  padding: var(--sp-16);
+  padding: var(--sp-12) var(--sp-16);
   margin-bottom: 0;
-  max-height: calc(100dvh - 104px);
-  overflow-y: auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-12);
 }
 
 .settings-rail-search {
-  padding-bottom: var(--sp-12);
-  margin-bottom: var(--sp-12);
-  border-bottom: 1px solid var(--edge);
+  display: flex;
+  align-items: center;
+  gap: var(--sp-8);
+  flex: 0 1 320px;
+  margin-left: auto;
+  min-width: 220px;
 }
 
 .settings-filter-input {
@@ -1115,33 +1119,34 @@ tbody tr:hover {
   font-size: 11px;
   line-height: 16px;
   color: var(--text-muted);
-  margin-top: var(--sp-4);
-}
-
-.settings-rail-group-title {
-  color: var(--text-subtle);
-  font-size: 11px;
-  line-height: 16px;
-  font-weight: 700;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  padding: var(--sp-4) var(--sp-8) var(--sp-8);
+  white-space: nowrap;
 }
 
 .settings-rail-divider {
-  color: var(--text-subtle);
-  font-size: 11px;
-  line-height: 16px;
-  font-weight: 700;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  margin-top: var(--sp-12);
-  padding: var(--sp-12) var(--sp-8) var(--sp-4);
-  border-top: 1px solid var(--edge);
-  width: 100%;
+  width: 1px;
+  height: 22px;
+  margin: 0 var(--sp-4);
+  background: var(--edge);
+  align-self: center;
+  flex-shrink: 0;
 }
 
-/* TABS — Supports Both Classic Underline & Vertical Settings Rail */
+#view-providers.is-pinned-direct > .head,
+#view-providers.is-pinned-direct #provider-tabline {
+  display: none;
+}
+
+#view-providers.is-pinned-direct .settings-rail-search {
+  flex: 1 1 100%;
+  margin-left: 0;
+  justify-content: space-between;
+}
+
+#view-providers.is-pinned-direct .settings-filter-input {
+  max-width: 340px;
+}
+
+/* TABS — Horizontal Single-Sidebar Top Switcher Pills */
 .tabline {
   border-bottom: 1px solid var(--edge);
   display: flex;
@@ -1151,34 +1156,38 @@ tbody tr:hover {
 }
 
 .tabline.settings-tabline {
-  flex-direction: column;
-  flex-wrap: nowrap;
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
   border-bottom: 0;
-  gap: var(--sp-4);
+  gap: var(--sp-8);
   padding: 0;
+  flex: 1 1 500px;
+  min-width: 0;
 }
 
 .tab {
-  background: transparent;
-  border: 1px solid transparent;
+  background: var(--surface-2);
+  border: 1px solid var(--edge);
   border-radius: var(--radius-md);
   color: var(--text-secondary);
   font-size: 13px;
   line-height: 18px;
   font-weight: 600;
-  padding: var(--sp-8) var(--sp-12);
+  padding: 6px var(--sp-12);
   text-align: left;
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  gap: var(--sp-12);
-  width: 100%;
+  gap: var(--sp-8);
+  width: auto;
+  flex: 0 0 auto;
   transition: background-color var(--dur-color) var(--ease-out),
               color var(--dur-color) var(--ease-out),
               border-color var(--dur-color) var(--ease-out);
 }
 
 .tab:hover {
-  background: var(--surface-2);
+  background: var(--surface-3);
   color: var(--text-primary);
 }
 
@@ -1189,15 +1198,15 @@ tbody tr:hover {
 }
 
 .tab-ico {
-  width: 28px;
-  height: 28px;
+  width: 22px;
+  height: 22px;
   border-radius: var(--radius-sm);
-  background: var(--surface-2);
+  background: var(--surface-1);
   color: var(--text-secondary);
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  font-size: 14px;
+  font-size: 13px;
   flex-shrink: 0;
 }
 
@@ -1210,7 +1219,6 @@ tbody tr:hover {
   display: flex;
   flex-direction: column;
   min-width: 0;
-  flex: 1;
 }
 
 .tab-title {
@@ -1223,14 +1231,7 @@ tbody tr:hover {
 }
 
 .tab-sub {
-  font-size: 11px;
-  line-height: 15px;
-  font-weight: 500;
-  color: var(--text-muted);
-  font-family: var(--font-mono);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  display: none;
 }
 
 .settings-workspace {
@@ -1332,6 +1333,11 @@ tbody tr:hover {
 }
 
 /* STICKY FLOATING SAVE BAR */
+.field-group,
+.ui-switch-card {
+  scroll-margin-bottom: 96px;
+}
+
 .settings-save-bar {
   position: sticky;
   bottom: var(--sp-16);
@@ -1343,7 +1349,7 @@ tbody tr:hover {
   flex-wrap: wrap;
   margin-top: var(--sp-16);
   padding: var(--sp-12) var(--sp-16);
-  background: var(--surface-translucent);
+  background: var(--surface-1);
   backdrop-filter: blur(12px);
   border: 1px solid var(--edge);
   border-radius: var(--radius-lg);
@@ -2179,21 +2185,6 @@ body.dark #toast.toast-err {
   }
   .cols {
     grid-template-columns: 1fr;
-  }
-  .settings-hub-layout {
-    grid-template-columns: 1fr;
-  }
-  .settings-rail {
-    position: static;
-    max-height: none;
-  }
-  .tabline.settings-tabline {
-    flex-direction: row;
-    flex-wrap: wrap;
-  }
-  .tabline.settings-tabline .tab {
-    width: auto;
-    flex: 1 1 220px;
   }
 }
 

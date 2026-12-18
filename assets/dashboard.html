@@ -8,9 +8,9 @@
 <title>Gateway Dashboard — Provider &amp; Pipeline Control</title>
 <link rel="icon" type="image/svg+xml" href="/gateway-ui/favicon.svg">
 <link rel="stylesheet" href="/gateway-ui/tokens.css?v=4">
-<link rel="stylesheet" href="/gateway-ui/dashboard.css?v=5">
+<link rel="stylesheet" href="/gateway-ui/dashboard.css?v=6">
 <script defer src="/gateway-ui/auth.js?v=4"></script>
-<script defer src="/gateway-ui/dashboard.js?v=5"></script>
+<script defer src="/gateway-ui/dashboard.js?v=6"></script>
 </head>
 <body>
 <a class="ui-skip-link" href="#dashboard-main">Skip to main content</a>
@@ -462,12 +462,12 @@
       </div>
     </section>
 
-    <!-- VIEW 4: PROVIDERS CONFIGURATION (UNIFIED SPLIT-PANE SETTINGS HUB) -->
+    <!-- VIEW 4: PROVIDERS CONFIGURATION (SINGLE-SIDEBAR UNIFIED SETTINGS HUB) -->
     <section class="view" id="view-providers" aria-labelledby="heading-providers">
-      <div class="head">
+      <div class="head" id="providers-hub-head">
         <div>
           <h1 id="heading-providers" class="ui-hero-title">Provider &amp; Module Settings</h1>
-          <p class="sub">Unified split-pane workspace for built-in upstream routers, Muse pipelines, and installed personal modules.</p>
+          <p class="sub">Configure built-in upstream routers, Muse pipelines, and unpinned modules in a single-sidebar workspace.</p>
         </div>
         <div class="actions">
           <a class="btn" data-go="accounts" href="#accounts-settings">Manage account pool</a>
@@ -476,8 +476,32 @@
       </div>
 
       <div class="settings-hub-layout" id="provider-settings">
-        <!-- LEFT STICKY VERTICAL SETTINGS NAVIGATOR -->
-        <aside class="settings-rail card" aria-label="Provider and module selector">
+        <!-- TOP HORIZONTAL PROVIDER SWITCHER & FIELD FILTER BAR -->
+        <div class="settings-rail settings-topbar card" role="region" aria-label="Provider and module selector">
+          <div class="tabline settings-tabline" id="provider-tabline" role="tablist" aria-label="Provider configuration tabs">
+            <button class="tab active" type="button" data-provider="omni" role="tab" aria-selected="true" id="tab-omni" title="OmniRoute Proxy (/omniroute)">
+              <span class="tab-ico" aria-hidden="true">◎</span>
+              <span class="tab-body">
+                <span class="tab-title">OmniRoute Proxy</span>
+                <span class="tab-sub">/omniroute · OpenAI Router</span>
+              </span>
+            </button>
+            <button class="tab" type="button" data-provider="jev" role="tab" aria-selected="false" id="tab-jev" title="Jev &amp; OpenRouter (/jev)">
+              <span class="tab-ico" aria-hidden="true">◇</span>
+              <span class="tab-body">
+                <span class="tab-title">Jev &amp; OpenRouter</span>
+                <span class="tab-sub">/jev · Credit Failover</span>
+              </span>
+            </button>
+            <button class="tab" type="button" data-provider="muse" role="tab" aria-selected="false" id="tab-muse" title="Muse AI Subsystem Configuration (/muse-ai)">
+              <span class="tab-ico" aria-hidden="true">✦</span>
+              <span class="tab-body">
+                <span class="tab-title">Muse AI</span>
+                <span class="tab-sub">/muse-ai · Pool &amp; Media</span>
+              </span>
+            </button>
+          </div>
+
           <div class="settings-rail-search">
             <label class="sr-only" for="provider-settings-filter">Filter providers and setting fields</label>
             <input
@@ -487,34 +511,10 @@
               placeholder="Filter providers or fields..."
               autocomplete="off"
             >
-            <div class="settings-filter-meta" id="provider-filter-meta">All providers &amp; fields shown</div>
+            <span class="settings-filter-meta u-hidden" id="provider-filter-meta">All providers &amp; fields shown</span>
+            <a class="btn small u-hidden" id="pinned-all-providers-link" data-go="providers" href="#provider-settings">All Providers →</a>
           </div>
-
-          <div class="settings-rail-group-title">Core Providers</div>
-          <div class="tabline settings-tabline" id="provider-tabline" role="tablist" aria-label="Provider configuration tabs">
-            <button class="tab active" type="button" data-provider="omni" role="tab" aria-selected="true" id="tab-omni">
-              <span class="tab-ico" aria-hidden="true">◎</span>
-              <span class="tab-body">
-                <span class="tab-title">OmniRoute Proxy</span>
-                <span class="tab-sub">/omniroute · OpenAI Router</span>
-              </span>
-            </button>
-            <button class="tab" type="button" data-provider="jev" role="tab" aria-selected="false" id="tab-jev">
-              <span class="tab-ico" aria-hidden="true">◇</span>
-              <span class="tab-body">
-                <span class="tab-title">Jev &amp; OpenRouter</span>
-                <span class="tab-sub">/jev · Credit Failover</span>
-              </span>
-            </button>
-            <button class="tab" type="button" data-provider="muse" role="tab" aria-selected="false" id="tab-muse">
-              <span class="tab-ico" aria-hidden="true">✦</span>
-              <span class="tab-body">
-                <span class="tab-title">Muse AI Subsystem Configuration</span>
-                <span class="tab-sub">/muse-ai · Pool &amp; Media</span>
-              </span>
-            </button>
-          </div>
-        </aside>
+        </div>
 
         <!-- RIGHT FLUID SETTINGS CANVAS -->
         <div class="settings-workspace" id="provider-panels-container">
