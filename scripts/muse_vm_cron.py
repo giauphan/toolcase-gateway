@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Cronjob orchestrator: verifies Muse AI accounts, updates GW_MUSEAI_VM_ID,
-evicts blank 0B accounts, replenishes only funded old 1B/2B accounts, and syncs
-active/inactive states with Toolcase Gateway.
+evicts blank 0B accounts, replenishes only funded old 1B/2B accounts, flags
+permanently dead saved cookies in muse_state.db, and syncs active/inactive
+states with Toolcase Gateway.
 """
 
 from __future__ import annotations
@@ -36,6 +37,7 @@ from muse_gateway_sync import (  # noqa: E402
 )
 from muse_studio_pool_filter import (  # noqa: E402
     evict_ineligible_studio_accounts,
+    reconcile_dead_pool_cookies_in_state_db,
     replenish_old_1b_2b_studio_pool,
 )
 from muse_vm_checker import (  # noqa: E402
@@ -56,6 +58,7 @@ __all__ = [
     "is_valid_vm_id",
     "load_us_proxies_from_db",
     "parse_env_file",
+    "reconcile_dead_pool_cookies_in_state_db",
     "replenish_old_1b_2b_studio_pool",
     "run_cycle",
     "select_primary_active_account",
@@ -472,6 +475,7 @@ def run_cycle(
 
     api_synced = False
     if not dry_run:
+        reconcile_dead_pool_cookies_in_state_db(results, muse_reg_dir=muse_reg_dir)
         added_any = _replenish_if_below_target(
             cfg_path=cfg_path,
             cfg_data=cfg_data,

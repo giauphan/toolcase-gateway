@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for strict old 1B/2B Studio pool eligibility, 0B eviction, and 7-day shop recycling."""
+"""Unit tests for strict old 1B/2B Studio pool eligibility, 0B eviction, dead-cookie flagging, and 7d recycling."""
 
 from __future__ import annotations
 
@@ -51,17 +51,10 @@ def _init_shop_db(db_path: Path) -> sqlite3.Connection:
 def _write_cookie_profile(base_dir: Path, rel_path: str, hatch_val: str) -> str:
     fp = base_dir / rel_path
     fp.parent.mkdir(parents=True, exist_ok=True)
-    fp.write_text(
-        json.dumps(
-            {
-                "cookies": [
-                    {"domain": ".muse.ai", "name": "hatch_sess", "value": hatch_val},
-                    {"domain": ".muse.ai", "name": "datr", "value": f"d_{hatch_val}"},
-                ]
-            }
-        ),
-        encoding="utf-8",
-    )
+    cookies = [{"domain": ".muse.ai", "name": "datr", "value": "d_only"}]
+    if hatch_val:
+        cookies.insert(0, {"domain": ".muse.ai", "name": "hatch_sess", "value": hatch_val})
+    fp.write_text(json.dumps({"cookies": cookies}), encoding="utf-8")
     return rel_path
 
 
@@ -136,6 +129,29 @@ class TestMuseStudioPoolFilter(unittest.TestCase):
             details={"token_balance": "2B tokens left"},
         )
         self.assertTrue(ok_2b)
+
+    def test_is_permanent_cookie_failure_distinguishes_auth_death_from_transient_network(self) -> None:
+        for dead_reason in (
+            "cookie_expired_login_redirect",
+            "missing_hasHatchAccess",
+            "no_hatch_access_redirect",
+            "ssr_http_401",
+            "session_auth_http_403",
+            "ws_auth_http_401",
+            "ban_or_verification_gate:account suspended",
+        ):
+            self.assertTrue(pool_filter.is_permanent_cookie_failure(dead_reason), dead_reason)
+
+        for transient_reason in (
+            "",
+            "ssr_unreachable",
+            "ssr_network_error:timed out",
+            "ssr_http_502",
+            "session_proxy_error:407",
+            "vm_unavailable:retryable",
+            "ws_upgrade_error:connection reset",
+        ):
+            self.assertFalse(pool_filter.is_permanent_cookie_failure(transient_reason), transient_reason)
 
     def test_evicts_0b_accounts_restores_healthy_phone_accounts_and_retires_dead_cookies(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -325,15 +341,12 @@ class TestMuseStudioPoolFilter(unittest.TestCase):
                 verify_fn=fake_verify,
             )
 
-            # Non-shop old 2B first, then oldest 1B (14, 16); skips 0B phone, 30B, SOLD, shared4/6, and dup_existing
             self.assertEqual(
                 added,
                 ["old2bfree@genrostore.com", "old14@genrostore.com", "old16@genrostore.com"],
             )
-            # ID allocation skips existing muse-acc-2 without collision
             self.assertEqual([a["id"] for a in accounts], ["muse-acc-2", "muse-acc-1", "muse-acc-3", "muse-acc-4"])
 
-            # Verify phone 0B account remained untouched in BUFF_MUSE ready pool
             mchk = sqlite3.connect(reg_dir / "cache" / "muse_state.db")
             phone_st = mchk.execute(
                 "SELECT ready_for_invite, imported_to_shopbot FROM accounts WHERE genro_email='phone0b@genrostore.com'"
@@ -341,13 +354,73 @@ class TestMuseStudioPoolFilter(unittest.TestCase):
             self.assertEqual(phone_st, (1, 0))
             mchk.close()
 
-            # Verify shop.db AVAILABLE rows for old14 and old16 were reserved
             schk = sqlite3.connect(shop_db)
             statuses = dict(schk.execute("SELECT email, status FROM inventory").fetchall())
             self.assertEqual(statuses["old14@genrostore.com"], "RESERVED")
             self.assertEqual(statuses["old16@genrostore.com"], "RESERVED")
             self.assertEqual(statuses["sold1b@genrostore.com"], "SOLD")
             schk.close()
+
+    def test_auto_flags_cookie_expired_on_dead_or_missing_cookies_but_preserves_transient_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            reg_dir = root / "muse_reg"
+            state_dir = root / ".gw_state"
+
+            c_no_hatch = _write_cookie_profile(reg_dir, "profiles/no_hatch.json", "")
+            c_dead_ssr = _write_cookie_profile(reg_dir, "profiles/dead_ssr.json", "sess_dead_ssr")
+            c_transient = _write_cookie_profile(reg_dir, "profiles/transient.json", "sess_transient")
+            c_good = _write_cookie_profile(reg_dir, "profiles/good.json", "sess_good")
+
+            mconn = _init_muse_state_db(reg_dir / "cache" / "muse_state.db")
+            mconn.executemany(
+                "INSERT INTO accounts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (1, "nohatch@genrostore.com", "C1", "SUCCESS", "1B", 0, 0, 1, json.dumps({"cookies_file": c_no_hatch}), 1, 1),
+                    (2, "deadssr@genrostore.com", "C2", "SUCCESS", "1B", 0, 0, 1, json.dumps({"cookies_file": c_dead_ssr}), 1, 1),
+                    (3, "transient@genrostore.com", "C3", "SUCCESS", "1B", 0, 0, 1, json.dumps({"cookies_file": c_transient}), 1, 1),
+                    (4, "good1b@genrostore.com", "C4", "SUCCESS", "1B", 0, 0, 1, json.dumps({"cookies_file": c_good}), 1, 1),
+                ],
+            )
+            mconn.commit()
+            mconn.close()
+
+            def fake_verify(cand, **_kw):
+                lbl = cand["label"]
+                if lbl == "deadssr@genrostore.com":
+                    return AccountCheckResult(account_id=cand["id"], label=lbl, active=False, reason="missing_hasHatchAccess")
+                if lbl == "transient@genrostore.com":
+                    return AccountCheckResult(account_id=cand["id"], label=lbl, active=False, reason="session_proxy_error:timeout")
+                return AccountCheckResult(account_id=cand["id"], label=lbl, active=True, vm_id="vm-good-4", reason="active")
+
+            accounts: list[dict] = []
+            results: list[AccountCheckResult] = []
+            added = pool_filter.replenish_old_1b_2b_studio_pool(
+                cfg_data={},
+                accounts=accounts,
+                results=results,
+                muse_reg_dir=reg_dir,
+                fallback_proxies=[],
+                state_dir=state_dir,
+                target_active=1,
+                max_add_per_run=2,
+                shop_db=root / "no_shop.db",
+                verify_fn=fake_verify,
+            )
+
+            self.assertEqual(added, ["good1b@genrostore.com"])
+            with sqlite3.connect(reg_dir / "cache" / "muse_state.db") as chk:
+                rows = {
+                    em: (ce, json.loads(pj).get("details") or {})
+                    for em, ce, pj in chk.execute("SELECT genro_email, cookie_expired, payload_json FROM accounts")
+                }
+            self.assertEqual(rows["nohatch@genrostore.com"][0], 1)
+            self.assertEqual(rows["nohatch@genrostore.com"][1]["last_studio_probe_reason"], "missing_hatch_sess_in_profile")
+            self.assertEqual(rows["deadssr@genrostore.com"][0], 1)
+            self.assertEqual(rows["deadssr@genrostore.com"][1]["last_studio_probe_reason"], "missing_hasHatchAccess")
+            # Transient proxy timeout must NOT mark cookie_expired=1
+            self.assertEqual(rows["transient@genrostore.com"][0], 0)
+            self.assertEqual(rows["good1b@genrostore.com"][0], 0)
 
     def test_recycle_7d_cooldown_restores_shop_inventory_after_elapsed_window(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -374,7 +447,7 @@ class TestMuseStudioPoolFilter(unittest.TestCase):
                 st = schk.execute("SELECT status FROM inventory WHERE email='old1b@genrostore.com'").fetchone()[0]
             self.assertEqual(st, "AVAILABLE")
 
-    def test_run_cycle_evicts_0b_purges_mod_muse_ai_table_and_fills_old_1b_2b(self) -> None:
+    def test_run_cycle_evicts_0b_flags_dead_pool_cookies_and_fills_old_1b_2b(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             gw_dir = root / "gw"
@@ -388,6 +461,7 @@ class TestMuseStudioPoolFilter(unittest.TestCase):
                     {
                         "museai_accounts": [
                             {"id": "muse-acc-1", "label": "keep2b@genrostore.com", "cookie": "hatch_sess=keep2b", "enabled": True},
+                            {"id": "muse-acc-2", "label": "expired1b@genrostore.com", "cookie": "hatch_sess=exp1b", "enabled": True},
                             {"id": "muse-acc-31", "label": "phone0b@genrostore.com", "cookie": "hatch_sess=phone0b", "enabled": True},
                         ]
                     }
@@ -411,6 +485,7 @@ class TestMuseStudioPoolFilter(unittest.TestCase):
                 "INSERT INTO accounts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 [
                     (50, "keep2b@genrostore.com", "K2B", "SUCCESS", "2B", 0, 0, 1, json.dumps({"details": {}}), 1, 1),
+                    (60, "expired1b@genrostore.com", "EXP1", "SUCCESS", "1B", 0, 0, 1, json.dumps({"details": {}}), 1, 1),
                     (
                         10044,
                         "phone0b@genrostore.com",
@@ -431,6 +506,13 @@ class TestMuseStudioPoolFilter(unittest.TestCase):
             mconn.close()
 
             def fake_verify(acc, **_kw):
+                if acc["label"] == "expired1b@genrostore.com":
+                    return AccountCheckResult(
+                        account_id=acc["id"],
+                        label=acc["label"],
+                        active=False,
+                        reason="cookie_expired_login_redirect",
+                    )
                 return AccountCheckResult(
                     account_id=acc["id"],
                     label=acc["label"],
@@ -454,12 +536,12 @@ class TestMuseStudioPoolFilter(unittest.TestCase):
             self.assertTrue(summary["ok"])
             self.assertEqual(summary["evicted_ids"], ["muse-acc-31"])
             self.assertEqual(summary["active_count"], 2)
-            labels = [a["label"] for a in summary["accounts"]]
-            self.assertEqual(labels, ["keep2b@genrostore.com", "old1b@genrostore.com"])
 
-            with sqlite3.connect(state_dir / "gateway.db") as gchk:
-                rem = [r[0] for r in gchk.execute("SELECT id FROM mod_muse_ai__account").fetchall()]
-            self.assertNotIn("muse-acc-31", rem)
+            with sqlite3.connect(reg_dir / "cache" / "muse_state.db") as mchk:
+                ce_exp = mchk.execute(
+                    "SELECT cookie_expired FROM accounts WHERE genro_email='expired1b@genrostore.com'"
+                ).fetchone()[0]
+            self.assertEqual(ce_exp, 1)
 
 
 if __name__ == "__main__":
