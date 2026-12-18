@@ -6,20 +6,28 @@ on:
       - main
       - "feat/**"
       - "fix/**"
+      - "test/**"
       - "feat*"
       - "fix*"
+      - "test*"
     paths:
       - "src/modules/builtins/museai/**"
       - "src/modules/personal/**"
+      - "src/config/hydration.rs"
       - "src/features/auth/**"
+      - "src/features/dashboard/**"
       - "src/features/mcp/**"
       - "src/routes/muse.rs"
       - "src/video_template/**"
+      - "assets/**"
       - "tests/muse/**"
       - "tests/video_template/**"
       - "tests/muse_video_pipeline_e2e.rs"
       - "tests/large_video_and_external_auth_e2e.rs"
       - "tests/muse_skill_and_video_memory_e2e.rs"
+      - "tests/video_weekly_limit_and_video2_v0190_e2e.rs"
+      - "tests/ui_design_system_tests.rs"
+      - "tests/uiux/**"
       - "scripts/verify_muse_multithread_smoke.py"
       - ".github/workflows/museai-video-ci.yml"
   pull_request:
@@ -28,15 +36,21 @@ on:
     paths:
       - "src/modules/builtins/museai/**"
       - "src/modules/personal/**"
+      - "src/config/hydration.rs"
       - "src/features/auth/**"
+      - "src/features/dashboard/**"
       - "src/features/mcp/**"
       - "src/routes/muse.rs"
       - "src/video_template/**"
+      - "assets/**"
       - "tests/muse/**"
       - "tests/video_template/**"
       - "tests/muse_video_pipeline_e2e.rs"
       - "tests/large_video_and_external_auth_e2e.rs"
       - "tests/muse_skill_and_video_memory_e2e.rs"
+      - "tests/video_weekly_limit_and_video2_v0190_e2e.rs"
+      - "tests/ui_design_system_tests.rs"
+      - "tests/uiux/**"
       - "scripts/verify_muse_multithread_smoke.py"
       - ".github/workflows/museai-video-ci.yml"
   workflow_dispatch:
@@ -74,7 +88,7 @@ jobs:
             muse-strict-${{ runner.os }}-
             cargo-${{ runner.os }}-
 
-      - name: Enforce unsafe_code forbid, <800-line Muse ceiling, 10s WS heartbeat, Rustls CryptoProvider & smoke syntax
+      - name: Enforce unsafe_code forbid, <800-line ceiling, 10s WS heartbeat, 7d Video Ledger & UI Design contracts
         run: |
           python3 -m py_compile scripts/verify_muse_multithread_smoke.py
           python3 - <<'PY'
@@ -89,6 +103,32 @@ jobs:
           assert "pub fn ensure_rustls_crypto_provider()" in transport, \
               "transport.rs must install default Rustls ring CryptoProvider"
 
+          ledger = pathlib.Path("src/modules/builtins/museai/accounts/ledger.rs").read_text(encoding="utf-8")
+          assert "pub const ROLLING_VIDEO_WINDOW_SECS: u64 = 7 * 86_400;" in ledger, \
+              "ledger.rs must enforce 7-day rolling video window"
+          assert "pub const MIN_7D_ROLLING_COOLDOWN_SECS: u64 = 6 * 3_600;" in ledger, \
+              "ledger.rs must enforce 6h minimum video cooldown floor"
+
+          ffmpeg_rs = pathlib.Path("src/modules/builtins/museai/video/ffmpeg.rs").read_text(encoding="utf-8")
+          assert "pub const TELEGRAM_SAFE_VIDEO_MAX_BYTES: u64 = 45 * 1024 * 1024;" in ffmpeg_rs, \
+              "ffmpeg.rs must enforce 45 MiB Telegram-safe H.264 normalization threshold"
+          assert pathlib.Path("src/modules/builtins/museai/video/video2_fallback.rs").is_file(), \
+              "video2_fallback.rs must exist for Muse Video 2 post-probe I2V continuation"
+
+          dash_html = pathlib.Path("assets/dashboard.html").read_text(encoding="utf-8")
+          assert "style=" not in dash_html, "assets/dashboard.html must have zero inline styles"
+          assert 'class="settings-rail' not in dash_html, "assets/dashboard.html must enforce single-sidebar Settings Hub"
+
+          ma_html = pathlib.Path("assets/muse-accounts.html").read_text(encoding="utf-8")
+          assert 'style="' not in ma_html, "assets/muse-accounts.html must have zero inline styles"
+          for token in ('id="kpi-video-ready"', 'id="btn-reset-video"', "7d Video Quota"):
+              assert token in ma_html, f"assets/muse-accounts.html missing {token}"
+
+          dash_css = pathlib.Path("assets/ui/dashboard.css").read_text(encoding="utf-8")
+          studio_css = pathlib.Path("assets/ui/studio.css").read_text(encoding="utf-8")
+          assert "max-width: none;" in dash_css and "max-width: none;" in studio_css, \
+              "dashboard.css & studio.css must enforce full fluid-width layouts"
+
           smoke = pathlib.Path("scripts/verify_muse_multithread_smoke.py").read_text(encoding="utf-8")
           assert "if not is_video:" in smoke, "Live video smoke payload must not attach 1x1 PNG"
 
@@ -96,11 +136,16 @@ jobs:
           for root in (
               "src/modules/builtins/museai",
               "src/modules/personal",
+              "src/config/hydration.rs",
               "src/features/auth",
+              "src/features/dashboard",
               "src/routes/muse.rs",
               "tests/muse_video_pipeline_e2e.rs",
               "tests/large_video_and_external_auth_e2e.rs",
               "tests/muse_skill_and_video_memory_e2e.rs",
+              "tests/video_weekly_limit_and_video2_v0190_e2e.rs",
+              "tests/ui_design_system_tests.rs",
+              "tests/uiux/browser_e2e.cjs",
           ):
               p = pathlib.Path(root)
               files = [p] if p.is_file() else sorted(p.rglob("*.rs"))
@@ -109,9 +154,9 @@ jobs:
                   if lines >= 800:
                       over.append((str(f), lines))
           if over:
-              print("ERROR: Muse/Auth files exceeding <800-line Clean Architecture ceiling:", over)
+              print("ERROR: Source/Test files exceeding <800-line Clean Architecture ceiling:", over)
               sys.exit(1)
-          print("Muse AI Clean Architecture, 10s WS heartbeat, Rustls CryptoProvider & smoke verifier checks OK")
+          print("Muse AI Clean Architecture, 10s WS heartbeat, 7d Video Ledger & UI Design contracts OK")
           PY
 
       - name: Check rustfmt
@@ -151,11 +196,13 @@ jobs:
             muse-strict-${{ runner.os }}-
             cargo-${{ runner.os }}-
 
-      - name: Run Noise XX, 80MiB Sendfile/Auth & Skill/Memory Failover E2E suites
+      - name: Run Noise XX, 80MiB Sendfile/Auth, Skill/Memory & v0.19.0 7d Video Ledger/Video2 E2E suites
         run: |
           cargo test --locked --test muse_video_pipeline_e2e -- --nocapture
           cargo test --locked --test large_video_and_external_auth_e2e -- --nocapture
           cargo test --locked --test muse_skill_and_video_memory_e2e -- --nocapture
+          cargo test --locked --test video_weekly_limit_and_video2_v0190_e2e -- --nocapture
+          cargo test --locked --test ui_design_system_tests -- --nocapture
 
       - name: Run Muse & multi-scene video_template integration suites
         run: |
@@ -165,3 +212,75 @@ jobs:
 
       - name: Run 6-phase multi-threaded smoke self-test (Range 206, HEAD, singleflight JPEG & HMAC webhooks)
         run: python3 scripts/verify_muse_multithread_smoke.py --selftest
+
+  uiux_playwright_browser_e2e:
+    name: "UI/UX Playwright Chromium E2E (12 Workflows, 1920x1080 Fluid & 7d Quota UI)"
+    runs-on: ubuntu-latest
+    needs: muse_lint_and_architecture
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust stable toolchain
+        run: rustup toolchain install stable --profile minimal
+
+      - name: Cache Cargo artifacts
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: muse-strict-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            muse-strict-${{ runner.os }}-
+            cargo-${{ runner.os }}-
+
+      - name: Build toolcase-gateway binary for live browser E2E
+        run: cargo build --locked --bin toolcase-gateway
+
+      - name: Install Playwright Headless Chromium & execute 12 UI/UX browser workflows
+        run: |
+          PW_DIR="$(mktemp -d)"
+          GW_TMP="$(mktemp -d)"
+          GW_PID=""
+          cleanup() {
+            if [ -n "$GW_PID" ] && kill -0 "$GW_PID" 2>/dev/null; then
+              kill "$GW_PID" || true
+            fi
+            rm -rf "$PW_DIR" "$GW_TMP"
+          }
+          trap cleanup EXIT
+
+          (
+            cd "$PW_DIR"
+            npm init -y >/dev/null
+            npm install --no-save playwright@1.52.0 >/dev/null
+            npx playwright install --with-deps chromium
+          )
+
+          export NODE_PATH="$PW_DIR/node_modules"
+          export PLAYWRIGHT_EXECUTABLE_PATH="$(NODE_PATH="$PW_DIR/node_modules" node -e 'console.log(require("playwright").chromium.executablePath())')"
+
+          cat > "$GW_TMP/.env" <<'EOF'
+          GW_HOST=127.0.0.1
+          GW_PORT=28130
+          GW_UI_AUTH_ENABLED=true
+          EOF
+          chmod 600 "$GW_TMP/.env"
+
+          (
+            cd "$GW_TMP"
+            GW_STATE_DIR="$GW_TMP/.gw_state" "$GITHUB_WORKSPACE/target/debug/toolcase-gateway" >"$GW_TMP/gw.log" 2>&1
+          ) &
+          GW_PID=$!
+
+          for _ in $(seq 1 40); do
+            if curl -fsS http://127.0.0.1:28130/api/v1/auth/status >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.25
+          done
+          curl -fsS http://127.0.0.1:28130/api/v1/auth/status
+
+          GATEWAY_BASE_URL="http://127.0.0.1:28130" node tests/uiux/browser_e2e.cjs

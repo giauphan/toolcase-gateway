@@ -37,11 +37,9 @@ async function authAndLoginWorkflow(browser) {
   const pageErrors = [];
   page.on("pageerror", (error) => pageErrors.push(error.message));
 
-  // 1. Non-UI API endpoint works without browser UI login
   const apiRes = await page.request.get(`${baseUrl}/muse-ai/models`);
   assert.equal(apiRes.status(), 200);
 
-  // 2. Unauthenticated UI page redirects to /login; wait for auth status probe before inspecting setup/login mode
   const statusResponsePromise = page.waitForResponse(
     (res) => res.url().includes("/api/v1/auth/status") && res.status() === 200
   );
@@ -50,7 +48,6 @@ async function authAndLoginWorkflow(browser) {
   await page.locator("#login-form").waitFor({ state: "visible" });
   const statusResponse = await statusResponsePromise;
   const statusBody = await statusResponse.json();
-  // login.js keeps the submit button disabled until it has applied the status to the DOM.
   await page.waitForFunction(() => {
     const btn = document.getElementById("login-submit-btn");
     return Boolean(btn) && !btn.disabled;
@@ -65,7 +62,6 @@ async function authAndLoginWorkflow(browser) {
     assert.equal(await page.locator("#confirm-password-group").isVisible(), false);
   }
   await page.screenshot({ path: path.join(SCREENSHOT_DIR, "gateway_login_desktop.png"), fullPage: true });
-  // Verify dark theme toggle on /login
   await page.locator("#login-theme-btn").click();
   assert.equal(await page.evaluate(() => document.body.classList.contains("dark")), true);
   await page.screenshot({ path: path.join(SCREENSHOT_DIR, "gateway_login_dark.png"), fullPage: true });
@@ -197,10 +193,119 @@ async function harFailure(browser) {
   await context.close();
 }
 
+async function museAccountsPoolAndQuotaWorkflow(browser) {
+  const { context, page, pageErrors } = await newPage(browser, { width: 1920, height: 1080 });
+
+  await page.goto(`${baseUrl}/muse-accounts`, { waitUntil: "domcontentloaded" });
+  await page.locator("#kpi-video-ready").waitFor({ state: "visible" });
+  await page.locator("#btn-reset-video").waitFor({ state: "visible" });
+  await page.waitForTimeout(200);
+
+  const wrapBox = await page.locator("main.wrap").boundingBox();
+  assert.equal(
+    Boolean(wrapBox && wrapBox.width >= 1880),
+    true,
+    `/muse-accounts main.wrap must expand full fluid width on 1920px viewport (got ${wrapBox ? wrapBox.width : 0})`
+  );
+  assert.match(await page.locator("thead").textContent(), /7d Video Quota/);
+
+  await page.locator("#acc-label").fill("E2E Muse Video2 US");
+  await page.locator("#acc-cookie").fill("datr=e2e_muse_video2_cookie;");
+  await page.locator("#btn-save-account").click();
+  await page.locator("#editor-ok-msg").waitFor({ state: "visible" });
+  assert.equal(await page.locator("#kpi-video-ready").textContent(), "1");
+  assert.match(await page.locator("#accounts-tbody").textContent(), /0 clips · 0s · Video Ready/);
+
+  let capturedResetBody = null;
+  await page.route("**/api/v1/dashboard/muse/accounts/reset-cooldown", async (route) => {
+    capturedResetBody = JSON.parse(route.request().postData() || "{}");
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        total_accounts: 3,
+        healthy_accounts: 3,
+        cooldown_accounts: 0,
+        video_eligible_accounts: 2,
+        video_cooldown_accounts: 0,
+        video_region_blocked_accounts: 1,
+        total_in_flight: 0,
+        total_capacity: 6,
+        accounts: [
+          {
+            id: "acc-ready",
+            label: "CA Ready",
+            vm_id: "vm-ca-1",
+            enabled: true,
+            has_cookie: true,
+            video_eligible: true,
+            clips_7d: 2,
+            seconds_7d: 60,
+            on_cooldown: false,
+            on_video_cooldown: false,
+            video_region_blocked: false
+          },
+          {
+            id: "acc-reset",
+            label: "CA Unlocked",
+            vm_id: "vm-ca-2",
+            enabled: true,
+            has_cookie: true,
+            video_eligible: true,
+            clips_7d: 3,
+            seconds_7d: 75,
+            on_cooldown: false,
+            on_video_cooldown: false,
+            video_region_blocked: false
+          },
+          {
+            id: "acc-region",
+            label: "VN Region Blocked",
+            vm_id: "vm-vn-1",
+            enabled: true,
+            has_cookie: true,
+            video_eligible: false,
+            clips_7d: 0,
+            seconds_7d: 0,
+            on_cooldown: false,
+            on_video_cooldown: false,
+            video_region_blocked: true,
+            last_video_error: "not available for the country/region"
+          }
+        ]
+      })
+    });
+  });
+
+  await page.locator("#btn-reset-video").click();
+  await page.locator("#list-ok-msg").waitFor({ state: "visible" });
+  assert.deepEqual(capturedResetBody, { scope: "video" });
+  assert.equal(await page.locator("#kpi-video-ready").textContent(), "2");
+  const tableText = await page.locator("#accounts-tbody").textContent();
+  assert.match(tableText, /2 clips · 60s · Video Ready/);
+  assert.match(tableText, /Region Blocked/);
+  assert.match(tableText, /Active \(Chat\/Img\)/);
+  await page.unroute("**/api/v1/dashboard/muse/accounts/reset-cooldown");
+
+  const listRes = await page.request.get(`${baseUrl}/api/v1/dashboard/muse/accounts`);
+  const listJson = await listRes.json();
+  for (const acc of listJson.accounts || []) {
+    if (acc.label === "E2E Muse Video2 US") {
+      const delRes = await page.request.post(`${baseUrl}/api/v1/dashboard/muse/accounts/remove`, {
+        data: { id: acc.id }
+      });
+      assert.equal(delRes.ok(), true);
+    }
+  }
+
+  await page.screenshot({ path: path.join(SCREENSHOT_DIR, "muse_accounts_desktop.png"), fullPage: true });
+  assert.deepEqual(pageErrors, []);
+  await context.close();
+}
+
 async function moduleConfigAndDocsWorkflow(browser) {
   const { context, page, pageErrors } = await newPage(browser, { width: 1920, height: 1080 });
 
-  // 1. Module Configuration page (/modules/omniroute/config) — verify full fluid width on 1920px viewport
   await page.goto(`${baseUrl}/modules/omniroute/config`, { waitUntil: "domcontentloaded" });
   await page.locator("#dynamic-config-form").waitFor({ state: "visible" });
   await page.locator("#save-btn").waitFor({ state: "visible" });
@@ -213,13 +318,11 @@ async function moduleConfigAndDocsWorkflow(browser) {
   );
   await page.screenshot({ path: path.join(SCREENSHOT_DIR, "module_config_desktop.png"), fullPage: true });
 
-  // Theme toggle on module config
   await page.locator("#theme-toggle").click();
   assert.equal(await page.evaluate(() => document.body.classList.contains("dark")), true);
   await page.locator("#theme-toggle").click();
   assert.equal(await page.evaluate(() => document.body.classList.contains("dark")), false);
 
-  // 2. Module Documentation page (/modules/omniroute/doc)
   await page.goto(`${baseUrl}/modules/omniroute/doc`, { waitUntil: "domcontentloaded" });
   await page.locator("article.doc-prose").waitFor({ state: "visible" });
   assert.match(await page.locator("article.doc-prose").textContent(), /OmniRoute LLM Proxy/);
@@ -230,11 +333,9 @@ async function moduleConfigAndDocsWorkflow(browser) {
   await page.locator("#theme-toggle").click();
   assert.equal(await page.evaluate(() => document.body.classList.contains("dark")), false);
 
-  // 3. Logout confirmation page (/logout GET does not revoke session)
   await page.goto(`${baseUrl}/logout`, { waitUntil: "domcontentloaded" });
   await page.getByText("Confirm Sign Out").waitFor({ state: "visible" });
   await page.screenshot({ path: path.join(SCREENSHOT_DIR, "gateway_logout_desktop.png"), fullPage: true });
-  // Revisit a protected page in the SAME browser context to prove GET /logout preserved the session cookie
   await page.goto(`${baseUrl}/dashboard`, { waitUntil: "domcontentloaded" });
   assert.equal(new URL(page.url()).pathname, "/dashboard");
   await page.locator("#ui-logout-btn").waitFor({ state: "visible" });
@@ -244,14 +345,12 @@ async function moduleConfigAndDocsWorkflow(browser) {
 }
 
 async function verifySingleSidebarAndPinnedMode(page) {
-  // Verify strictly 1 <aside> sidebar and horizontal top provider pill bar (no double vertical sidebar)
   assert.equal(await page.locator("aside").count(), 1);
   const tablineDir = await page.locator("#provider-tabline").evaluate(
     (el) => globalThis.getComputedStyle(el).flexDirection
   );
   assert.equal(tablineDir, "row");
 
-  // Pin jev to sidebar temporarily and verify exclusive sidebar active highlight + hidden duplicate tabline
   const pinRes = await page.request.post(`${baseUrl}/api/v1/dashboard/modules/position`, {
     data: { id: "jev", menu_position: "sidebar", menu_order: 5 },
   });
@@ -280,7 +379,6 @@ async function verifySingleSidebarAndPinnedMode(page) {
     true
   );
 
-  // Clicking All Providers returns to the horizontal Provider Settings Hub
   await page.locator("#pinned-all-providers-link").click();
   assert.equal(await page.locator("#provider-tabline").isVisible(), true);
   assert.equal(await providerSettingsLink.evaluate((el) => el.classList.contains("active")), true);
@@ -294,7 +392,6 @@ async function dashboardOverviewAndNavigation(browser) {
   const { context, page, pageErrors } = await newPage(browser, { width: 1920, height: 1080 });
   await page.goto(`${baseUrl}/dashboard`, { waitUntil: "domcontentloaded" });
 
-  // 1. Verify Topbar, Shell & Full-Width Fluid Workspace on 1920px Monitor
   await page.locator(".brand").waitFor({ state: "visible" });
   assert.match(await page.locator(".brand-name").textContent(), /Gateway Dashboard/i);
   assert.equal(await page.locator("#view-overview").isVisible(), true);
@@ -305,67 +402,55 @@ async function dashboardOverviewAndNavigation(browser) {
     `Dashboard main.wrap must expand full remaining viewport width beside 260px sidebar on 1920px screen (got ${mainBox ? mainBox.width : 0})`
   );
 
-  // 2. Verify Stats
   await page.locator("#omni-target").waitFor({ state: "visible" });
   await page.locator("#jev-status").waitFor({ state: "visible" });
   await page.locator("#muse-status").waitFor({ state: "visible" });
 
-  // 3. Test Navigation to Installed Modules
   await page.locator('.side-nav [data-go="modules"]').click();
   assert.equal(await page.locator("#view-modules").isVisible(), true);
   assert.equal(await page.locator("#view-overview").isVisible(), false);
   assert.match(await page.locator("#dashboard-breadcrumb").textContent(), /Installed Modules/);
 
-  // 4. Test Search filter in Installed Modules
   await page.locator("#modules-search").fill("omniroute");
   await page.waitForTimeout(100);
   assert.equal(await page.locator("#modules-tbody tr").count() >= 1, true);
 
-  // 5. Test List vs Card Mode toggle
   await page.locator("#cardMode").click();
   assert.equal(await page.locator("#modules-cards-wrap").isVisible(), true);
   await page.locator("#listMode").click();
   assert.equal(await page.locator("#modules-table-wrap").isVisible(), true);
 
-  // 6. Test Navigation to Module Catalog
   await page.locator('.side-nav [data-go="catalog"]').click();
   assert.equal(await page.locator("#view-catalog").isVisible(), true);
   assert.match(await page.locator("#dashboard-breadcrumb").textContent(), /Catalog/);
 
-  // 7. Test Navigation to Provider Settings & Single-Sidebar Contract
   await page.locator('.side-nav [data-go="providers"]:not([data-tab])').click();
   assert.equal(await page.locator("#view-providers").isVisible(), true);
   assert.equal(await page.locator("#panel-omni").isVisible(), true);
 
-  // Switch Provider Tab
   await page.locator("#tab-muse").click();
   assert.equal(await page.locator("#panel-muse").isVisible(), true);
   assert.equal(await page.locator("#panel-omni").isVisible(), false);
   await verifySingleSidebarAndPinnedMode(page);
 
-  // 8. Test Navigation to Accounts
   await page.locator('.side-nav [data-go="accounts"]').click();
   assert.equal(await page.locator("#view-accounts").isVisible(), true);
   await page.locator("#accounts-table").waitFor({ state: "visible" });
 
-  // 9. Test Navigation to MCP Control Plane
   await page.locator('.side-nav [data-go="mcp"]').click();
   assert.equal(await page.locator("#view-mcp").isVisible(), true);
   assert.equal(await page.locator("#mcp-tools-list").isVisible(), true);
 
-  // 10. Test Theme Toggle & Capture Dark Overview Screenshot
   await page.locator('.side-nav [data-go="overview"]').click();
   await page.locator("#themebtn").click();
   const isDark = await page.evaluate(() => document.body.classList.contains("dark"));
   assert.equal(isDark, true);
   await page.screenshot({ path: path.join(SCREENSHOT_DIR, "gateway_desktop_overview_dark.png"), fullPage: true });
 
-  // Verify dark theme persists across navigation to Image Studio via shared gw_theme key
   await page.goto(`${baseUrl}/image-template`, { waitUntil: "domcontentloaded" });
   const studioInheritedDark = await page.evaluate(() => document.body.classList.contains("dark"));
   assert.equal(studioInheritedDark, true, "Dark theme must persist from dashboard to studios");
 
-  // Switch back to light on dashboard and capture light overview screenshot
   await page.goto(`${baseUrl}/dashboard`, { waitUntil: "domcontentloaded" });
   await page.locator("#themebtn").click();
   const isLight = await page.evaluate(() => document.body.classList.contains("dark"));
@@ -381,15 +466,12 @@ async function dashboardResponsiveMobile(browser) {
   const { context, page, pageErrors } = await newPage(browser, { width: 390, height: 844 });
   await page.goto(`${baseUrl}/dashboard`, { waitUntil: "domcontentloaded" });
 
-  // Mobile menu button is visible, sidebar is hidden initially
   await page.locator("#menubtn").waitFor({ state: "visible" });
   assert.equal(await page.locator("#sidebar").isVisible(), false);
 
-  // Open mobile menu
   await page.locator("#menubtn").click();
   assert.equal(await page.locator("#sidebar").isVisible(), true);
 
-  // Close with Escape key
   await page.keyboard.press("Escape");
   assert.equal(await page.locator("#sidebar").isVisible(), false);
 
@@ -423,42 +505,31 @@ async function dashboardModuleUpgradeQueueWorkflow(browser) {
   await page.locator("#view-modules").waitFor({ state: "visible" });
   await page.waitForFunction(() => typeof globalThis.upgradeModule === "function");
 
-  // 1. Enqueue upgrade via client queue API without blocking or waiting on the page
   await page.evaluate(() => {
     window.upgradeModule("mock-queue-module", "https://github.com/mock/repo.git", "main");
   });
 
-  // 2. Verify non-blocking enqueue: topbar queue pill shows upgrading
   await page.locator("#upgrade-queue-pill").waitFor({ state: "visible" });
   assert.match(await page.locator("#upgrade-queue-pill").textContent(), /mock-queue-module/i);
 
-  // 3. User navigates to a DIFFERENT page (Overview) while upgrade is in progress
   await page.locator('.side-nav [data-go="overview"]').click();
   await page.locator("#view-overview").waitFor({ state: "visible" });
   assert.equal(await page.locator("#view-modules").isVisible(), false);
-
-  // 4. Verify queue pill remains active and visible on the different page
   assert.equal(await page.locator("#upgrade-queue-pill").isVisible(), true);
 
-  // 5. Upgrade completes successfully while user is on the different page -> notify user!
   upgradeFulfill();
 
-  // 6. Verify toast notification appears on this different page
   await page.locator("#toast.toast-success").waitFor({ state: "visible" });
   const toastText = await page.locator("#toast").textContent();
   assert.match(toastText, /mock-queue-module.*upgraded successfully.*3\.0\.0/i);
 
-  // 7. Verify queue pill and dialog reflect completion
   await page.locator("#upgrade-queue-pill").click();
   await page.locator("#upgrade-queue-dialog").waitFor({ state: "visible" });
   const queueListText = await page.locator("#upgrade-queue-list").textContent();
   assert.match(queueListText, /mock-queue-module/);
   assert.match(queueListText, /v3\.0\.0/);
 
-  // 8. Close queue dialog
   await page.locator('#upgrade-queue-dialog button[value="close"]').click();
-
-  // 9. Navigate back to modules page and verify layout
   await page.locator('.side-nav [data-go="modules"]').click();
   await page.locator("#view-modules").waitFor({ state: "visible" });
 
@@ -467,11 +538,14 @@ async function dashboardModuleUpgradeQueueWorkflow(browser) {
 }
 
 (async () => {
-  const executablePath = process.env.PLAYWRIGHT_EXECUTABLE_PATH || "/home/ubuntu/.cache/ms-playwright/chromium-1228/chrome-linux/chrome";
-  const browser = await chromium.launch({
+  const launchOpts = {
     headless: true,
-    executablePath,
-  });
+    args: ["--no-sandbox", "--disable-dev-shm-usage"],
+  };
+  if (process.env.PLAYWRIGHT_EXECUTABLE_PATH) {
+    launchOpts.executablePath = process.env.PLAYWRIGHT_EXECUTABLE_PATH;
+  }
+  const browser = await chromium.launch(launchOpts);
   try {
     console.log("Running UI auth middleware & login workflow tests...");
     await authAndLoginWorkflow(browser);
@@ -483,6 +557,8 @@ async function dashboardModuleUpgradeQueueWorkflow(browser) {
     await videoNetworkFailure(browser);
     console.log("Running HAR workflow tests...");
     await harFailure(browser);
+    console.log("Running /muse-accounts 7d Video Quota & scoped reset workflow tests...");
+    await museAccountsPoolAndQuotaWorkflow(browser);
     console.log("Running module config, docs, and logout confirmation page tests...");
     await moduleConfigAndDocsWorkflow(browser);
     console.log("Running dashboard overview and navigation tests...");
@@ -493,7 +569,7 @@ async function dashboardModuleUpgradeQueueWorkflow(browser) {
     await dashboardResponsiveMobile(browser);
     console.log("Running logout workflow test...");
     await logoutWorkflow(browser);
-    console.log("ALL browser workflow and UI/UX checks passed successfully!");
+    console.log("ALL 12 browser workflows and UI/UX checks passed successfully!");
   } finally {
     await browser.close();
   }
