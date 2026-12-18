@@ -196,10 +196,13 @@ async function harFailure(browser) {
 async function museAccountsPoolAndQuotaWorkflow(browser) {
   const { context, page, pageErrors } = await newPage(browser, { width: 1920, height: 1080 });
 
+  const initialLoad = page.waitForResponse(
+    (res) => res.url().includes("/api/v1/dashboard/muse/accounts") && res.request().method() === "GET"
+  );
   await page.goto(`${baseUrl}/muse-accounts`, { waitUntil: "domcontentloaded" });
+  await initialLoad;
   await page.locator("#kpi-video-ready").waitFor({ state: "visible" });
   await page.locator("#btn-reset-video").waitFor({ state: "visible" });
-  await page.waitForTimeout(200);
 
   const wrapBox = await page.locator("main.wrap").boundingBox();
   assert.equal(

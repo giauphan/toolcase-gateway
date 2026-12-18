@@ -240,7 +240,7 @@ jobs:
       - name: Build toolcase-gateway binary for live browser E2E
         run: cargo build --locked --bin toolcase-gateway
 
-      - name: Install Playwright Headless Chromium & execute 12 UI/UX browser workflows
+      - name: Install Playwright Core & execute 12 Headless Chrome UI/UX workflows
         run: |
           PW_DIR="$(mktemp -d)"
           GW_TMP="$(mktemp -d)"
@@ -261,13 +261,18 @@ jobs:
           (
             cd "$PW_DIR"
             npm init -y >/dev/null
-            npm install --no-save playwright@1.52.0 >/dev/null
-            npx playwright install --with-deps chromium
+            npm install --no-save playwright-core@1.49.1 >/dev/null
           )
 
+          CHROME_BIN="$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || command -v chromium-browser || true)"
+          if [ -z "$CHROME_BIN" ]; then
+            "$PW_DIR/node_modules/.bin/playwright-core" install chromium
+            CHROME_BIN="$(PLAYWRIGHT_MODULE="$PW_DIR/node_modules/playwright-core" node -e 'console.log(require(process.env.PLAYWRIGHT_MODULE).chromium.executablePath())')"
+          fi
+
           export NODE_PATH="$PW_DIR/node_modules"
-          export PLAYWRIGHT_MODULE="$PW_DIR/node_modules/playwright"
-          export PLAYWRIGHT_EXECUTABLE_PATH="$(node -e 'console.log(require(process.env.PLAYWRIGHT_MODULE).chromium.executablePath())')"
+          export PLAYWRIGHT_MODULE="$PW_DIR/node_modules/playwright-core"
+          export PLAYWRIGHT_EXECUTABLE_PATH="$CHROME_BIN"
 
           cat > "$GW_TMP/.env" <<'EOF'
           GW_LISTEN_HOST=127.0.0.1
