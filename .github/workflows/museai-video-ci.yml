@@ -117,7 +117,8 @@ jobs:
 
           dash_html = pathlib.Path("assets/dashboard.html").read_text(encoding="utf-8")
           assert "style=" not in dash_html, "assets/dashboard.html must have zero inline styles"
-          assert 'class="settings-rail' not in dash_html, "assets/dashboard.html must enforce single-sidebar Settings Hub"
+          assert '<aside class="settings-rail' not in dash_html and "settings-topbar" in dash_html, \
+              "assets/dashboard.html must enforce single-sidebar Settings Hub"
 
           ma_html = pathlib.Path("assets/muse-accounts.html").read_text(encoding="utf-8")
           assert 'style="' not in ma_html, "assets/muse-accounts.html must have zero inline styles"
