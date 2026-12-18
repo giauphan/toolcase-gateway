@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 import os
@@ -66,6 +67,16 @@ _GATEWAY_DB_NAME = "gateway.db"
 _UNMETERED_TAG = "~unmetered:"
 _MUSE_UNMETERED_TAG = "~muse~unmetered:"
 _LOOPBACK_HTTP_SCHEME = "http"
+
+
+@dataclass
+class _CyclePaths:
+    gateway_dir: Path
+    cfg_path: Path
+    env_path: Path
+    state_dir: Path
+    gateway_db_path: Path
+    cron_state_path: Path
 
 
 def parse_env_file(path: Path) -> dict[str, str]:
@@ -372,13 +383,8 @@ def _replenish_if_below_target(
 
 
 def _persist_live_cycle_updates(
+    paths: _CyclePaths,
     *,
-    gateway_dir: Path,
-    cfg_path: Path,
-    env_path: Path,
-    state_dir: Path,
-    gateway_db_path: Path,
-    cron_state_path: Path,
     resolved_gw_url: str,
     env: dict[str, str],
     cfg_data: dict[str, Any],
@@ -394,25 +400,25 @@ def _persist_live_cycle_updates(
 ) -> bool:
     valid_ids = {str(a.get("id") or "").strip() for a in accounts if str(a.get("id") or "").strip()}
     if disk_changed:
-        _clear_stale_gateway_db_muse_accounts(gateway_db_path, valid_ids=valid_ids)
+        _clear_stale_gateway_db_muse_accounts(paths.gateway_db_path, valid_ids=valid_ids)
 
     api_synced, next_auto_disabled = _sync_gateway_pool(
         resolved_gw_url, env, accounts, results, auto_disabled_ids, evicted_ids=evicted_ids
     )
     if not api_synced:
         d_chg, next_auto_disabled = _sync_gateway_config_disk(
-            cfg_path, cfg_data, accounts, results, auto_disabled_ids, primary, force_write=disk_changed
+            paths.cfg_path, cfg_data, accounts, results, auto_disabled_ids, primary, force_write=disk_changed
         )
         disk_changed = disk_changed or d_chg
         if disk_changed:
-            _clear_stale_gateway_db_muse_accounts(gateway_db_path, valid_ids=valid_ids)
+            _clear_stale_gateway_db_muse_accounts(paths.gateway_db_path, valid_ids=valid_ids)
 
-    _update_primary_env(env_path, accounts, primary)
+    _update_primary_env(paths.env_path, accounts, primary)
     _maybe_run_switch_cmd(on_switch_cmd, api_synced, switched or disk_changed)
     _sync_standalone_muse_pool(env, accounts, evicted_ids=evicted_ids)
-    next_alert_ts = _run_prod_housekeeping(gateway_dir, state_dir, results, last_low_pool_alert_ts)
+    next_alert_ts = _run_prod_housekeeping(paths.gateway_dir, paths.state_dir, results, last_low_pool_alert_ts)
     _write_cron_state_file(
-        cron_state_path, primary, switched, evicted_ids, next_alert_ts, next_auto_disabled, results
+        paths.cron_state_path, primary, switched, evicted_ids, next_alert_ts, next_auto_disabled, results
     )
     return api_synced
 
@@ -435,8 +441,14 @@ def run_cycle(
 
     state_dir_rel = env.get("GW_STATE_DIR", ".gw_state")
     state_dir = Path(state_dir_rel) if Path(state_dir_rel).is_absolute() else (gateway_dir / state_dir_rel)
-    cron_state_path = state_dir / "muse_vm_cron_state.json"
-    gateway_db_path = state_dir / _GATEWAY_DB_NAME
+    paths = _CyclePaths(
+        gateway_dir=gateway_dir,
+        cfg_path=cfg_path,
+        env_path=env_path,
+        state_dir=state_dir,
+        gateway_db_path=state_dir / _GATEWAY_DB_NAME,
+        cron_state_path=state_dir / "muse_vm_cron_state.json",
+    )
     resolved_gw_url = _resolve_gateway_url(gateway_url, env)
     rpc_key = parse_env_file(rpc_env_file).get("MUSE_RPC_API_KEY", "") if rpc_env_file else ""
 
@@ -445,8 +457,8 @@ def run_cycle(
     cfg_data = json.loads(cfg_path.read_text(encoding="utf-8"))
     accounts = _parse_accounts_from_cfg(cfg_data)
     _normalize_muse_proxy_tags(cfg_data, accounts)
-    fallback_proxies = load_us_proxies_from_db(gateway_db_path)
-    prev_primary_id, auto_disabled_ids, last_low_pool_alert_ts = _load_cron_state(cron_state_path)
+    fallback_proxies = load_us_proxies_from_db(paths.gateway_db_path)
+    prev_primary_id, auto_disabled_ids, last_low_pool_alert_ts = _load_cron_state(paths.cron_state_path)
 
     evicted_ids: list[str] = []
     if not dry_run and muse_reg_dir is not None:
@@ -474,12 +486,7 @@ def run_cycle(
         if added_any:
             primary, switched = _select_active_primary(accounts, results, auto_disabled_ids, prev_primary_id)
         api_synced = _persist_live_cycle_updates(
-            gateway_dir=gateway_dir,
-            cfg_path=cfg_path,
-            env_path=env_path,
-            state_dir=state_dir,
-            gateway_db_path=gateway_db_path,
-            cron_state_path=cron_state_path,
+            paths,
             resolved_gw_url=resolved_gw_url,
             env=env,
             cfg_data=cfg_data,

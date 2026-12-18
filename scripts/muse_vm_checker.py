@@ -6,6 +6,7 @@ from __future__ import annotations
 import base64
 from contextlib import closing
 from dataclasses import dataclass
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -39,6 +40,7 @@ BAN_MARKERS = (
 
 _HAS_HATCH_RE = re.compile(r'"hasHatchAccess"\s*:\s*true\b')
 _WAITLIST_ADMITTED_RE = re.compile(r'"waitlistStatus"\s*:\s*(?:"admitted"|null\b)')
+_SAFE_PROXY_HOST_RE = re.compile(r"^[A-Za-z0-9.-]{1,253}$")
 _INVALID_VM_IDS = {"", ".", "vm-438"}
 _MIME_JSON = "application/json"
 _DEFAULT_UA = (
@@ -317,6 +319,24 @@ def _try_reload_cookie_via_rpc(
         return ""
 
 
+def _resolve_safe_proxy_endpoint(pu: urllib.parse.SplitResult) -> tuple[str, str, int] | None:
+    """Resolve proxy host to a literal safe IP (`127.0.0.1` local proxy-guard or verified public IP)."""
+    scheme = (pu.scheme or "").lower()
+    raw_host = (pu.hostname or "").strip().lower()
+    raw_port = pu.port
+    if scheme not in {"http", "https"} or not raw_host or raw_port is None or not (1 <= int(raw_port) <= 65535):
+        return None
+    if raw_host in {"127.0.0.1", "localhost"}:
+        return "127.0.0.1", "127.0.0.1", int(raw_port)
+    if not _SAFE_PROXY_HOST_RE.fullmatch(raw_host):
+        return None
+    for _, _, _, _, sockaddr in socket.getaddrinfo(raw_host, int(raw_port), type=socket.SOCK_STREAM):
+        ip_obj = ipaddress.ip_address(sockaddr[0])
+        if ip_obj.is_global:
+            return str(ip_obj), raw_host, int(raw_port)
+    return None
+
+
 def _open_ws_tunnel_socket(
     ws_host: str,
     ws_port: int,
@@ -325,11 +345,13 @@ def _open_ws_tunnel_socket(
     if not proxy_url:
         return socket.create_connection((ws_host, ws_port), timeout=10.0), "ok"
     pu = urllib.parse.urlsplit(proxy_url)
-    if not pu.hostname or not pu.port:
+    resolved = _resolve_safe_proxy_endpoint(pu)
+    if resolved is None:
         return None, "skip"
-    sock: socket.socket | ssl.SSLSocket = socket.create_connection((pu.hostname, pu.port), timeout=10.0)
+    connect_ip, sni_host, connect_port = resolved
+    sock: socket.socket | ssl.SSLSocket = socket.create_connection((connect_ip, connect_port), timeout=10.0)
     if pu.scheme.lower() == "https":
-        sock = _create_tls12_context().wrap_socket(sock, server_hostname=pu.hostname)
+        sock = _create_tls12_context().wrap_socket(sock, server_hostname=sni_host)
     auth_hdr = ""
     if pu.username is not None:
         cred = f"{urllib.parse.unquote(pu.username)}:{urllib.parse.unquote(pu.password or '')}"

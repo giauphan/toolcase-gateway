@@ -483,6 +483,64 @@ def _query_raw_1b_2b_rows(mconn: sqlite3.Connection) -> list[_RawAccountTuple]:
     ]
 
 
+def _resolve_default_proxy_url(cfg_data: Mapping[str, Any], accounts: list[dict[str, Any]]) -> str:
+    for acc in accounts:
+        pu = str(acc.get("proxy_url") or "").strip()
+        if pu:
+            return pu
+    return str(cfg_data.get("museai_proxy_url") or "").strip()
+
+
+def _drain_verified_batches(
+    mconn: sqlite3.Connection,
+    candidates: list[_PoolCandidate],
+    *,
+    needed: int,
+    accounts: list[dict[str, Any]],
+    results: list[AccountCheckResult],
+    seen: _PoolSeenSet,
+    proxy_url: str,
+    fallback_proxies: list[str],
+    avail_emails: set[str],
+    shop_db: Path,
+    state_dir: Path,
+    verify_fn: Callable[..., AccountCheckResult],
+) -> list[str]:
+    added_labels: list[str] = []
+    cursor_idx = 1
+    now_iso = datetime.now(timezone.utc).isoformat()
+    probed = 0
+    max_probes = max(24, needed * 4)
+    pos = 0
+
+    while len(added_labels) < needed and probed < max_probes and pos < len(candidates):
+        batch_sz = min(8, max_probes - probed, max(1, (needed - len(added_labels)) + 2), len(candidates) - pos)
+        batch = candidates[pos : pos + batch_sz]
+        pos += batch_sz
+        probed += len(batch)
+        for cand, res in zip(batch, _probe_candidate_batch(batch, proxy_url, fallback_proxies, verify_fn)):
+            if len(added_labels) >= needed:
+                break
+            if not (res.active and is_valid_vm_id(res.vm_id)) or res.vm_id in seen.vm_ids:
+                continue
+            cursor_idx = _commit_verified_candidate(
+                mconn,
+                cand,
+                res,
+                accounts=accounts,
+                results=results,
+                seen=seen,
+                cursor_idx=cursor_idx,
+                proxy_url=proxy_url,
+                now_iso=now_iso,
+                avail_emails=avail_emails,
+                shop_db=shop_db,
+                state_dir=state_dir,
+            )
+            added_labels.append(cand.email)
+    return added_labels
+
+
 def replenish_old_1b_2b_studio_pool(
     *,
     cfg_data: dict[str, Any],
@@ -508,51 +566,27 @@ def replenish_old_1b_2b_studio_pool(
 
     needed = min(max_add_per_run, max(1, target_active - active_cnt))
     seen = _build_seen_set(accounts, results)
-    proxy_url = next(
-        (str(a.get("proxy_url") or "").strip() for a in accounts if str(a.get("proxy_url") or "").strip()),
-        str(cfg_data.get("museai_proxy_url") or "").strip(),
-    )
+    proxy_url = _resolve_default_proxy_url(cfg_data, accounts)
     sold_or_resv, avail_emails = _load_shop_inventory_sets(shop_db)
 
-    added_labels: list[str] = []
     try:
         with closing(sqlite3.connect(muse_db.resolve(), timeout=5.0)) as mconn:
             candidates = _prepare_unique_old_candidates(
                 _query_raw_1b_2b_rows(mconn), muse_reg_dir, avail_emails, sold_or_resv, seen
             )
-            cursor_idx = 1
-            now_iso = datetime.now(timezone.utc).isoformat()
-            probed = 0
-            max_probes = max(24, needed * 4)
-            pos = 0
-
-            while len(added_labels) < needed and probed < max_probes and pos < len(candidates):
-                batch_sz = min(8, max_probes - probed, max(1, (needed - len(added_labels)) + 2), len(candidates) - pos)
-                batch = candidates[pos : pos + batch_sz]
-                pos += batch_sz
-                probed += len(batch)
-
-                for cand, res in zip(batch, _probe_candidate_batch(batch, proxy_url, fallback_proxies, verify_fn)):
-                    if len(added_labels) >= needed:
-                        break
-                    if not (res.active and is_valid_vm_id(res.vm_id)) or res.vm_id in seen.vm_ids:
-                        continue
-                    cursor_idx = _commit_verified_candidate(
-                        mconn,
-                        cand,
-                        res,
-                        accounts=accounts,
-                        results=results,
-                        seen=seen,
-                        cursor_idx=cursor_idx,
-                        proxy_url=proxy_url,
-                        now_iso=now_iso,
-                        avail_emails=avail_emails,
-                        shop_db=shop_db,
-                        state_dir=state_dir,
-                    )
-                    added_labels.append(cand.email)
+            return _drain_verified_batches(
+                mconn,
+                candidates,
+                needed=needed,
+                accounts=accounts,
+                results=results,
+                seen=seen,
+                proxy_url=proxy_url,
+                fallback_proxies=fallback_proxies,
+                avail_emails=avail_emails,
+                shop_db=shop_db,
+                state_dir=state_dir,
+                verify_fn=verify_fn,
+            )
     except (sqlite3.Error, OSError):
-        return added_labels
-
-    return added_labels
+        return []

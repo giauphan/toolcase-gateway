@@ -179,6 +179,27 @@ def _apply_disk_result_to_account(
     return changed
 
 
+def _update_top_level_primary_cfg(
+    cfg_data: dict[str, Any],
+    accounts: list[dict[str, Any]],
+    primary: AccountCheckResult | None,
+) -> bool:
+    if primary is None:
+        return False
+    changed = False
+    src_acc = next((a for a in accounts if str(a.get("id")) == primary.account_id), {})
+    for top_key, val in (
+        ("museai_vm_id", primary.vm_id),
+        ("museai_ws_url", primary.ws_url or str(src_acc.get("ws_url") or "")),
+        ("museai_cookie", primary.cookie or str(src_acc.get("cookie") or "")),
+        ("museai_notary_token", primary.notary_token or str(src_acc.get("notary_token") or "")),
+    ):
+        if val and cfg_data.get(top_key) != val:
+            cfg_data[top_key] = val
+            changed = True
+    return changed
+
+
 def sync_gateway_config_disk(
     cfg_path: Path,
     cfg_data: dict[str, Any],
@@ -195,17 +216,8 @@ def sync_gateway_config_disk(
     for acc, res in zip(accounts, results):
         if _apply_disk_result_to_account(acc, res, auto_disabled_ids, next_auto_disabled):
             changed = True
-    if primary is not None:
-        src_acc = next((a for a in accounts if str(a.get("id")) == primary.account_id), {})
-        for top_key, val in (
-            ("museai_vm_id", primary.vm_id),
-            ("museai_ws_url", primary.ws_url or str(src_acc.get("ws_url") or "")),
-            ("museai_cookie", primary.cookie or str(src_acc.get("cookie") or "")),
-            ("museai_notary_token", primary.notary_token or str(src_acc.get("notary_token") or "")),
-        ):
-            if val and cfg_data.get(top_key) != val:
-                cfg_data[top_key] = val
-                changed = True
+    if _update_top_level_primary_cfg(cfg_data, accounts, primary):
+        changed = True
     if changed:
         write_text_atomic_0600(cfg_path, json.dumps(cfg_data, indent=2) + "\n")
     return changed, next_auto_disabled
