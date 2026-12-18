@@ -278,6 +278,10 @@ jobs:
           GW_LISTEN_HOST=127.0.0.1
           GW_LISTEN_PORT=28130
           GW_UI_AUTH_ENABLED=true
+          GW_RATE_LIMIT_RPM=10000
+          GW_RATE_LIMIT_BURST=10000
+          GW_RATE_LIMIT_GENERATION_RPM=10000
+          GW_RATE_LIMIT_GENERATION_BURST=10000
           EOF
           chmod 600 "$GW_TMP/.env"
 
@@ -285,6 +289,10 @@ jobs:
             cd "$GW_TMP"
             GW_ENV_FILE="$GW_TMP/.env" \
             GW_STATE_DIR="$GW_TMP/.gw_state" \
+            GW_RATE_LIMIT_RPM=10000 \
+            GW_RATE_LIMIT_BURST=10000 \
+            GW_RATE_LIMIT_GENERATION_RPM=10000 \
+            GW_RATE_LIMIT_GENERATION_BURST=10000 \
             GW_ENCRYPTION_KEY="$(openssl rand -hex 32)" \
               "$GITHUB_WORKSPACE/target/debug/toolcase-gateway" >"$GW_TMP/gw.log" 2>&1
           ) &
