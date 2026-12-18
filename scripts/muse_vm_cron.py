@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """Cronjob orchestrator: verifies Muse AI accounts, updates GW_MUSEAI_VM_ID,
-and syncs active/inactive states with Toolcase Gateway.
+evicts blank 0B accounts, replenishes only funded old 1B/2B accounts, and syncs
+active/inactive states with Toolcase Gateway.
 """
 
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from dataclasses import dataclass
 from datetime import datetime, timezone
-import http.cookiejar
 import json
 import os
 from pathlib import Path
@@ -16,10 +18,26 @@ import shlex
 import sqlite3
 import subprocess
 import sys
-import tempfile
+import time
 from typing import Any
-import urllib.request
 
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
+from muse_gateway_sync import (  # noqa: E402
+    GatewayApiClient,
+    clear_stale_gateway_db_muse_accounts as _clear_stale_gateway_db_muse_accounts,
+    maybe_notify_low_studio_pool,
+    sync_gateway_config_disk as _sync_gateway_config_disk,
+    sync_gateway_pool as _sync_gateway_pool,
+    sync_standalone_muse_pool as _sync_standalone_muse_pool,
+    write_text_atomic_0600 as _write_text_atomic_0600,
+)
+from muse_studio_pool_filter import (  # noqa: E402
+    evict_ineligible_studio_accounts,
+    replenish_old_1b_2b_studio_pool,
+)
 from muse_vm_checker import (  # noqa: E402
     AccountCheckResult,
     extract_vm_and_ws_from_session,
@@ -32,16 +50,33 @@ from muse_vm_checker import (  # noqa: E402
 __all__ = [
     "AccountCheckResult",
     "GatewayApiClient",
+    "evict_ineligible_studio_accounts",
     "extract_vm_and_ws_from_session",
     "inspect_muse_ssr_html",
     "is_valid_vm_id",
     "load_us_proxies_from_db",
     "parse_env_file",
+    "replenish_old_1b_2b_studio_pool",
     "run_cycle",
     "select_primary_active_account",
     "update_env_file_atomic",
     "verify_account_status",
 ]
+
+_GATEWAY_DB_NAME = "gateway.db"
+_UNMETERED_TAG = "~unmetered:"
+_MUSE_UNMETERED_TAG = "~muse~unmetered:"
+_LOOPBACK_HTTP_SCHEME = "http"
+
+
+@dataclass
+class _CyclePaths:
+    gateway_dir: Path
+    cfg_path: Path
+    env_path: Path
+    state_dir: Path
+    gateway_db_path: Path
+    cron_state_path: Path
 
 
 def parse_env_file(path: Path) -> dict[str, str]:
@@ -58,22 +93,6 @@ def parse_env_file(path: Path) -> dict[str, str]:
             v = v[1:-1]
         env[k] = v
     return env
-
-
-def _write_text_atomic_0600(path: Path, content: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(content)
-        os.chmod(tmp_name, 0o600)
-        os.replace(tmp_name, path)
-    finally:
-        if os.path.exists(tmp_name):
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
 
 
 def _format_env_value(val: str) -> str:
@@ -122,7 +141,7 @@ def load_us_proxies_from_db(db_path: Path) -> list[str]:
             rows = conn.execute(
                 "SELECT proxy_json FROM mod_proxy_guard__proxies "
                 "WHERE enabled=1 AND UPPER(country)='US' "
-                "ORDER BY failure_count ASC, success_count DESC LIMIT 10"
+                "ORDER BY failure_count ASC, success_count DESC LIMIT 25"
             ).fetchall()
         for (raw_json,) in rows:
             try:
@@ -133,10 +152,11 @@ def load_us_proxies_from_db(db_path: Path) -> list[str]:
                 continue
     except sqlite3.Error:
         return []
-    return proxies
-
-
-_LOOPBACK_HTTP_SCHEME = "http"
+    blocked_vpn = ("surfshark.", "totallyacdn.", "windscribe.")
+    non_vpn = [u for u in proxies if not any(v in u.lower() for v in blocked_vpn)]
+    pool = non_vpn if non_vpn else proxies
+    pool.sort(key=lambda u: 0 if ("bifrost" in u.lower() or "resi" in u.lower()) else 1)
+    return pool[:4]
 
 
 def _resolve_gateway_url(gateway_url: str | None, env: dict[str, str]) -> str:
@@ -154,150 +174,253 @@ def _resolve_gateway_url(gateway_url: str | None, env: dict[str, str]) -> str:
     return f"https://{host}:{port}"
 
 
-class GatewayApiClient:
-    """Minimal authenticated client for Toolcase Gateway dashboard endpoints."""
+def _rewrite_muse_unmetered_proxy(url_val: Any) -> str | None:
+    if (
+        isinstance(url_val, str)
+        and "residential~" in url_val
+        and _UNMETERED_TAG in url_val
+        and _MUSE_UNMETERED_TAG not in url_val
+    ):
+        return url_val.replace(_UNMETERED_TAG, _MUSE_UNMETERED_TAG, 1)
+    return None
 
-    def __init__(self, base_url: str, username: str, password: str) -> None:
-        self.base_url = base_url.rstrip("/")
-        self.username = username
-        self.password = password
-        self.jar = http.cookiejar.CookieJar()
-        self.opener = urllib.request.build_opener(
-            urllib.request.ProxyHandler({}),
-            urllib.request.HTTPCookieProcessor(self.jar),
+
+def _normalize_muse_proxy_tags(cfg_data: dict[str, Any], accounts: list[dict[str, Any]]) -> None:
+    rewritten_top = _rewrite_muse_unmetered_proxy(cfg_data.get("museai_proxy_url"))
+    if rewritten_top is not None:
+        cfg_data["museai_proxy_url"] = rewritten_top
+    for acc in accounts:
+        rewritten = _rewrite_muse_unmetered_proxy(acc.get("proxy_url"))
+        if rewritten is not None:
+            acc["proxy_url"] = rewritten
+
+
+def _load_cron_state(cron_state_path: Path) -> tuple[str | None, set[str], float]:
+    if not cron_state_path.exists():
+        return None, set(), 0.0
+    try:
+        prev = json.loads(cron_state_path.read_text(encoding="utf-8"))
+        prev_id = str(prev.get("primary_account_id") or "").strip() or None
+        auto_dis = {str(item).strip() for item in (prev.get("auto_disabled_ids") or []) if str(item).strip()}
+        last_ts = float(prev.get("last_low_pool_alert_ts") or 0.0)
+        return prev_id, auto_dis, last_ts
+    except (ValueError, TypeError):
+        return None, set(), 0.0
+
+
+def _update_primary_env(env_path: Path, accounts: list[dict[str, Any]], primary: AccountCheckResult | None) -> None:
+    if primary is None:
+        return
+    src_acc = next((a for a in accounts if str(a.get("id")) == primary.account_id), {})
+    env_updates = {
+        "GW_MUSEAI_VM_ID": primary.vm_id,
+        "GW_MUSEAI_WS_URL": primary.ws_url or str(src_acc.get("ws_url") or ""),
+    }
+    eff_cookie = primary.cookie or str(src_acc.get("cookie") or "")
+    if eff_cookie:
+        env_updates["GW_MUSEAI_COOKIE"] = eff_cookie
+    if primary.notary_token:
+        env_updates["GW_MUSEAI_NOTARY_TOKEN"] = primary.notary_token
+    update_env_file_atomic(env_path, env_updates)
+
+
+def _write_cron_state_file(
+    cron_state_path: Path,
+    primary: AccountCheckResult | None,
+    switched: bool,
+    evicted_ids: list[str],
+    last_low_pool_alert_ts: float,
+    next_auto_disabled: set[str],
+    results: list[AccountCheckResult],
+) -> None:
+    cron_state_path.parent.mkdir(parents=True, exist_ok=True)
+    cron_state_path.write_text(
+        json.dumps(
+            {
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+                "primary_account_id": primary.account_id if primary else "",
+                "primary_label": primary.label if primary else "",
+                "gw_museai_vm_id": primary.vm_id if primary else "",
+                "switched": switched,
+                "evicted_ids": evicted_ids,
+                "last_low_pool_alert_ts": last_low_pool_alert_ts,
+                "auto_disabled_ids": sorted(next_auto_disabled),
+                "accounts": [
+                    {
+                        "id": r.account_id,
+                        "label": r.label,
+                        "active": r.active,
+                        "vm_id": r.vm_id,
+                        "reason": r.reason,
+                        "reloaded_cookie": r.reloaded_cookie,
+                    }
+                    for r in results
+                ],
+            },
+            indent=2,
         )
+        + "\n",
+        encoding="utf-8",
+    )
 
-    def login(self) -> None:
-        if self.password:
-            self.post_json("/api/v1/auth/login", {"username": self.username, "password": self.password})
 
-    def get_json(self, path: str) -> dict[str, Any]:
-        req = urllib.request.Request(
-            f"{self.base_url}{path}",
-            headers={"Accept": "application/json"},
-            method="GET",
+def _run_prod_housekeeping(
+    gateway_dir: Path,
+    state_dir: Path,
+    results: list[AccountCheckResult],
+    last_low_pool_alert_ts: float,
+) -> float:
+    is_prod_gw = gateway_dir.resolve() == Path("/home/ubuntu/toolcase-gateway").resolve()
+    if not is_prod_gw:
+        return last_low_pool_alert_ts
+    from muse_studio_recycler import reconcile_recycled_1b_returns
+
+    reconcile_recycled_1b_returns(
+        shop_db=Path("/home/ubuntu/projects/tg-shop-workflow/data/shop.db"),
+        state_dir=state_dir,
+    )
+    active_cnt = sum(1 for r in results if r.active)
+    if active_cnt <= 1:
+        return maybe_notify_low_studio_pool(
+            active_cnt=active_cnt,
+            total_cnt=len(results),
+            results=results,
+            last_alert_ts=last_low_pool_alert_ts,
+            parse_env_fn=parse_env_file,
         )
-        with self.opener.open(req, timeout=15.0) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+    return last_low_pool_alert_ts
 
-    def auth_required(self) -> bool:
+
+def _parse_accounts_from_cfg(cfg_data: dict[str, Any]) -> list[dict[str, Any]]:
+    raw_accounts = cfg_data.get("museai_accounts") or []
+    if isinstance(raw_accounts, str):
         try:
-            status = self.get_json("/api/v1/auth/status")
-            return bool(status.get("auth_enabled"))
-        except Exception:
-            return False
+            raw_accounts = json.loads(raw_accounts)
+            cfg_data["museai_accounts"] = raw_accounts
+        except ValueError:
+            raw_accounts = []
+    return [a for a in raw_accounts if isinstance(a, dict)]
 
-    def post_json(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
-        body = json.dumps(payload).encode("utf-8")
-        req = urllib.request.Request(
-            f"{self.base_url}{path}",
-            data=body,
-            headers={"Content-Type": "application/json"},
-            method="POST",
+
+def _verify_accounts_concurrently(
+    accounts: list[dict[str, Any]],
+    fallback_proxies: list[str],
+    rpc_url: str,
+    rpc_key: str,
+    muse_reg_dir: Path | None,
+) -> list[AccountCheckResult]:
+    def _verify_one(acc: dict[str, Any]) -> AccountCheckResult:
+        return verify_account_status(
+            acc,
+            fallback_proxies=fallback_proxies,
+            rpc_url=rpc_url,
+            rpc_key=rpc_key,
+            muse_reg_dir=muse_reg_dir,
         )
-        with self.opener.open(req, timeout=15.0) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+
+    if len(accounts) <= 1:
+        return [_verify_one(acc) for acc in accounts]
+    with ThreadPoolExecutor(max_workers=min(8, len(accounts)), thread_name_prefix="muse-vm-chk") as pool:
+        return list(pool.map(_verify_one, accounts))
 
 
-def _sync_gateway_pool(
-    gateway_url: str,
-    env: dict[str, str],
+def _select_active_primary(
     accounts: list[dict[str, Any]],
     results: list[AccountCheckResult],
     auto_disabled_ids: set[str],
-) -> tuple[bool, set[str]]:
-    next_auto_disabled = set(auto_disabled_ids)
+    prev_primary_id: str | None,
+) -> tuple[AccountCheckResult | None, bool]:
+    selectable = [
+        res
+        for acc, res in zip(accounts, results)
+        if acc.get("enabled", True) is not False or res.account_id in auto_disabled_ids
+    ]
+    return select_primary_active_account(selectable, prev_primary_id)
+
+
+def _maybe_run_switch_cmd(on_switch_cmd: str, api_synced: bool, should_reload: bool) -> None:
+    if api_synced or not on_switch_cmd.strip() or not should_reload:
+        return
     try:
-        username = (env.get("GW_UI_USERNAME") or os.environ.get("GW_UI_USERNAME") or "admin").strip()
-        password = (env.get("GW_UI_PASSWORD") or os.environ.get("GW_UI_PASSWORD") or "").strip()
-        client = GatewayApiClient(gateway_url, username, password)
-        if not password and client.auth_required():
-            # Dashboard UI auth is enabled and no UI password is configured in .env/env;
-            # skip unauthenticated dashboard POSTs cleanly and let disk/.env sync handle state.
-            return False, next_auto_disabled
-        client.login()
-        for acc, res in zip(accounts, results):
-            is_enabled_in_cfg = acc.get("enabled", True) is not False
-            if res.active:
-                if not is_enabled_in_cfg and res.account_id not in auto_disabled_ids:
-                    # Operator explicitly disabled this account; never re-enable it.
-                    continue
-                upd: dict[str, Any] = {
-                    "id": res.account_id,
-                    "vm_id": res.vm_id,
-                    "ws_url": res.ws_url,
-                }
-                if res.account_id in auto_disabled_ids:
-                    upd["enabled"] = True
-                    next_auto_disabled.discard(res.account_id)
-                if res.cookie:
-                    upd["cookie"] = res.cookie
-                if res.notary_token:
-                    upd["notary_token"] = res.notary_token
-                client.post_json("/api/v1/dashboard/muse/accounts/update", upd)
-            else:
-                if is_enabled_in_cfg or res.account_id in auto_disabled_ids:
-                    if is_enabled_in_cfg:
-                        client.post_json(
-                            "/api/v1/dashboard/muse/accounts/toggle",
-                            {"id": res.account_id, "enabled": False},
-                        )
-                    next_auto_disabled.add(res.account_id)
-        return True, next_auto_disabled
+        subprocess.run(shlex.split(on_switch_cmd), check=False, timeout=30)
+        time.sleep(1.5)
     except Exception as exc:
-        print(f"[warn] gateway API sync failed (falling back to disk config/.env sync): {exc}", file=sys.stderr)
-        return False, next_auto_disabled
+        print(f"[warn] on-switch-cmd failed: {exc}", file=sys.stderr)
 
 
-def _sync_gateway_config_disk(
+def _replenish_if_below_target(
+    *,
     cfg_path: Path,
     cfg_data: dict[str, Any],
     accounts: list[dict[str, Any]],
     results: list[AccountCheckResult],
+    muse_reg_dir: Path | None,
+    fallback_proxies: list[str],
+    state_dir: Path,
+    target_active: int,
+    max_add_per_run: int,
+) -> bool:
+    threshold = 1 if target_active <= 3 else max(1, target_active - 1)
+    if sum(1 for r in results if r.active) > threshold:
+        return False
+    replenished = replenish_old_1b_2b_studio_pool(
+        cfg_data=cfg_data,
+        accounts=accounts,
+        results=results,
+        muse_reg_dir=muse_reg_dir,
+        fallback_proxies=fallback_proxies,
+        state_dir=state_dir,
+        target_active=target_active,
+        max_add_per_run=max_add_per_run,
+        min_active=threshold,
+        verify_fn=verify_account_status,
+    )
+    if not replenished:
+        return False
+    cfg_data["museai_accounts"] = accounts
+    _write_text_atomic_0600(cfg_path, json.dumps(cfg_data, indent=2) + "\n")
+    return True
+
+
+def _persist_live_cycle_updates(
+    paths: _CyclePaths,
+    *,
+    resolved_gw_url: str,
+    env: dict[str, str],
+    cfg_data: dict[str, Any],
+    accounts: list[dict[str, Any]],
+    results: list[AccountCheckResult],
     auto_disabled_ids: set[str],
+    evicted_ids: list[str],
     primary: AccountCheckResult | None,
-) -> tuple[bool, set[str]]:
-    """Fallback disk sync when gateway HTTP auth credentials are unavailable in .env."""
-    next_auto_disabled = set(auto_disabled_ids)
-    changed = False
-    for acc, res in zip(accounts, results):
-        is_enabled_in_cfg = acc.get("enabled", True) is not False
-        if res.active:
-            if not is_enabled_in_cfg and res.account_id not in auto_disabled_ids:
-                continue
-            if res.account_id in auto_disabled_ids:
-                acc["enabled"] = True
-                next_auto_disabled.discard(res.account_id)
-                changed = True
-            for field, new_val in (
-                ("vm_id", res.vm_id),
-                ("ws_url", res.ws_url),
-                ("cookie", res.cookie),
-                ("notary_token", res.notary_token),
-            ):
-                if new_val and acc.get(field) != new_val:
-                    acc[field] = new_val
-                    changed = True
-        else:
-            if is_enabled_in_cfg:
-                acc["enabled"] = False
-                changed = True
-            if is_enabled_in_cfg or res.account_id in auto_disabled_ids:
-                next_auto_disabled.add(res.account_id)
-    if primary is not None:
-        src_acc = next((a for a in accounts if str(a.get("id")) == primary.account_id), {})
-        for top_key, val in (
-            ("museai_vm_id", primary.vm_id),
-            ("museai_ws_url", primary.ws_url or str(src_acc.get("ws_url") or "")),
-            ("museai_cookie", primary.cookie or str(src_acc.get("cookie") or "")),
-            ("museai_notary_token", primary.notary_token or str(src_acc.get("notary_token") or "")),
-        ):
-            if val and cfg_data.get(top_key) != val:
-                cfg_data[top_key] = val
-                changed = True
-    if changed:
-        _write_text_atomic_0600(cfg_path, json.dumps(cfg_data, indent=2) + "\n")
-    return changed, next_auto_disabled
+    switched: bool,
+    disk_changed: bool,
+    on_switch_cmd: str,
+    last_low_pool_alert_ts: float,
+) -> bool:
+    valid_ids = {str(a.get("id") or "").strip() for a in accounts if str(a.get("id") or "").strip()}
+    if disk_changed:
+        _clear_stale_gateway_db_muse_accounts(paths.gateway_db_path, valid_ids=valid_ids)
+
+    api_synced, next_auto_disabled = _sync_gateway_pool(
+        resolved_gw_url, env, accounts, results, auto_disabled_ids, evicted_ids=evicted_ids
+    )
+    if not api_synced:
+        d_chg, next_auto_disabled = _sync_gateway_config_disk(
+            paths.cfg_path, cfg_data, accounts, results, auto_disabled_ids, primary, force_write=disk_changed
+        )
+        disk_changed = disk_changed or d_chg
+        if disk_changed:
+            _clear_stale_gateway_db_muse_accounts(paths.gateway_db_path, valid_ids=valid_ids)
+
+    _update_primary_env(paths.env_path, accounts, primary)
+    _maybe_run_switch_cmd(on_switch_cmd, api_synced, switched or disk_changed)
+    _sync_standalone_muse_pool(env, accounts, evicted_ids=evicted_ids)
+    next_alert_ts = _run_prod_housekeeping(paths.gateway_dir, paths.state_dir, results, last_low_pool_alert_ts)
+    _write_cron_state_file(
+        paths.cron_state_path, primary, switched, evicted_ids, next_alert_ts, next_auto_disabled, results
+    )
+    return api_synced
 
 
 def run_cycle(
@@ -309,6 +432,8 @@ def run_cycle(
     muse_reg_dir: Path | None = None,
     on_switch_cmd: str = "",
     dry_run: bool = False,
+    target_active: int = 3,
+    max_add_per_run: int = 2,
 ) -> dict[str, Any]:
     env_path = gateway_dir / ".env"
     cfg_path = gateway_dir / "gateway_config.json"
@@ -316,104 +441,64 @@ def run_cycle(
 
     state_dir_rel = env.get("GW_STATE_DIR", ".gw_state")
     state_dir = Path(state_dir_rel) if Path(state_dir_rel).is_absolute() else (gateway_dir / state_dir_rel)
-    cron_state_path = state_dir / "muse_vm_cron_state.json"
-
+    paths = _CyclePaths(
+        gateway_dir=gateway_dir,
+        cfg_path=cfg_path,
+        env_path=env_path,
+        state_dir=state_dir,
+        gateway_db_path=state_dir / _GATEWAY_DB_NAME,
+        cron_state_path=state_dir / "muse_vm_cron_state.json",
+    )
     resolved_gw_url = _resolve_gateway_url(gateway_url, env)
-
     rpc_key = parse_env_file(rpc_env_file).get("MUSE_RPC_API_KEY", "") if rpc_env_file else ""
+
     if not cfg_path.exists():
         raise FileNotFoundError(f"Missing gateway_config.json at {cfg_path}")
     cfg_data = json.loads(cfg_path.read_text(encoding="utf-8"))
-    accounts = list(cfg_data.get("museai_accounts") or [])
-    fallback_proxies = load_us_proxies_from_db(state_dir / "gateway.db")
+    accounts = _parse_accounts_from_cfg(cfg_data)
+    _normalize_muse_proxy_tags(cfg_data, accounts)
+    fallback_proxies = load_us_proxies_from_db(paths.gateway_db_path)
+    prev_primary_id, auto_disabled_ids, last_low_pool_alert_ts = _load_cron_state(paths.cron_state_path)
 
-    prev_primary_id: str | None = None
-    auto_disabled_ids: set[str] = set()
-    if cron_state_path.exists():
-        try:
-            prev_state = json.loads(cron_state_path.read_text(encoding="utf-8"))
-            prev_primary_id = str(prev_state.get("primary_account_id") or "").strip() or None
-            auto_disabled_ids = {
-                str(item).strip()
-                for item in (prev_state.get("auto_disabled_ids") or [])
-                if str(item).strip()
-            }
-        except ValueError:
-            prev_primary_id = None
-            auto_disabled_ids = set()
+    evicted_ids: list[str] = []
+    if not dry_run and muse_reg_dir is not None:
+        accounts, evicted_ids, _ = evict_ineligible_studio_accounts(accounts, muse_reg_dir=muse_reg_dir)
+        if evicted_ids:
+            auto_disabled_ids.difference_update(evicted_ids)
+            cfg_data["museai_accounts"] = accounts
 
-    results = [
-        verify_account_status(
-            acc,
-            fallback_proxies=fallback_proxies,
-            rpc_url=rpc_url,
-            rpc_key=rpc_key,
-            muse_reg_dir=muse_reg_dir,
-        )
-        for acc in accounts
-    ]
-    selectable_results = [
-        res
-        for acc, res in zip(accounts, results)
-        if acc.get("enabled", True) is not False or res.account_id in auto_disabled_ids
-    ]
-    primary, switched = select_primary_active_account(selectable_results, prev_primary_id)
+    results = _verify_accounts_concurrently(accounts, fallback_proxies, rpc_url, rpc_key, muse_reg_dir)
+    primary, switched = _select_active_primary(accounts, results, auto_disabled_ids, prev_primary_id)
 
     api_synced = False
-    disk_changed = False
-    next_auto_disabled = set(auto_disabled_ids)
     if not dry_run:
-        api_synced, next_auto_disabled = _sync_gateway_pool(
-            resolved_gw_url, env, accounts, results, auto_disabled_ids
+        added_any = _replenish_if_below_target(
+            cfg_path=cfg_path,
+            cfg_data=cfg_data,
+            accounts=accounts,
+            results=results,
+            muse_reg_dir=muse_reg_dir,
+            fallback_proxies=fallback_proxies,
+            state_dir=state_dir,
+            target_active=target_active,
+            max_add_per_run=max_add_per_run,
         )
-        if not api_synced:
-            disk_changed, next_auto_disabled = _sync_gateway_config_disk(
-                cfg_path, cfg_data, accounts, results, auto_disabled_ids, primary
-            )
-        if primary is not None:
-            src_acc = next((a for a in accounts if str(a.get("id")) == primary.account_id), {})
-            env_updates = {
-                "GW_MUSEAI_VM_ID": primary.vm_id,
-                "GW_MUSEAI_WS_URL": primary.ws_url or str(src_acc.get("ws_url") or ""),
-            }
-            eff_cookie = primary.cookie or str(src_acc.get("cookie") or "")
-            if eff_cookie:
-                env_updates["GW_MUSEAI_COOKIE"] = eff_cookie
-            if primary.notary_token:
-                env_updates["GW_MUSEAI_NOTARY_TOKEN"] = primary.notary_token
-            update_env_file_atomic(env_path, env_updates)
-        if not api_synced and on_switch_cmd.strip() and (switched or disk_changed):
-            try:
-                subprocess.run(shlex.split(on_switch_cmd), check=False, timeout=30)
-            except Exception as exc:
-                print(f"[warn] on-switch-cmd failed: {exc}", file=sys.stderr)
-
-        state_dir.mkdir(parents=True, exist_ok=True)
-        cron_state_path.write_text(
-            json.dumps(
-                {
-                    "updated_at": datetime.now(timezone.utc).isoformat(),
-                    "primary_account_id": primary.account_id if primary else "",
-                    "primary_label": primary.label if primary else "",
-                    "gw_museai_vm_id": primary.vm_id if primary else "",
-                    "switched": switched,
-                    "auto_disabled_ids": sorted(next_auto_disabled),
-                    "accounts": [
-                        {
-                            "id": r.account_id,
-                            "label": r.label,
-                            "active": r.active,
-                            "vm_id": r.vm_id,
-                            "reason": r.reason,
-                            "reloaded_cookie": r.reloaded_cookie,
-                        }
-                        for r in results
-                    ],
-                },
-                indent=2,
-            )
-            + "\n",
-            encoding="utf-8",
+        if added_any:
+            primary, switched = _select_active_primary(accounts, results, auto_disabled_ids, prev_primary_id)
+        api_synced = _persist_live_cycle_updates(
+            paths,
+            resolved_gw_url=resolved_gw_url,
+            env=env,
+            cfg_data=cfg_data,
+            accounts=accounts,
+            results=results,
+            auto_disabled_ids=auto_disabled_ids,
+            evicted_ids=evicted_ids,
+            primary=primary,
+            switched=switched,
+            disk_changed=bool(evicted_ids) or added_any,
+            on_switch_cmd=on_switch_cmd,
+            last_low_pool_alert_ts=last_low_pool_alert_ts,
         )
 
     return {
@@ -421,6 +506,7 @@ def run_cycle(
         "dry_run": dry_run,
         "api_synced": api_synced,
         "switched": switched,
+        "evicted_ids": evicted_ids,
         "previous_primary_id": prev_primary_id,
         "primary_account_id": primary.account_id if primary else None,
         "primary_label": primary.label if primary else None,
@@ -445,7 +531,7 @@ def run_cycle(
 def main() -> int:
     default_gw_dir = Path(__file__).resolve().parent.parent
     parser = argparse.ArgumentParser(
-        description="Verify Muse AI accounts, retrieve GW_MUSEAI_VM_ID, and auto-switch on inactive accounts."
+        description="Verify Muse AI accounts, retrieve GW_MUSEAI_VM_ID, and maintain funded old 1B/2B Studio pool."
     )
     parser.add_argument("--gateway-dir", type=Path, default=default_gw_dir)
     parser.add_argument("--gateway-url", default="")
@@ -465,6 +551,18 @@ def main() -> int:
         default="",
         help="Optional command to reload gateway when API auth is unavailable and account status/primary switched.",
     )
+    parser.add_argument(
+        "--target-active",
+        type=int,
+        default=int(os.environ.get("MUSE_VM_TARGET_ACTIVE", "3") or "3"),
+        help="Desired minimum number of active Muse AI 1B/2B accounts to maintain in Studio pool (default: 3).",
+    )
+    parser.add_argument(
+        "--max-add-per-run",
+        type=int,
+        default=int(os.environ.get("MUSE_VM_MAX_ADD_PER_RUN", "2") or "2"),
+        help="Maximum new old 1B/2B accounts to pull from muse_state.db per cron run (default: 2).",
+    )
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
@@ -477,6 +575,8 @@ def main() -> int:
         muse_reg_dir=args.muse_reg_dir if args.muse_reg_dir.exists() else None,
         on_switch_cmd=args.on_switch_cmd,
         dry_run=args.dry_run,
+        target_active=max(1, int(args.target_active)),
+        max_add_per_run=max(1, int(args.max_add_per_run)),
     )
     if args.json:
         print(json.dumps(summary, indent=2))
