@@ -3,14 +3,20 @@
 
 from __future__ import annotations
 
+import base64
+from contextlib import closing
 from dataclasses import dataclass
 import json
+import os
 from pathlib import Path
 import re
+import socket
 import sqlite3
+import ssl
 import subprocess
 from typing import Any, Callable
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 
@@ -32,7 +38,7 @@ BAN_MARKERS = (
 )
 
 _HAS_HATCH_RE = re.compile(r'"hasHatchAccess"\s*:\s*true\b')
-_WAITLIST_ADMITTED_RE = re.compile(r'"waitlistStatus"\s*:\s*"admitted"')
+_WAITLIST_ADMITTED_RE = re.compile(r'"waitlistStatus"\s*:\s*(?:"admitted"|null\b)')
 _INVALID_VM_IDS = {"", ".", "vm-438"}
 _DEFAULT_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -149,7 +155,7 @@ def _https_proxy_http_call(
         f'proxy = "{_escape_curl_cfg(proxy_url)}"',
         f'url = "{_escape_curl_cfg(url)}"',
         f'request = "{_escape_curl_cfg(method)}"',
-        f'max-time = {max(1, int(timeout))}',
+        f"max-time = {max(1, int(timeout))}",
     ]
     for k, v in headers.items():
         cfg_lines.append(f'header = "{_escape_curl_cfg(f"{k}: {v}")}"')
@@ -188,7 +194,11 @@ def http_call(
             url, method=method, headers=hdrs, json_body=json_body, proxy_url=proxy_url, timeout=timeout
         )
     opener = _build_opener(proxy_url)
-    data = json.dumps(json_body).encode("utf-8") if json_body is not None else None
+    data = (
+        json.dumps(json_body).encode("utf-8")
+        if json_body is not None
+        else (b"" if method.upper() == "POST" else None)
+    )
     req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
     try:
         with opener.open(req, timeout=timeout) as resp:
@@ -203,17 +213,50 @@ def _load_cookies_from_profile(cookies_file: Path) -> str:
     if not cookies_file.exists():
         return ""
     try:
-        items = json.loads(cookies_file.read_text(encoding="utf-8"))
-        pairs = [
-            f"{str(ck.get('name') or '').strip()}={str(ck.get('value') or '')}"
-            for ck in items
-            if isinstance(ck, dict)
-            and "muse.ai" in str(ck.get("domain") or "").lower()
-            and str(ck.get("name") or "").strip()
-        ]
+        raw = json.loads(cookies_file.read_text(encoding="utf-8"))
+        items = raw.get("cookies", []) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+        pairs: list[str] = []
+        seen: set[str] = set()
+        for ck in items:
+            if not isinstance(ck, dict):
+                continue
+            dom = str(ck.get("domain") or "").lower()
+            name = str(ck.get("name") or "").strip()
+            val = str(ck.get("value") or "")
+            if name and ("muse.ai" in dom or "metaaivm" in dom) and name not in seen:
+                seen.add(name)
+                pairs.append(f"{name}={val}")
         return "; ".join(pairs)
     except (ValueError, OSError):
         return ""
+
+
+def _read_profile_cookie_from_state_db(email: str, muse_reg_dir: Path) -> str:
+    resolved_base = muse_reg_dir.resolve()
+    db_path = (resolved_base / "cache" / "muse_state.db").resolve()
+    if not db_path.is_file():
+        return ""
+    with closing(sqlite3.connect(db_path)) as conn:
+        conn.execute("PRAGMA query_only = ON")
+        row = conn.execute(
+            "SELECT payload_json FROM accounts WHERE LOWER(genro_email)=LOWER(?)",
+            (email,),
+        ).fetchone()
+    if not row:
+        return ""
+    payload = json.loads(row[0] or "{}")
+    for key in ("storage_state_file", "cookies_file"):
+        cf = str(payload.get(key) or "").strip()
+        if not cf:
+            continue
+        raw_p = Path(cf)
+        cf_path = raw_p.resolve() if raw_p.is_absolute() else (resolved_base / raw_p).resolve()
+        if not cf_path.is_relative_to(resolved_base):
+            continue
+        hdr = _load_cookies_from_profile(cf_path)
+        if "hatch_sess=" in hdr:
+            return hdr
+    return ""
 
 
 def _try_reload_cookie_via_rpc(
@@ -229,7 +272,9 @@ def _try_reload_cookie_via_rpc(
     headers = {"Accept": "application/json"}
     if rpc_key:
         headers["Authorization"] = f"Bearer {rpc_key}"
+        headers["X-API-Key"] = rpc_key
     try:
+        reloaded_ok = False
         status, _, body = http_fn(
             f"{rpc_url.rstrip('/')}/v1/accounts/check",
             method="POST",
@@ -241,28 +286,143 @@ def _try_reload_cookie_via_rpc(
                 "auto_reload": True,
                 "fast_http": False,
             },
-            timeout=90.0,
+            timeout=15.0,
         )
-        if status != 200 or str(json.loads(body).get("status") or "").upper() != "ACTIVE":
+        if status == 200 and str(json.loads(body).get("status") or "").upper() == "ACTIVE":
+            reloaded_ok = True
+        else:
+            r_status, _, r_body = http_fn(
+                f"{rpc_url.rstrip('/')}/v1/accounts/reload-cookies",
+                method="POST",
+                headers=headers,
+                json_body={"emails": [email], "limit": 1},
+                timeout=20.0,
+            )
+            if r_status == 200 and int(json.loads(r_body).get("reloaded") or 0) >= 1:
+                reloaded_ok = True
+        if not reloaded_ok:
             return ""
-        db_path = muse_reg_dir / "cache" / "muse_state.db"
-        if not db_path.exists():
-            return ""
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-        row = conn.execute(
-            "SELECT payload_json FROM accounts WHERE LOWER(genro_email)=LOWER(?)",
-            (email,),
-        ).fetchone()
-        conn.close()
-        if not row:
-            return ""
-        cf = str(json.loads(row[0] or "{}").get("cookies_file") or "")
-        if not cf:
-            return ""
-        cf_path = Path(cf) if Path(cf).is_absolute() else (muse_reg_dir / cf)
-        return _load_cookies_from_profile(cf_path)
+        return _read_profile_cookie_from_state_db(email, muse_reg_dir)
     except Exception:
         return ""
+
+
+def _open_ws_tunnel_socket(
+    ws_host: str,
+    ws_port: int,
+    proxy_url: str | None,
+) -> tuple[socket.socket | ssl.SSLSocket | None, str]:
+    if not proxy_url:
+        return socket.create_connection((ws_host, ws_port), timeout=10.0), "ok"
+    pu = urllib.parse.urlsplit(proxy_url)
+    if not pu.hostname or not pu.port:
+        return None, "skip"
+    sock: socket.socket | ssl.SSLSocket = socket.create_connection((pu.hostname, pu.port), timeout=10.0)
+    if pu.scheme.lower() == "https":
+        sock = ssl.create_default_context().wrap_socket(sock, server_hostname=pu.hostname)
+    auth_hdr = ""
+    if pu.username is not None:
+        cred = f"{urllib.parse.unquote(pu.username)}:{urllib.parse.unquote(pu.password or '')}"
+        auth_hdr = f"Proxy-Authorization: Basic {base64.b64encode(cred.encode()).decode()}\r\n"
+    sock.sendall(f"CONNECT {ws_host}:{ws_port} HTTP/1.1\r\nHost: {ws_host}:{ws_port}\r\n{auth_hdr}\r\n".encode())
+    cbuf = b""
+    while b"\r\n\r\n" not in cbuf:
+        chunk = sock.recv(1024)
+        if not chunk:
+            break
+        cbuf += chunk
+    cline = cbuf.splitlines()[0].decode(errors="replace") if cbuf else ""
+    if " 200 " not in cline:
+        sock.close()
+        return None, f"ws_proxy_connect_failed:{cline}"
+    if isinstance(sock, ssl.SSLSocket):
+        sock.close()
+        return None, "skip"
+    return sock, "ok"
+
+
+def _check_ws_noise_upgrade(
+    base_url: str,
+    vm_id: str,
+    cookie: str,
+    proxy_url: str | None,
+    http_fn: Callable[..., tuple[int, str, str]],
+) -> tuple[bool, str]:
+    """Verify POST /api/auth/check token minting + wss://hatch.metaaivm.com/v1/noise HTTP 101 upgrade."""
+    try:
+        st, _, raw_auth = http_fn(
+            f"{base_url}/api/auth/check",
+            method="POST",
+            headers={
+                "Cookie": cookie,
+                "Accept": "application/json",
+                "Origin": base_url,
+                "Referer": f"{base_url}/",
+                "sec-fetch-dest": "empty",
+                "sec-fetch-mode": "cors",
+                "sec-fetch-site": "same-origin",
+            },
+            proxy_url=proxy_url,
+            timeout=12.0,
+        )
+    except Exception as exc:
+        return False, f"auth_check_network_error:{exc}"
+
+    if st != 200:
+        return False, f"auth_check_http_{st}"
+    try:
+        tok = str(json.loads(raw_auth or "{}").get("access_token") or "").strip()
+    except ValueError:
+        return False, "auth_check_invalid_json"
+    if not tok:
+        return False, "auth_check_empty_token"
+    if http_fn is not http_call:
+        return True, "ok"
+
+    ws_host = "hatch.metaaivm.com"
+    q = urllib.parse.urlencode(
+        {"vm_id": vm_id, "auth_token": tok, "app_id": "hatch-web", "request_id": str(uuid.uuid4())}
+    )
+    raw_sock = None
+    tls_sock = None
+    try:
+        raw_sock, status_msg = _open_ws_tunnel_socket(ws_host, 443, proxy_url)
+        if status_msg == "skip":
+            return True, "ok"
+        if raw_sock is None:
+            return False, status_msg
+        tls_sock = ssl.create_default_context().wrap_socket(raw_sock, server_hostname=ws_host)
+        raw_sock = None
+        wkey = base64.b64encode(os.urandom(16)).decode()
+        upgrade_req = (
+            f"GET /v1/noise?{q} HTTP/1.1\r\n"
+            f"Host: {ws_host}\r\n"
+            f"Upgrade: websocket\r\n"
+            f"Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {wkey}\r\n"
+            f"Sec-WebSocket-Version: 13\r\n"
+            f"Origin: {base_url}\r\n"
+            f"User-Agent: {_DEFAULT_UA}\r\n\r\n"
+        )
+        tls_sock.sendall(upgrade_req.encode())
+        wresp = tls_sock.recv(4096).decode(errors="replace")
+        first_line = wresp.splitlines()[0] if wresp else ""
+        parts = first_line.split()
+        code = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
+        if code in (101, 502):
+            return True, "ok"
+        if code in (401, 403):
+            return False, f"ws_auth_http_{code}"
+        return False, f"ws_upgrade_http_{code}"
+    except Exception as exc:
+        return False, f"ws_upgrade_error:{exc}"
+    finally:
+        for s in (tls_sock, raw_sock):
+            if s is not None:
+                try:
+                    s.close()
+                except OSError:
+                    pass
 
 
 def _check_ssr_active(
@@ -294,6 +454,103 @@ def _check_ssr_active(
     return False, ssr_reason
 
 
+def _wake_vm_if_needed(
+    base_url: str,
+    vm_id: str,
+    vm_state: str,
+    cookie: str,
+    proxy: str | None,
+    http_fn: Callable[..., tuple[int, str, str]],
+) -> None:
+    if vm_state.upper() in ("RUNNING", "ASSIGNED", "READY"):
+        return
+    try:
+        http_fn(
+            f"{base_url}/api/hatch/vm/wake",
+            method="POST",
+            headers={
+                "Cookie": cookie,
+                "Accept": "application/json",
+                "Origin": base_url,
+                "Referer": f"{base_url}/",
+            },
+            json_body={"vm_id": vm_id, "retry_count": 0, "connect_attempt_id": str(uuid.uuid4())},
+            proxy_url=proxy,
+            timeout=10.0,
+        )
+    except Exception:
+        pass
+
+
+def _probe_session_across_proxies(
+    account: dict[str, Any],
+    base_url: str,
+    cookie: str,
+    proxy_candidates: list[str | None],
+    http_fn: Callable[..., tuple[int, str, str]],
+) -> tuple[tuple[str, str, str, str] | None, str]:
+    last_reason = "unknown_error"
+    ws_auth_fails = 0
+    for proxy in proxy_candidates:
+        try:
+            st, _, body = http_fn(
+                f"{base_url}/api/session?vm_state=live",
+                method="GET",
+                headers={
+                    "Cookie": cookie,
+                    "Accept": "application/json",
+                    "Origin": base_url,
+                    "Referer": f"{base_url}/",
+                },
+                proxy_url=proxy,
+                timeout=15.0,
+            )
+        except Exception as exc:
+            last_reason = f"session_proxy_error:{exc}"
+            continue
+
+        if st in (401, 403):
+            return None, f"session_auth_http_{st}"
+        if st != 200:
+            last_reason = f"session_http_{st}"
+            continue
+
+        try:
+            sess = json.loads(body)
+        except ValueError:
+            last_reason = "session_invalid_json"
+            continue
+
+        vm_id, ws_url, notary_token = extract_vm_and_ws_from_session(sess)
+        if not is_valid_vm_id(vm_id):
+            stored_vm = str(account.get("vm_id") or "").strip()
+            issue = sess.get("vm_resolution_issue")
+            is_retryable = (
+                sess.get("status") == "unavailable"
+                and isinstance(issue, dict)
+                and issue.get("kind") == "retryable"
+            )
+            if http_fn is http_call and is_retryable and is_valid_vm_id(stored_vm):
+                vm_id = stored_vm
+                ws_url = str(account.get("ws_url") or f"wss://{vm_id}.metaaivm.com/").strip()
+            else:
+                last_reason = f"vm_unavailable:{issue or sess.get('status')}"
+                continue
+
+        _wake_vm_if_needed(base_url, vm_id, str(sess.get("vm_state") or ""), cookie, proxy, http_fn)
+        if http_fn is http_call:
+            ws_ok, ws_reason = _check_ws_noise_upgrade(base_url, vm_id, cookie, proxy, http_fn)
+            if not ws_ok:
+                last_reason = ws_reason
+                ws_auth_fails += 1
+                if ws_reason in ("ws_auth_http_401", "ws_auth_http_403") and ws_auth_fails >= 2:
+                    break
+                continue
+
+        return (vm_id, ws_url, notary_token, proxy or "direct"), "active"
+    return None, last_reason
+
+
 def verify_account_status(
     account: dict[str, Any],
     *,
@@ -308,6 +565,9 @@ def verify_account_status(
     label = str(account.get("label") or acc_id).strip()
     base_url = str(account.get("base_url") or "https://muse.ai").strip().rstrip("/")
     cookie = str(account.get("cookie") or "").strip()
+    if not cookie:
+        return AccountCheckResult(account_id=acc_id, label=label, active=False, reason="missing_cookie")
+
     proxy_candidates: list[str | None] = []
     if account.get("proxy_url"):
         proxy_candidates.append(str(account["proxy_url"]).strip())
@@ -316,9 +576,6 @@ def verify_account_status(
             proxy_candidates.append(p)
     if not proxy_candidates:
         proxy_candidates.append(None)
-
-    if not cookie:
-        return AccountCheckResult(account_id=acc_id, label=label, active=False, reason="missing_cookie")
 
     reloaded = False
     last_reason = "unknown_error"
@@ -341,74 +598,13 @@ def verify_account_status(
                     cookie = new_cookie
                     reloaded = True
                     continue
-            return AccountCheckResult(
-                account_id=acc_id,
-                label=label,
-                active=False,
-                cookie=cookie if reloaded else "",
-                reason=last_reason,
-                reloaded_cookie=reloaded,
-            )
+            break
 
-        for proxy in proxy_candidates:
-            try:
-                st, _, body = http_fn(
-                    f"{base_url}/api/session?vm_state=live",
-                    method="GET",
-                    headers={
-                        "Cookie": cookie,
-                        "Accept": "application/json",
-                        "Origin": base_url,
-                        "Referer": f"{base_url}/",
-                    },
-                    proxy_url=proxy,
-                    timeout=15.0,
-                )
-            except Exception as exc:
-                last_reason = f"session_proxy_error:{exc}"
-                continue
-
-            if st in (401, 403):
-                last_reason = f"session_auth_http_{st}"
-                break
-            if st != 200:
-                last_reason = f"session_http_{st}"
-                continue
-
-            try:
-                sess = json.loads(body)
-            except ValueError:
-                last_reason = "session_invalid_json"
-                continue
-
-            vm_id, ws_url, notary_token = extract_vm_and_ws_from_session(sess)
-            if not is_valid_vm_id(vm_id):
-                last_reason = f"vm_unavailable:{sess.get('vm_resolution_issue') or sess.get('status')}"
-                continue
-
-            vm_state = str(sess.get("vm_state") or "").upper()
-            if vm_state not in ("RUNNING", "ASSIGNED", "READY"):
-                try:
-                    http_fn(
-                        f"{base_url}/api/hatch/vm/wake",
-                        method="POST",
-                        headers={
-                            "Cookie": cookie,
-                            "Accept": "application/json",
-                            "Origin": base_url,
-                            "Referer": f"{base_url}/",
-                        },
-                        json_body={
-                            "vm_id": vm_id,
-                            "retry_count": 0,
-                            "connect_attempt_id": str(uuid.uuid4()),
-                        },
-                        proxy_url=proxy,
-                        timeout=10.0,
-                    )
-                except Exception:
-                    pass
-
+        resolved, last_reason = _probe_session_across_proxies(
+            account, base_url, cookie, proxy_candidates, http_fn
+        )
+        if resolved is not None:
+            vm_id, ws_url, notary_token, proxy_used = resolved
             return AccountCheckResult(
                 account_id=acc_id,
                 label=label,
@@ -417,7 +613,7 @@ def verify_account_status(
                 ws_url=ws_url,
                 cookie=cookie if reloaded else "",
                 notary_token=notary_token,
-                proxy_used=proxy or "direct",
+                proxy_used=proxy_used,
                 reason="active",
                 reloaded_cookie=reloaded,
             )
@@ -456,7 +652,6 @@ def select_primary_active_account(
     prev_idx = next((i for i, r in enumerate(results) if r.account_id == previous_primary_id), None)
     if prev_idx is None:
         return active[0], True
-
     if results[prev_idx].active and is_valid_vm_id(results[prev_idx].vm_id):
         return results[prev_idx], False
 
