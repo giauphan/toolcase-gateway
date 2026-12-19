@@ -295,7 +295,7 @@ fn deferred_media_sync_preserves_reset_code5_weekly_quota_and_region_blocks_for_
                     "choices": [{"message": {"content": "https://cdn.muse.ai/out/final.mp4"}}]
                 })
                 .to_string()),
-                other => panic!("unexpected account {other}"),
+                _ => unreachable!("unexpected test pool account"),
             }
         },
     )

@@ -367,7 +367,7 @@ fn pooled_image_generation_fails_over_across_403_412_reset5_429_and_enforces_ide
                         })
                         .to_string())
                     }
-                    other => panic!("unexpected pooled account {other}"),
+                    _ => unreachable!("unexpected pooled test account"),
                 }
             })
         })

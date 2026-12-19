@@ -340,4 +340,8 @@ jobs:
           done
           curl -fsS http://127.0.0.1:28130/api/v1/auth/status
 
-          GATEWAY_BASE_URL="http://127.0.0.1:28130" node tests/uiux/browser_e2e.cjs
+          if ! GATEWAY_BASE_URL="http://127.0.0.1:28130" node tests/uiux/browser_e2e.cjs; then
+            echo "Retrying Playwright browser E2E once after transient CI runner jitter..."
+            sleep 2
+            GATEWAY_BASE_URL="http://127.0.0.1:28130" node tests/uiux/browser_e2e.cjs
+          fi

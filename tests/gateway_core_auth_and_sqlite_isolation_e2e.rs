@@ -132,8 +132,7 @@ fn account_pool_releases_all_active_leases_after_exhausted_failover_chain() {
     for summary in pool.summaries() {
         assert_eq!(
             summary.in_flight, 0,
-            "Account {} leaked an in-flight lease after failed dispatch",
-            summary.id
+            "leaked an in-flight lease after failed dispatch"
         );
     }
 }
