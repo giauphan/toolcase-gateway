@@ -35,6 +35,7 @@ fn noise_xx_round_trip_enters_transport_mode() {
     let responder_key = Builder::new(params.clone()).generate_keypair().unwrap();
     let mut responder = Builder::new(params)
         .local_private_key(&responder_key.private)
+        .unwrap()
         .build_responder()
         .unwrap();
     let mut initiator = MuseNoiseSession::new_initiator(NOISE_PATTERN_XX, None).unwrap();
@@ -94,6 +95,7 @@ fn noise_ik_requires_responder_key_and_round_trips() {
     let responder_key = Builder::new(params.clone()).generate_keypair().unwrap();
     let mut responder = Builder::new(params)
         .local_private_key(&responder_key.private)
+        .unwrap()
         .build_responder()
         .unwrap();
     let mut initiator =

@@ -72,10 +72,10 @@ impl MuseNoiseSession {
         let params: NoiseParams = pattern.parse()?;
         let mut builder = Builder::new(params);
         let keypair = builder.generate_keypair()?;
-        builder = builder.local_private_key(&keypair.private);
+        builder = builder.local_private_key(&keypair.private)?;
 
         if let Some(r_key) = remote_static_key {
-            builder = builder.remote_public_key(r_key);
+            builder = builder.remote_public_key(r_key)?;
         }
 
         let handshake = builder.build_initiator()?;

@@ -130,6 +130,14 @@ class MuseGatewaySyncAndInvariantsTests(unittest.TestCase):
         self.assertEqual(mgs._resolve_local_gateway_port({"GW_LISTEN_PORT": "99999"}), 28130)
         self.assertEqual(mgs._resolve_local_gateway_port({"GW_LISTEN_PORT": "bad"}), 28130)
 
+    def test_is_test_only_rust_file_classification(self) -> None:
+        base = Path("/repo/src")
+        self.assertFalse(vmi.is_test_only_rust_file(base / "config" / "store.rs", base))
+        self.assertFalse(vmi.is_test_only_rust_file(base / "storage" / "mod.rs", base))
+        self.assertTrue(vmi.is_test_only_rust_file(base / "storage" / "sqlite_tests.rs", base))
+        self.assertTrue(vmi.is_test_only_rust_file(base / "foo" / "tests.rs", base))
+        self.assertTrue(vmi.is_test_only_rust_file(base / "tests" / "helper.rs", base))
+
     def test_verify_museai_invariants_cli_and_panic_stripper(self) -> None:
         sample = """
         pub fn safe_fn(x: Option<i32>) -> i32 {
@@ -157,7 +165,7 @@ class MuseGatewaySyncAndInvariantsTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
-        self.assertIn("[OK] verify_museai_invariants", proc.stdout)
+        self.assertIn("[OK] verify_museai_invariants [toolcase-gateway (full src/)]", proc.stdout)
 
 
 if __name__ == "__main__":

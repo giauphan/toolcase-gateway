@@ -102,13 +102,18 @@ impl ConfigStore {
                         "warning: failed to open sqlite storage at {:?}: {e}; using memory fallback",
                         state_dir
                     );
-                    Arc::new(
-                        crate::storage::SqliteStorage::open(
-                            crate::storage::DatabaseEngine::Sqlite(PathBuf::from(":memory:")),
-                            &state_dir,
-                        )
-                        .expect("in-memory sqlite storage must initialize"),
-                    )
+                    match crate::storage::SqliteStorage::open(
+                        crate::storage::DatabaseEngine::Sqlite(PathBuf::from(":memory:")),
+                        &state_dir,
+                    ) {
+                        Ok(mem) => Arc::new(mem),
+                        Err(mem_err) => {
+                            eprintln!(
+                                "warning: in-memory sqlite initialization failed ({mem_err}); using pure-Rust InMemoryFallbackStorage"
+                            );
+                            Arc::new(crate::storage::InMemoryFallbackStorage::default())
+                        }
+                    }
                 }
             };
 

@@ -1,7 +1,9 @@
 //! Clean Architecture Storage Repository Port & Pluggable Database Abstraction.
 
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::RwLock;
 
 pub mod crypto;
 mod db_migration;
@@ -279,6 +281,190 @@ pub trait StorageRepository: Send + Sync {
     /// Returns the filesystem path of the SQLite `gateway.db` if backed by an on-disk SQLite file.
     fn sqlite_db_path(&self) -> Option<PathBuf> {
         None
+    }
+}
+
+#[derive(Default)]
+struct InMemoryState {
+    settings: HashMap<String, String>,
+    accounts: Vec<StoredAccount>,
+    modules: Vec<StoredModule>,
+    uninstalled_modules: HashSet<String>,
+}
+
+/// Pure-Rust zero-panic in-memory fallback implementing [`StorageRepository`]
+/// if both on-disk and `:memory:` SQLite initialization fail under extreme OS/FD exhaustion.
+#[derive(Default)]
+pub struct InMemoryFallbackStorage {
+    state: RwLock<InMemoryState>,
+}
+
+impl InMemoryFallbackStorage {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl StorageRepository for InMemoryFallbackStorage {
+    fn get_setting(&self, key: &str) -> Result<Option<String>, StorageError> {
+        let guard = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(guard.settings.get(key).cloned())
+    }
+
+    fn set_setting(&self, key: &str, value: &str) -> Result<(), StorageError> {
+        let mut guard = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.settings.insert(key.to_string(), value.to_string());
+        Ok(())
+    }
+
+    fn set_settings_atomic(&self, entries: &[(&str, &str)]) -> Result<(), StorageError> {
+        let mut guard = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (key, val) in entries {
+            guard
+                .settings
+                .insert((*key).to_string(), (*val).to_string());
+        }
+        Ok(())
+    }
+
+    fn get_accounts(&self) -> Result<Vec<StoredAccount>, StorageError> {
+        let guard = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(guard.accounts.clone())
+    }
+
+    fn save_accounts(&self, accounts: &[StoredAccount]) -> Result<(), StorageError> {
+        let mut guard = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.accounts = accounts.to_vec();
+        Ok(())
+    }
+
+    fn save_accounts_for_provider(
+        &self,
+        provider: &str,
+        accounts: &[StoredAccount],
+    ) -> Result<(), StorageError> {
+        let mut guard = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.accounts.retain(|acc| acc.provider != provider);
+        guard.accounts.extend(accounts.iter().cloned());
+        Ok(())
+    }
+
+    fn get_stored_modules(&self) -> Result<Vec<StoredModule>, StorageError> {
+        let guard = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(guard.modules.clone())
+    }
+
+    fn save_module(
+        &self,
+        manifest: &crate::gateway::modules::PersonalManifest,
+    ) -> Result<(), StorageError> {
+        let mut guard = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.uninstalled_modules.remove(&manifest.id);
+        if let Some(existing) = guard
+            .modules
+            .iter_mut()
+            .find(|m| m.manifest.id == manifest.id)
+        {
+            existing.manifest = manifest.clone();
+        } else {
+            guard.modules.push(StoredModule {
+                manifest: manifest.clone(),
+                enabled: true,
+            });
+        }
+        Ok(())
+    }
+
+    fn save_module_with_status(
+        &self,
+        manifest: &crate::gateway::modules::PersonalManifest,
+        enabled: bool,
+    ) -> Result<(), StorageError> {
+        let mut guard = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.uninstalled_modules.remove(&manifest.id);
+        if let Some(existing) = guard
+            .modules
+            .iter_mut()
+            .find(|m| m.manifest.id == manifest.id)
+        {
+            existing.manifest = manifest.clone();
+            existing.enabled = enabled;
+        } else {
+            guard.modules.push(StoredModule {
+                manifest: manifest.clone(),
+                enabled,
+            });
+        }
+        Ok(())
+    }
+
+    fn set_module_enabled(&self, id: &str, enabled: bool) -> Result<(), StorageError> {
+        let mut guard = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = guard.modules.iter_mut().find(|m| m.manifest.id == id) {
+            existing.enabled = enabled;
+            Ok(())
+        } else {
+            Err(StorageError::NotFound(id.to_string()))
+        }
+    }
+
+    fn remove_module(&self, id: &str) -> Result<(), StorageError> {
+        let mut guard = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.modules.retain(|m| m.manifest.id != id);
+        guard.uninstalled_modules.insert(id.to_string());
+        Ok(())
+    }
+
+    fn get_uninstalled_modules(&self) -> Result<Vec<String>, StorageError> {
+        let guard = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut out: Vec<String> = guard.uninstalled_modules.iter().cloned().collect();
+        out.sort();
+        Ok(out)
+    }
+
+    fn clear_module_uninstalled(&self, id: &str) -> Result<(), StorageError> {
+        let mut guard = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.uninstalled_modules.remove(id);
+        Ok(())
     }
 }
 

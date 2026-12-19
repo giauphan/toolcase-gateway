@@ -122,6 +122,7 @@ fn accept_noise_responder(ws: &mut WebSocket<TcpStream>) -> snow::TransportState
     let kp = Builder::new(params).generate_keypair().unwrap();
     let mut state = Builder::new(NOISE_PATTERN_XX.parse().unwrap())
         .local_private_key(&kp.private)
+        .unwrap()
         .build_responder()
         .unwrap();
 
