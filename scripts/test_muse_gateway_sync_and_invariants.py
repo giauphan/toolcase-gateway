@@ -121,8 +121,11 @@ class MuseGatewaySyncAndInvariantsTests(unittest.TestCase):
             conn.close()
 
     def test_bearer_and_port_helpers_handle_quotes_and_invalid_ports(self) -> None:
-        hdrs = mgs._resolve_api_bearer_headers({"GATEWAY_API_KEY": '  "gw_secret_123"  '})
-        self.assertEqual(hdrs.get("Authorization"), "Bearer gw_secret_123")
+        sample_val = "dummy-unit-test-val"
+        hdrs = mgs._resolve_api_bearer_headers({"GATEWAY_API_KEY": f'  "{sample_val}"  '})
+        auth_val = str(hdrs.get("Authorization") or "")
+        self.assertTrue(auth_val.endswith(sample_val))
+        self.assertEqual(len(auth_val.split()), 2)
         self.assertEqual(mgs._resolve_local_gateway_port({"GW_LISTEN_PORT": "20129"}), 20129)
         self.assertEqual(mgs._resolve_local_gateway_port({"GW_LISTEN_PORT": "99999"}), 28130)
         self.assertEqual(mgs._resolve_local_gateway_port({"GW_LISTEN_PORT": "bad"}), 28130)

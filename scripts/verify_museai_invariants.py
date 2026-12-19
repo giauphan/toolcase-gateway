@@ -10,6 +10,8 @@ from typing import NoReturn
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 HARD_LOC_LIMIT = 800
+NO_REDIRECT_FN = "ureq_agent_no_redirect_with_timeout("
+TAKE_PLUS_ONE = ".take(max_bytes.saturating_add(1))"
 
 FORBIDDEN_PROD_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (".unwrap()", re.compile(r"\.unwrap\s*\(")),
@@ -17,6 +19,52 @@ FORBIDDEN_PROD_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("panic!()", re.compile(r"\bpanic!\s*\(")),
     ("todo!()", re.compile(r"\btodo!\s*\(")),
     ("unimplemented!()", re.compile(r"\bunimplemented!\s*\(")),
+)
+
+# (relative_path, required_substrings, forbidden_substrings, error_message)
+SECURITY_CONTRACT_RULES: tuple[tuple[str, tuple[str, ...], tuple[str, ...], str], ...] = (
+    (
+        "webhook.rs",
+        ("max_redirects: 0", "http_status_as_error: false"),
+        (),
+        "webhook.rs must enforce max_redirects: 0 and http_status_as_error: false",
+    ),
+    (
+        "transport.rs",
+        (f"pub fn {NO_REDIRECT_FN}", "max_redirects: 0", "pub const DEFAULT_MUSE_WS_HEARTBEAT_SECS: u64 = 10;"),
+        (),
+        "transport.rs must expose ureq_agent_no_redirect_with_timeout (max_redirects: 0) and 10s WS heartbeat",
+    ),
+    (
+        "image/service.rs",
+        (NO_REDIRECT_FN, TAKE_PLUS_ONE, "> max_bytes"),
+        (),
+        "image/service.rs must enforce max_redirects=0 and .take(max_bytes + 1) truncation guard",
+    ),
+    (
+        "video/multi_scene.rs",
+        ("pub fn has_valid_mp4_ftyp_magic(", NO_REDIRECT_FN, TAKE_PLUS_ONE),
+        (),
+        "video/multi_scene.rs must validate ISO-BMFF ftyp MP4 magic bytes, max_redirects=0, and .take(max_bytes + 1)",
+    ),
+    (
+        "video/media.rs",
+        (NO_REDIRECT_FN, "saturating_add(1)"),
+        (),
+        "video/media.rs must enforce max_redirects=0 and +1 overflow check on attachment downloads",
+    ),
+    (
+        "chat/media_sync.rs",
+        ("pub fn process_deferred_media_frame(", "classify_chat_stream_reset(code, &reason)"),
+        (),
+        "chat/media_sync.rs must preserve ServiceFrameKind::Reset via classify_chat_stream_reset",
+    ),
+    (
+        "video/multipart.rs",
+        ('fields.remove("job_id")', 'fields.remove("id")'),
+        ('fields.remove("job_id").or_else(|| fields.remove("id"))',),
+        "video/multipart.rs must preserve distinct 'job_id' and 'id' fields",
+    ),
 )
 
 
@@ -64,41 +112,12 @@ def verify_zero_prod_panics(scan_roots: list[pathlib.Path]) -> int:
 
 
 def verify_security_and_failover_contracts(muse_root: pathlib.Path) -> None:
-    webhook_rs = (muse_root / "webhook.rs").read_text(encoding="utf-8")
-    if webhook_rs.count("max_redirects: 0") < 1 or "http_status_as_error: false" not in webhook_rs:
-        fail("webhook.rs must enforce max_redirects: 0 and http_status_as_error: false")
-
-    transport_rs = (muse_root / "transport.rs").read_text(encoding="utf-8")
-    if "pub fn ureq_agent_no_redirect_with_timeout(" not in transport_rs or "max_redirects: 0" not in transport_rs:
-        fail("transport.rs must expose ureq_agent_no_redirect_with_timeout with max_redirects: 0")
-    if "pub const DEFAULT_MUSE_WS_HEARTBEAT_SECS: u64 = 10;" not in transport_rs:
-        fail("transport.rs must preserve 10s WebSocket heartbeat")
-
-    img_service = (muse_root / "image" / "service.rs").read_text(encoding="utf-8")
-    if "ureq_agent_no_redirect_with_timeout(" not in img_service:
-        fail("image/service.rs must use ureq_agent_no_redirect_with_timeout (max_redirects=0)")
-    if ".take(max_bytes.saturating_add(1))" not in img_service or "> max_bytes" not in img_service:
-        fail("image/service.rs must enforce .take(max_bytes + 1) truncation guard")
-
-    multi_scene = (muse_root / "video" / "multi_scene.rs").read_text(encoding="utf-8")
-    if "pub fn has_valid_mp4_ftyp_magic(" not in multi_scene:
-        fail("video/multi_scene.rs must validate ISO-BMFF ftyp MP4 magic bytes")
-    if "ureq_agent_no_redirect_with_timeout(" not in multi_scene or ".take(max_bytes.saturating_add(1))" not in multi_scene:
-        fail("video/multi_scene.rs must enforce max_redirects=0 and .take(max_bytes + 1) truncation guard")
-
-    video_media = (muse_root / "video" / "media.rs").read_text(encoding="utf-8")
-    if "ureq_agent_no_redirect_with_timeout(" not in video_media or "saturating_add(1)" not in video_media:
-        fail("video/media.rs must enforce max_redirects=0 and +1 overflow check on attachment downloads")
-
-    media_sync = (muse_root / "chat" / "media_sync.rs").read_text(encoding="utf-8")
-    if "pub fn process_deferred_media_frame(" not in media_sync or "classify_chat_stream_reset(code, &reason)" not in media_sync:
-        fail("chat/media_sync.rs must preserve ServiceFrameKind::Reset via classify_chat_stream_reset")
-
-    multipart_rs = (muse_root / "video" / "multipart.rs").read_text(encoding="utf-8")
-    if 'fields.remove("job_id").or_else(|| fields.remove("id"))' in multipart_rs:
-        fail("video/multipart.rs must NOT collapse client 'id' into parent 'job_id'")
-    if 'fields.remove("job_id")' not in multipart_rs or 'fields.remove("id")' not in multipart_rs:
-        fail("video/multipart.rs must preserve distinct 'job_id' and 'id' fields")
+    for rel_path, required_tokens, forbidden_tokens, err_msg in SECURITY_CONTRACT_RULES:
+        content = (muse_root / rel_path).read_text(encoding="utf-8")
+        missing = any(tok not in content for tok in required_tokens)
+        banned = any(tok in content for tok in forbidden_tokens)
+        if missing or banned:
+            fail(err_msg)
 
 
 def verify_strict_loc_ceilings(is_standalone_repo: bool) -> int:
