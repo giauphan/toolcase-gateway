@@ -29,6 +29,25 @@ pub fn request_museai_chat_completion(
     )
 }
 
+/// Classifies an encrypted CVM `ServiceFrameKind::Reset` frame (`code`, `reason`) into a typed
+/// [`io::Error`] so pooled account failover rotates cleanly instead of aborting media jobs.
+pub fn classify_chat_stream_reset(code: u32, reason: &str) -> io::Error {
+    let summary = summarize_muse_assistant_reason(reason);
+    let message = if summary.is_empty() {
+        format!("Muse chat reset code={code}")
+    } else {
+        format!("Muse chat reset code={code}: {summary}")
+    };
+    let kind = if is_muse_video_region_unsupported_text(reason) {
+        io::ErrorKind::Unsupported
+    } else if is_muse_quota_or_rate_limit_text(reason) {
+        io::ErrorKind::WouldBlock
+    } else {
+        io::ErrorKind::ConnectionReset
+    };
+    io::Error::new(kind, message)
+}
+
 fn init_noise_session(
     config: &Config,
     base_origin: &str,
@@ -62,7 +81,10 @@ fn init_noise_session(
                     format!("Noise handshake authentication rejected: cookie or session token expired ({e})"),
                 )
             } else {
-                io::Error::other(format!("Noise handshake error: {e}"))
+                io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    format!("Noise handshake error: {e}"),
+                )
             }
         })?;
 
@@ -144,8 +166,8 @@ fn drive_chat_stream(
                 (body, end_body)
             }
             ServiceFrameKind::BodyChunk { data, end_body } => (data, end_body),
-            ServiceFrameKind::Reset { code, .. } => {
-                return Err(io::Error::other(format!("Muse chat reset code={code}")));
+            ServiceFrameKind::Reset { code, reason } => {
+                return Err(classify_chat_stream_reset(code, &reason));
             }
         };
         stream.push(&bytes, ended)?;

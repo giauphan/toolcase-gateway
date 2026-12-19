@@ -158,9 +158,10 @@ pub fn stream_vm_media_over_noise(
                 }
             }
             ServiceFrameKind::Reset { code, reason } => {
-                return Err(io::Error::other(format!(
-                    "fs.raw reset stream with code {code}: {reason}"
-                )));
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    format!("fs.raw reset stream with code {code}: {reason}"),
+                ));
             }
         }
     }
@@ -312,9 +313,10 @@ pub fn write_vm_file_over_noise(
                     }
                 }
                 ServiceFrameKind::Reset { code, reason } => {
-                    return Err(io::Error::other(format!(
-                        "fs.write reset stream with code {code}: {reason}"
-                    )));
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionReset,
+                        format!("fs.write reset stream with code {code}: {reason}"),
+                    ));
                 }
             }
         }

@@ -7,7 +7,7 @@ pub(crate) mod proxy_routing;
 mod stream;
 
 pub use crate::providers::museai::media::ArtifactWait;
-pub use executor::request_museai_chat_completion;
+pub use executor::{classify_chat_stream_reset, request_museai_chat_completion};
 pub use media_sync::{MUSE_POST_COMPLETION_IMAGE_WAIT_SECS, MUSE_POST_COMPLETION_WAIT_SECS};
 pub use parser::{
     classify_muse_limit_text, explicit_video_refusal, extract_video_url_from_stream,
@@ -16,7 +16,10 @@ pub use parser::{
     is_muse_video_region_unsupported_text, parse_assistant_content_from_json,
     summarize_muse_assistant_reason, MuseLimitKind,
 };
-pub use pool_dispatch::request_museai_chat_completion_with_pool;
+pub use pool_dispatch::{
+    dispatch_across_pool_with_runner, is_retryable_account_error,
+    request_museai_chat_completion_with_pool, should_mark_account_cooldown,
+};
 pub use prompt::{
     build_muse_chat_request, build_muse_chat_request_with_items,
     build_muse_chat_request_with_session, extract_attachment_items, extract_continuation_prompt,
