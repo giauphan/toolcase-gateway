@@ -323,7 +323,10 @@ pub fn ensure_jpeg_image_variant(job_id: &str) -> io::Result<std::path::PathBuf>
         .arg(&src_path)
         .args(["-frames:v", "1", "-q:v", "2", "-f", "image2"])
         .arg(&tmp_jpg);
-    let out = cmd.output()?;
+    let out = crate::providers::museai::video::ffmpeg::run_command_with_timeout(
+        &mut cmd,
+        std::time::Duration::from_secs(30),
+    )?;
     if !out.status.success() || !fs::metadata(&tmp_jpg).is_ok_and(|m| m.len() > 0) {
         let _ = fs::remove_file(&tmp_jpg);
         let stderr = String::from_utf8_lossy(&out.stderr);

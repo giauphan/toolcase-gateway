@@ -46,6 +46,9 @@ mod cookie_auth_tests;
 #[path = "muse/account_pool_and_queue_tests.rs"]
 mod account_pool_and_queue_tests;
 
+#[path = "muse/job_queue_burst_tests.rs"]
+mod job_queue_burst_tests;
+
 #[path = "muse/pool_safety_regressions.rs"]
 mod pool_safety_regressions;
 

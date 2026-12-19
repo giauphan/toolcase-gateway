@@ -401,8 +401,11 @@ fn build_json_from_fields(
     if let Some(model) = fields.remove("model") {
         map.insert("model".to_string(), serde_json::Value::String(model));
     }
-    if let Some(job_id) = fields.remove("job_id").or_else(|| fields.remove("id")) {
+    if let Some(job_id) = fields.remove("job_id") {
         map.insert("job_id".to_string(), serde_json::Value::String(job_id));
+    }
+    if let Some(id) = fields.remove("id") {
+        map.insert("id".to_string(), serde_json::Value::String(id));
     }
     if let Some(key) = fields
         .remove("idempotency_key")

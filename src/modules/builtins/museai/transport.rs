@@ -145,6 +145,29 @@ pub fn ureq_agent_for_proxy_with_timeout(
     })
 }
 
+/// Returns a pooled `ureq::Agent` with HTTP redirects strictly disabled (`max_redirects = 0`)
+/// to prevent `302 Found` SSRF bypasses on remote media and attachment fetches.
+pub fn ureq_agent_no_redirect_with_timeout(
+    url: &str,
+    proxy_url: Option<&str>,
+    timeout: Duration,
+) -> io::Result<ureq::Agent> {
+    ensure_rustls_crypto_provider();
+    let opts = crate::runtime::http_pool::HttpAgentOptions {
+        bypass_proxy: is_loopback_url(url) || proxy_url.is_none(),
+        proxy_url,
+        timeout_global: Some(timeout),
+        max_redirects: 0,
+        http_status_as_error: true,
+    };
+    crate::runtime::http_pool::pooled_http_agent(opts).map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Invalid Muse per-account proxy URL: {err}"),
+        )
+    })
+}
+
 enum MuseSocketStream {
     Direct(Box<WebSocket<MaybeTlsStream<TcpStream>>>),
     Proxied {

@@ -36,6 +36,14 @@ jobs:
             target
           key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
 
+      - name: Enforce Muse-AI security invariants, <800-line ceiling, Ruff lint & Python unit tests
+        run: |
+          python3 -m pip install --quiet --only-binary :all: ruff==0.9.10
+          python3 scripts/verify_museai_invariants.py
+          python3 -m py_compile scripts/muse_gateway_sync.py scripts/muse_vm_cron.py scripts/muse_vm_checker.py scripts/muse_studio_pool_filter.py scripts/muse_studio_recycler.py scripts/verify_muse_multithread_smoke.py scripts/verify_museai_invariants.py
+          python3 -m ruff check --select E,F,W,B --ignore E501 scripts/verify_museai_invariants.py scripts/test_muse_gateway_sync_and_invariants.py
+          python3 -m unittest discover -s scripts -p "test_*.py" -v
+
       - run: cargo fmt --all -- --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --all-targets --locked

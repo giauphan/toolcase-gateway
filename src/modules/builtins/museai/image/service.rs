@@ -40,22 +40,33 @@ fn create_init_job_record(req: &ValidatedImageRequest) -> ImageJobRecord {
 
 const MAX_REMOTE_IMAGE_BYTES: u64 = 25 * 1024 * 1024;
 
-fn download_remote_image_bytes(raw_url: &str, proxy: Option<&str>) -> Option<Vec<u8>> {
+pub fn download_remote_image_bytes_capped(
+    raw_url: &str,
+    proxy: Option<&str>,
+    max_bytes: u64,
+) -> Option<Vec<u8>> {
     use std::io::Read as _;
-    let agent = crate::providers::museai::transport::ureq_agent_for_proxy_with_timeout(
+    let agent = crate::providers::museai::transport::ureq_agent_no_redirect_with_timeout(
         raw_url,
         proxy,
         std::time::Duration::from_secs(45),
     )
     .ok()?;
     let resp = agent.get(raw_url).call().ok()?;
-    let mut reader = resp.into_body().into_reader().take(MAX_REMOTE_IMAGE_BYTES);
+    let mut reader = resp
+        .into_body()
+        .into_reader()
+        .take(max_bytes.saturating_add(1));
     let mut buf = Vec::new();
-    if reader.read_to_end(&mut buf).is_err() || buf.is_empty() {
+    if reader.read_to_end(&mut buf).is_err() || buf.is_empty() || (buf.len() as u64) > max_bytes {
         return None;
     }
     crate::providers::museai::video::sniff_image_magic_mime(&buf)?;
     Some(buf)
+}
+
+fn download_remote_image_bytes(raw_url: &str, proxy: Option<&str>) -> Option<Vec<u8>> {
+    download_remote_image_bytes_capped(raw_url, proxy, MAX_REMOTE_IMAGE_BYTES)
 }
 
 fn try_cache_remote_image(raw_url: &str, job_id: &str, config: &Config) -> bool {
