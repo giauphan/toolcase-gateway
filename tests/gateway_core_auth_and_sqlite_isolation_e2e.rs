@@ -1,10 +1,13 @@
 //! Core gateway auth (global + module-scoped API keys), SQLite `mod_<id>__` prefix isolation,
-//! and zero active-lease leak regression suite (`toolcase-gateway v0.19.1`).
+//! pure-Rust zero-panic `InMemoryFallbackStorage`, and zero active-lease leak regression suite (`toolcase-gateway v0.19.1`).
 
 use std::sync::Arc;
+use toolcase_gateway::config::{Config, ConfigStore};
 use toolcase_gateway::features::auth::ApiKeyGuard;
+use toolcase_gateway::gateway::modules::PersonalManifest;
 use toolcase_gateway::museai::accounts::{MuseAccount, MuseAccountPool, MuseVideoLedger};
 use toolcase_gateway::museai::chat::{dispatch_across_pool_with_runner, ArtifactWait};
+use toolcase_gateway::storage::{InMemoryFallbackStorage, StorageRepository, StoredAccount};
 
 fn sample_account(id: &str, idx: usize) -> MuseAccount {
     MuseAccount {
@@ -135,4 +138,94 @@ fn account_pool_releases_all_active_leases_after_exhausted_failover_chain() {
             "leaked an in-flight lease after failed dispatch"
         );
     }
+}
+
+#[test]
+fn in_memory_fallback_storage_supports_atomic_settings_accounts_and_module_lifecycle() {
+    let fallback = Arc::new(InMemoryFallbackStorage::new());
+    assert!(fallback.sqlite_db_path().is_none());
+
+    fallback.set_setting("ui.theme", "dark").unwrap();
+    fallback
+        .set_settings_atomic(&[("auth.user", "admin"), ("auth.ready", "true")])
+        .unwrap();
+    assert_eq!(
+        fallback.get_setting("ui.theme").unwrap().as_deref(),
+        Some("dark")
+    );
+    assert_eq!(
+        fallback.get_setting("auth.user").unwrap().as_deref(),
+        Some("admin")
+    );
+
+    fallback
+        .save_accounts(&[StoredAccount {
+            id: "jev-1".to_string(),
+            provider: "jev".to_string(),
+            key: "sk-jev".to_string(),
+            label: Some("Jev".to_string()),
+            is_active: true,
+        }])
+        .unwrap();
+    fallback
+        .save_accounts_for_provider(
+            "muse",
+            &[StoredAccount {
+                id: "muse-1".to_string(),
+                provider: "muse".to_string(),
+                key: "{}".to_string(),
+                label: Some("Muse".to_string()),
+                is_active: true,
+            }],
+        )
+        .unwrap();
+    assert_eq!(fallback.get_accounts_by_provider("jev").unwrap().len(), 1);
+    assert_eq!(fallback.get_accounts_by_provider("muse").unwrap().len(), 1);
+
+    let manifest: PersonalManifest = serde_json::from_str(
+        r#"{
+            "id": "demo-mod",
+            "name": "Demo Mod",
+            "version": "0.1.0",
+            "namespace": "/custom/demo-mod",
+            "entrypoint": "./demo-mod",
+            "protocol": "stdio-stream",
+            "capabilities": ["http"]
+        }"#,
+    )
+    .unwrap();
+    fallback.save_module_with_status(&manifest, false).unwrap();
+    fallback.save_module(&manifest).unwrap();
+    let mods = fallback.get_stored_modules().unwrap();
+    assert_eq!(mods.len(), 1);
+    assert!(!mods[0].enabled);
+
+    fallback.set_module_enabled("demo-mod", true).unwrap();
+    assert!(fallback.get_stored_modules().unwrap()[0].enabled);
+    assert!(fallback.set_module_enabled("missing-mod", true).is_err());
+
+    fallback.remove_module("demo-mod").unwrap();
+    assert!(fallback.get_stored_modules().unwrap().is_empty());
+    assert_eq!(
+        fallback.get_uninstalled_modules().unwrap(),
+        vec!["demo-mod".to_string()]
+    );
+    fallback.clear_module_uninstalled("demo-mod").unwrap();
+    assert!(fallback.get_uninstalled_modules().unwrap().is_empty());
+
+    let dir = std::env::temp_dir().join(format!("gw_mem_store_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = ConfigStore::new_with_limits_config_file_and_storage(
+        Config::default(),
+        dir.join(".env"),
+        dir.join("gateway_config.json"),
+        16,
+        1024 * 1024,
+        fallback,
+    );
+    assert_eq!(
+        store.add_muse_accounts(vec![sample_account("mem-acc", 1)]),
+        1
+    );
+    let _ = std::fs::remove_dir_all(dir);
 }

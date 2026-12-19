@@ -1,11 +1,7 @@
 #!/usr/bin/env node
 /*
- * Browser workflow checks for the embedded pages and modern UI shell.
- * Run against a local gateway:
- * NODE_PATH=/home/ubuntu/codeatlas-platform/node_modules \
- * PLAYWRIGHT_EXECUTABLE_PATH=/home/ubuntu/.cache/ms-playwright/chromium-1228/chrome-linux/chrome \
- * GATEWAY_BASE_URL=http://127.0.0.1:28130 \
- *   node tests/uiux/browser_e2e.cjs
+ * Deterministic browser workflow checks for the embedded pages and modern UI shell.
+ * Zero fixed-delay sleeps: all assertions synchronize on explicit network/DOM/layout conditions.
  */
 "use strict";
 
@@ -29,6 +25,23 @@ async function newPage(browser, viewport = DEFAULT_VIEWPORT) {
   const pageErrors = [];
   page.on("pageerror", (error) => pageErrors.push(error.message));
   return { context, page, pageErrors };
+}
+
+async function waitForMinWidth(page, selector, minWidth) {
+  await page.waitForFunction(
+    ({ sel, min }) => {
+      const el = document.querySelector(sel);
+      return Boolean(el) && el.getBoundingClientRect().width >= min;
+    },
+    { sel: selector, min: minWidth }
+  );
+}
+
+async function waitForBodyDarkState(page, expectedDark) {
+  await page.waitForFunction(
+    (expected) => document.body.classList.contains("dark") === expected,
+    expectedDark
+  );
 }
 
 async function authAndLoginWorkflow(browser) {
@@ -63,10 +76,10 @@ async function authAndLoginWorkflow(browser) {
   }
   await page.screenshot({ path: path.join(SCREENSHOT_DIR, "gateway_login_desktop.png"), fullPage: true });
   await page.locator("#login-theme-btn").click();
-  assert.equal(await page.evaluate(() => document.body.classList.contains("dark")), true);
+  await waitForBodyDarkState(page, true);
   await page.screenshot({ path: path.join(SCREENSHOT_DIR, "gateway_login_dark.png"), fullPage: true });
   await page.locator("#login-theme-btn").click();
-  assert.equal(await page.evaluate(() => document.body.classList.contains("dark")), false);
+  await waitForBodyDarkState(page, false);
   await page.locator("#login-submit-btn").click();
   await page.waitForURL((url) => url.pathname === "/dashboard");
   await page.locator("#ui-logout-btn").waitFor({ state: "visible" });
@@ -107,7 +120,7 @@ async function imageSuccess(browser) {
   assert.equal((await contentResponse).ok(), true);
   await page.waitForFunction(() => {
     const image = document.getElementById("image-viewer");
-    return image.complete && image.naturalWidth > 0;
+    return Boolean(image) && image.complete && image.naturalWidth > 0;
   });
   await page.screenshot({ path: path.join(SCREENSHOT_DIR, "image_studio_desktop.png"), fullPage: true });
   assert.deepEqual(pageErrors, []);
@@ -125,7 +138,10 @@ async function imageFailure(browser) {
   await page.locator("#prompt").fill("A rejected fixture image");
   await page.locator("#btn-create").click();
   await page.getByText("Fixture image failure").waitFor();
-  assert.equal(await page.locator("#btn-create").isDisabled(), false);
+  await page.waitForFunction(() => {
+    const btn = document.getElementById("btn-create");
+    return Boolean(btn) && !btn.disabled;
+  });
   assert.deepEqual(pageErrors, []);
   await context.close();
 }
@@ -163,7 +179,10 @@ async function videoNetworkFailure(browser) {
   await page.locator("#character").fill("a fixture fox");
   await page.locator("#go").click();
   await page.locator("#errbox").waitFor({ state: "visible" });
-  assert.equal(await page.locator("#go").isDisabled(), false);
+  await page.waitForFunction(() => {
+    const btn = document.getElementById("go");
+    return Boolean(btn) && !btn.disabled;
+  });
   assert.deepEqual(pageErrors, []);
   await context.close();
 }
@@ -187,7 +206,10 @@ async function harFailure(browser) {
   });
   await page.locator("#apply").click();
   await page.getByText("Fixture HAR failure").waitFor();
-  assert.equal(await page.locator("#apply").isDisabled(), false);
+  await page.waitForFunction(() => {
+    const btn = document.getElementById("apply");
+    return Boolean(btn) && !btn.disabled;
+  });
   await page.screenshot({ path: path.join(SCREENSHOT_DIR, "muse_config_desktop.png"), fullPage: true });
   assert.deepEqual(pageErrors, []);
   await context.close();
@@ -203,6 +225,7 @@ async function museAccountsPoolAndQuotaWorkflow(browser) {
   await initialLoad;
   await page.locator("#kpi-video-ready").waitFor({ state: "visible" });
   await page.locator("#btn-reset-video").waitFor({ state: "visible" });
+  await waitForMinWidth(page, "main.wrap", 1880);
 
   const wrapBox = await page.locator("main.wrap").boundingBox();
   assert.equal(
@@ -216,7 +239,17 @@ async function museAccountsPoolAndQuotaWorkflow(browser) {
   await page.locator("#acc-cookie").fill("datr=e2e_muse_video2_cookie;");
   await page.locator("#btn-save-account").click();
   await page.locator("#editor-ok-msg").waitFor({ state: "visible" });
-  assert.equal(await page.locator("#kpi-video-ready").textContent(), "1");
+  await page.waitForFunction(() => {
+    const kpi = document.getElementById("kpi-video-ready");
+    const tbody = document.getElementById("accounts-tbody");
+    return (
+      Boolean(kpi) &&
+      kpi.textContent.trim() === "1" &&
+      Boolean(tbody) &&
+      tbody.textContent.includes("0 clips · 0s · Video Ready")
+    );
+  });
+  assert.equal((await page.locator("#kpi-video-ready").textContent()).trim(), "1");
   assert.match(await page.locator("#accounts-tbody").textContent(), /0 clips · 0s · Video Ready/);
 
   let capturedResetBody = null;
@@ -282,8 +315,18 @@ async function museAccountsPoolAndQuotaWorkflow(browser) {
 
   await page.locator("#btn-reset-video").click();
   await page.locator("#list-ok-msg").waitFor({ state: "visible" });
+  await page.waitForFunction(() => {
+    const kpi = document.getElementById("kpi-video-ready");
+    const tbody = document.getElementById("accounts-tbody");
+    return (
+      Boolean(kpi) &&
+      kpi.textContent.trim() === "2" &&
+      Boolean(tbody) &&
+      tbody.textContent.includes("2 clips · 60s · Video Ready")
+    );
+  });
   assert.deepEqual(capturedResetBody, { scope: "video" });
-  assert.equal(await page.locator("#kpi-video-ready").textContent(), "2");
+  assert.equal((await page.locator("#kpi-video-ready").textContent()).trim(), "2");
   const tableText = await page.locator("#accounts-tbody").textContent();
   assert.match(tableText, /2 clips · 60s · Video Ready/);
   assert.match(tableText, /Region Blocked/);
@@ -312,7 +355,7 @@ async function moduleConfigAndDocsWorkflow(browser) {
   await page.goto(`${baseUrl}/modules/omniroute/config`, { waitUntil: "domcontentloaded" });
   await page.locator("#dynamic-config-form").waitFor({ state: "visible" });
   await page.locator("#save-btn").waitFor({ state: "visible" });
-  await page.waitForTimeout(250);
+  await waitForMinWidth(page, "main.wrap", 1880);
   const cfgWrapBox = await page.locator("main.wrap").boundingBox();
   assert.equal(
     Boolean(cfgWrapBox && cfgWrapBox.width >= 1880),
@@ -322,19 +365,19 @@ async function moduleConfigAndDocsWorkflow(browser) {
   await page.screenshot({ path: path.join(SCREENSHOT_DIR, "module_config_desktop.png"), fullPage: true });
 
   await page.locator("#theme-toggle").click();
-  assert.equal(await page.evaluate(() => document.body.classList.contains("dark")), true);
+  await waitForBodyDarkState(page, true);
   await page.locator("#theme-toggle").click();
-  assert.equal(await page.evaluate(() => document.body.classList.contains("dark")), false);
+  await waitForBodyDarkState(page, false);
 
   await page.goto(`${baseUrl}/modules/omniroute/doc`, { waitUntil: "domcontentloaded" });
   await page.locator("article.doc-prose").waitFor({ state: "visible" });
   assert.match(await page.locator("article.doc-prose").textContent(), /OmniRoute LLM Proxy/);
   await page.screenshot({ path: path.join(SCREENSHOT_DIR, "module_doc_desktop.png"), fullPage: true });
   await page.locator("#theme-toggle").click();
-  assert.equal(await page.evaluate(() => document.body.classList.contains("dark")), true);
+  await waitForBodyDarkState(page, true);
   await page.screenshot({ path: path.join(SCREENSHOT_DIR, "module_doc_dark.png"), fullPage: true });
   await page.locator("#theme-toggle").click();
-  assert.equal(await page.evaluate(() => document.body.classList.contains("dark")), false);
+  await waitForBodyDarkState(page, false);
 
   await page.goto(`${baseUrl}/logout`, { waitUntil: "domcontentloaded" });
   await page.getByText("Confirm Sign Out").waitFor({ state: "visible" });
@@ -358,37 +401,45 @@ async function verifySingleSidebarAndPinnedMode(page) {
     data: { id: "jev", menu_position: "sidebar", menu_order: 5 },
   });
   assert.equal(pinRes.ok(), true);
-  await page.reload({ waitUntil: "domcontentloaded" });
-  await page.locator('#sidebar-pinned-modules [data-tab="jev"]').waitFor({ state: "visible" });
+  try {
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await page.locator('#sidebar-pinned-modules [data-tab="jev"]').waitFor({ state: "visible" });
 
-  await page.locator('#sidebar-pinned-modules [data-tab="jev"]').click();
-  assert.equal(await page.locator("#view-providers").isVisible(), true);
-  assert.equal(await page.locator("#panel-jev").isVisible(), true);
-  assert.equal(await page.locator("#provider-tabline").isVisible(), false);
-  const panelBox = await page.locator("#panel-jev").boundingBox();
-  assert.equal(
-    Boolean(panelBox && panelBox.x < 340 && panelBox.width >= 1560),
-    true,
-    `Panel must sit flush beside main sidebar and stretch full fluid width on 1920px screen (got x=${panelBox ? panelBox.x : -1}, width=${panelBox ? panelBox.width : 0})`
-  );
-  const providerSettingsLink = page.locator('.side-nav > [data-go="providers"]:not([data-tab])');
-  assert.equal(
-    await providerSettingsLink.evaluate((el) => el.classList.contains("active")),
-    false,
-    "Provider Settings link must not stay highlighted when a Pinned Provider is active"
-  );
-  assert.equal(
-    await page.locator('#sidebar-pinned-modules [data-tab="jev"]').evaluate((el) => el.classList.contains("active")),
-    true
-  );
+    await page.locator('#sidebar-pinned-modules [data-tab="jev"]').click();
+    await page.locator("#view-providers").waitFor({ state: "visible" });
+    await page.locator("#panel-jev").waitFor({ state: "visible" });
+    assert.equal(await page.locator("#provider-tabline").isVisible(), false);
+    await page.waitForFunction(() => {
+      const el = document.getElementById("panel-jev");
+      if (!el) return false;
+      const rect = el.getBoundingClientRect();
+      return rect.x < 340 && rect.width >= 1560;
+    });
+    const panelBox = await page.locator("#panel-jev").boundingBox();
+    assert.equal(
+      Boolean(panelBox && panelBox.x < 340 && panelBox.width >= 1560),
+      true,
+      `Panel must sit flush beside main sidebar and stretch full fluid width on 1920px screen (got x=${panelBox ? panelBox.x : -1}, width=${panelBox ? panelBox.width : 0})`
+    );
+    const providerSettingsLink = page.locator('.side-nav > [data-go="providers"]:not([data-tab])');
+    assert.equal(
+      await providerSettingsLink.evaluate((el) => el.classList.contains("active")),
+      false,
+      "Provider Settings link must not stay highlighted when a Pinned Provider is active"
+    );
+    assert.equal(
+      await page.locator('#sidebar-pinned-modules [data-tab="jev"]').evaluate((el) => el.classList.contains("active")),
+      true
+    );
 
-  await page.locator("#pinned-all-providers-link").click();
-  assert.equal(await page.locator("#provider-tabline").isVisible(), true);
-  assert.equal(await providerSettingsLink.evaluate((el) => el.classList.contains("active")), true);
-
-  await page.request.post(`${baseUrl}/api/v1/dashboard/modules/position`, {
-    data: { id: "jev", menu_position: "providers", menu_order: 30 },
-  });
+    await page.locator("#pinned-all-providers-link").click();
+    await page.locator("#provider-tabline").waitFor({ state: "visible" });
+    assert.equal(await providerSettingsLink.evaluate((el) => el.classList.contains("active")), true);
+  } finally {
+    await page.request.post(`${baseUrl}/api/v1/dashboard/modules/position`, {
+      data: { id: "jev", menu_position: "providers", menu_order: 30 },
+    });
+  }
 }
 
 async function dashboardOverviewAndNavigation(browser) {
@@ -397,7 +448,8 @@ async function dashboardOverviewAndNavigation(browser) {
 
   await page.locator(".brand").waitFor({ state: "visible" });
   assert.match(await page.locator(".brand-name").textContent(), /Gateway Dashboard/i);
-  assert.equal(await page.locator("#view-overview").isVisible(), true);
+  await page.locator("#view-overview").waitFor({ state: "visible" });
+  await waitForMinWidth(page, "#dashboard-main", 1630);
   const mainBox = await page.locator("#dashboard-main").boundingBox();
   assert.equal(
     Boolean(mainBox && mainBox.width >= 1630),
@@ -410,55 +462,64 @@ async function dashboardOverviewAndNavigation(browser) {
   await page.locator("#muse-status").waitFor({ state: "visible" });
 
   await page.locator('.side-nav [data-go="modules"]').click();
-  assert.equal(await page.locator("#view-modules").isVisible(), true);
+  await page.locator("#view-modules").waitFor({ state: "visible" });
   assert.equal(await page.locator("#view-overview").isVisible(), false);
   assert.match(await page.locator("#dashboard-breadcrumb").textContent(), /Installed Modules/);
 
+  await page.waitForFunction(() => document.querySelectorAll("#modules-tbody tr").length >= 1);
   await page.locator("#modules-search").fill("omniroute");
-  await page.waitForTimeout(100);
-  assert.equal(await page.locator("#modules-tbody tr").count() >= 1, true);
+  await page.waitForFunction(() => {
+    const rows = Array.from(document.querySelectorAll("#modules-tbody tr"));
+    return (
+      rows.length >= 1 &&
+      rows.every((row) => row.textContent.toLowerCase().includes("omniroute"))
+    );
+  });
+  assert.equal((await page.locator("#modules-tbody tr").count()) >= 1, true);
 
   await page.locator("#cardMode").click();
-  assert.equal(await page.locator("#modules-cards-wrap").isVisible(), true);
+  await page.locator("#modules-cards-wrap").waitFor({ state: "visible" });
   await page.locator("#listMode").click();
-  assert.equal(await page.locator("#modules-table-wrap").isVisible(), true);
+  await page.locator("#modules-table-wrap").waitFor({ state: "visible" });
 
   await page.locator('.side-nav [data-go="catalog"]').click();
-  assert.equal(await page.locator("#view-catalog").isVisible(), true);
+  await page.locator("#view-catalog").waitFor({ state: "visible" });
   assert.match(await page.locator("#dashboard-breadcrumb").textContent(), /Catalog/);
 
   await page.locator('.side-nav [data-go="providers"]:not([data-tab])').click();
-  assert.equal(await page.locator("#view-providers").isVisible(), true);
-  assert.equal(await page.locator("#panel-omni").isVisible(), true);
+  await page.locator("#view-providers").waitFor({ state: "visible" });
+  await page.locator("#panel-omni").waitFor({ state: "visible" });
 
   await page.locator("#tab-muse").click();
-  assert.equal(await page.locator("#panel-muse").isVisible(), true);
+  await page.locator("#panel-muse").waitFor({ state: "visible" });
   assert.equal(await page.locator("#panel-omni").isVisible(), false);
   await verifySingleSidebarAndPinnedMode(page);
 
   await page.locator('.side-nav [data-go="accounts"]').click();
-  assert.equal(await page.locator("#view-accounts").isVisible(), true);
+  await page.locator("#view-accounts").waitFor({ state: "visible" });
   await page.locator("#accounts-table").waitFor({ state: "visible" });
 
   await page.locator('.side-nav [data-go="mcp"]').click();
-  assert.equal(await page.locator("#view-mcp").isVisible(), true);
-  assert.equal(await page.locator("#mcp-tools-list").isVisible(), true);
+  await page.locator("#view-mcp").waitFor({ state: "visible" });
+  await page.locator("#mcp-tools-list").waitFor({ state: "visible" });
 
   await page.locator('.side-nav [data-go="overview"]').click();
+  await page.locator("#view-overview").waitFor({ state: "visible" });
+  await page.locator("#themebtn").waitFor({ state: "visible" });
   await page.locator("#themebtn").click();
-  const isDark = await page.evaluate(() => document.body.classList.contains("dark"));
-  assert.equal(isDark, true);
+  await waitForBodyDarkState(page, true);
   await page.screenshot({ path: path.join(SCREENSHOT_DIR, "gateway_desktop_overview_dark.png"), fullPage: true });
 
   await page.goto(`${baseUrl}/image-template`, { waitUntil: "domcontentloaded" });
-  const studioInheritedDark = await page.evaluate(() => document.body.classList.contains("dark"));
-  assert.equal(studioInheritedDark, true, "Dark theme must persist from dashboard to studios");
+  await waitForBodyDarkState(page, true);
 
   await page.goto(`${baseUrl}/dashboard`, { waitUntil: "domcontentloaded" });
+  await page.locator("#themebtn").waitFor({ state: "visible" });
+  await waitForBodyDarkState(page, true);
   await page.locator("#themebtn").click();
-  const isLight = await page.evaluate(() => document.body.classList.contains("dark"));
-  assert.equal(isLight, false);
+  await waitForBodyDarkState(page, false);
   await page.locator('.side-nav [data-go="overview"]').click();
+  await page.locator("#view-overview").waitFor({ state: "visible" });
   await page.screenshot({ path: path.join(SCREENSHOT_DIR, "gateway_desktop_overview.png"), fullPage: true });
 
   assert.deepEqual(pageErrors, []);
@@ -470,13 +531,13 @@ async function dashboardResponsiveMobile(browser) {
   await page.goto(`${baseUrl}/dashboard`, { waitUntil: "domcontentloaded" });
 
   await page.locator("#menubtn").waitFor({ state: "visible" });
-  assert.equal(await page.locator("#sidebar").isVisible(), false);
+  await page.locator("#sidebar").waitFor({ state: "hidden" });
 
   await page.locator("#menubtn").click();
-  assert.equal(await page.locator("#sidebar").isVisible(), true);
+  await page.locator("#sidebar").waitFor({ state: "visible" });
 
   await page.keyboard.press("Escape");
-  assert.equal(await page.locator("#sidebar").isVisible(), false);
+  await page.locator("#sidebar").waitFor({ state: "hidden" });
 
   await page.screenshot({ path: path.join(SCREENSHOT_DIR, "gateway_mobile_overview.png"), fullPage: true });
 

@@ -4,16 +4,12 @@ on:
   push:
     branches:
       - main
-      - "feat/**"
-      - "fix/**"
-      - "test/**"
-      - "feat*"
-      - "fix*"
-      - "test*"
     paths:
       - "src/modules/builtins/museai/**"
       - "src/modules/personal/**"
       - "src/config/hydration.rs"
+      - "src/config/store.rs"
+      - "src/storage/**"
       - "src/features/auth/**"
       - "src/features/dashboard/**"
       - "src/features/mcp/**"
@@ -43,6 +39,8 @@ on:
       - "src/modules/builtins/museai/**"
       - "src/modules/personal/**"
       - "src/config/hydration.rs"
+      - "src/config/store.rs"
+      - "src/storage/**"
       - "src/features/auth/**"
       - "src/features/dashboard/**"
       - "src/features/mcp/**"
@@ -121,6 +119,9 @@ jobs:
 
           cargo_toml = pathlib.Path("Cargo.toml").read_text(encoding="utf-8")
           assert 'unsafe_code = "forbid"' in cargo_toml, "Cargo.toml must enforce unsafe_code = 'forbid'"
+
+          browser_e2e = pathlib.Path("tests/uiux/browser_e2e.cjs").read_text(encoding="utf-8")
+          assert "waitForTimeout" not in browser_e2e, "tests/uiux/browser_e2e.cjs must not use waitForTimeout sleeps"
 
           transport = pathlib.Path("src/modules/builtins/museai/transport.rs").read_text(encoding="utf-8")
           assert "pub const DEFAULT_MUSE_WS_HEARTBEAT_SECS: u64 = 10;" in transport, \
@@ -277,18 +278,23 @@ jobs:
       - name: Install Playwright Core & execute 12 Headless Chrome UI/UX workflows
         run: |
           PW_DIR="$(mktemp -d)"
-          GW_TMP="$(mktemp -d)"
-          GW_PID=""
+          ACTIVE_GW_PID=""
+          ACTIVE_GW_TMP=""
+
+          stop_active_gateway() {
+            if [ -n "$ACTIVE_GW_PID" ] && kill -0 "$ACTIVE_GW_PID" 2>/dev/null; then
+              kill "$ACTIVE_GW_PID" 2>/dev/null || true
+              wait "$ACTIVE_GW_PID" 2>/dev/null || true
+            fi
+            ACTIVE_GW_PID=""
+          }
+
           cleanup() {
-            rc=$?
-            if [ "$rc" -ne 0 ] && [ -f "$GW_TMP/gw.log" ]; then
-              echo "=== Gateway server log ==="
-              cat "$GW_TMP/gw.log" || true
+            stop_active_gateway
+            if [ -n "$ACTIVE_GW_TMP" ] && [ -d "$ACTIVE_GW_TMP" ]; then
+              rm -rf "$ACTIVE_GW_TMP"
             fi
-            if [ -n "$GW_PID" ] && kill -0 "$GW_PID" 2>/dev/null; then
-              kill "$GW_PID" || true
-            fi
-            rm -rf "$PW_DIR" "$GW_TMP"
+            rm -rf "$PW_DIR"
           }
           trap cleanup EXIT
 
@@ -308,7 +314,10 @@ jobs:
           export PLAYWRIGHT_MODULE="$PW_DIR/node_modules/playwright-core"
           export PLAYWRIGHT_EXECUTABLE_PATH="$CHROME_BIN"
 
-          cat > "$GW_TMP/.env" <<'EOF'
+          run_playwright_e2e_attempt() {
+            attempt_num="$1"
+            ACTIVE_GW_TMP="$(mktemp -d)"
+            cat > "$ACTIVE_GW_TMP/.env" <<'EOF'
           GW_LISTEN_HOST=127.0.0.1
           GW_LISTEN_PORT=28130
           GW_UI_AUTH_ENABLED=true
@@ -317,31 +326,54 @@ jobs:
           GW_RATE_LIMIT_GENERATION_RPM=10000
           GW_RATE_LIMIT_GENERATION_BURST=10000
           EOF
-          chmod 600 "$GW_TMP/.env"
+            chmod 600 "$ACTIVE_GW_TMP/.env"
 
-          (
-            cd "$GW_TMP"
-            GW_ENV_FILE="$GW_TMP/.env" \
-            GW_STATE_DIR="$GW_TMP/.gw_state" \
-            GW_RATE_LIMIT_RPM=10000 \
-            GW_RATE_LIMIT_BURST=10000 \
-            GW_RATE_LIMIT_GENERATION_RPM=10000 \
-            GW_RATE_LIMIT_GENERATION_BURST=10000 \
-            GW_ENCRYPTION_KEY="$(openssl rand -hex 32)" \
-              "$GITHUB_WORKSPACE/target/debug/toolcase-gateway" >"$GW_TMP/gw.log" 2>&1
-          ) &
-          GW_PID=$!
+            (
+              cd "$ACTIVE_GW_TMP"
+              GW_ENV_FILE="$ACTIVE_GW_TMP/.env" \
+              GW_STATE_DIR="$ACTIVE_GW_TMP/.gw_state" \
+              GW_RATE_LIMIT_RPM=10000 \
+              GW_RATE_LIMIT_BURST=10000 \
+              GW_RATE_LIMIT_GENERATION_RPM=10000 \
+              GW_RATE_LIMIT_GENERATION_BURST=10000 \
+              GW_ENCRYPTION_KEY="$(openssl rand -hex 32)" \
+                "$GITHUB_WORKSPACE/target/debug/toolcase-gateway" >"$ACTIVE_GW_TMP/gw.log" 2>&1
+            ) &
+            ACTIVE_GW_PID=$!
 
-          for _ in $(seq 1 60); do
-            if curl -fsS http://127.0.0.1:28130/api/v1/auth/status >/dev/null 2>&1; then
-              break
+            ready=0
+            for _ in $(seq 1 60); do
+              if curl -fsS http://127.0.0.1:28130/api/v1/auth/status >/dev/null 2>&1; then
+                ready=1
+                break
+              fi
+              sleep 0.25
+            done
+
+            if [ "$ready" -ne 1 ]; then
+              echo "=== Gateway failed readiness on attempt ${attempt_num} ==="
+              cat "$ACTIVE_GW_TMP/gw.log" || true
+              stop_active_gateway
+              rm -rf "$ACTIVE_GW_TMP"
+              ACTIVE_GW_TMP=""
+              return 1
             fi
-            sleep 0.25
-          done
-          curl -fsS http://127.0.0.1:28130/api/v1/auth/status
+            curl -fsS http://127.0.0.1:28130/api/v1/auth/status
 
-          if ! GATEWAY_BASE_URL="http://127.0.0.1:28130" node tests/uiux/browser_e2e.cjs; then
-            echo "Retrying Playwright browser E2E once after transient CI runner jitter..."
+            rc=0
+            GATEWAY_BASE_URL="http://127.0.0.1:28130" node "$GITHUB_WORKSPACE/tests/uiux/browser_e2e.cjs" || rc=$?
+            if [ "$rc" -ne 0 ]; then
+              echo "=== Gateway server log (attempt ${attempt_num}, exit ${rc}) ==="
+              cat "$ACTIVE_GW_TMP/gw.log" || true
+            fi
+            stop_active_gateway
+            rm -rf "$ACTIVE_GW_TMP"
+            ACTIVE_GW_TMP=""
+            return "$rc"
+          }
+
+          if ! run_playwright_e2e_attempt 1; then
+            echo "Retrying Playwright browser E2E once with fresh server & clean state dir..."
             sleep 2
-            GATEWAY_BASE_URL="http://127.0.0.1:28130" node tests/uiux/browser_e2e.cjs
+            run_playwright_e2e_attempt 2
           fi

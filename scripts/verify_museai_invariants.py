@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cross-repo strict security, media-integrity, zero-panic, and Clean Architecture CI gate for Muse-AI."""
+"""Cross-repo strict security, media-integrity, repo-wide zero-panic, and Clean Architecture CI gate."""
 
 from __future__ import annotations
 
@@ -10,8 +10,9 @@ from typing import NoReturn
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 HARD_LOC_LIMIT = 800
-NO_REDIRECT_FN = "ureq_agent_no_redirect_with_timeout("
-TAKE_PLUS_ONE = ".take(max_bytes.saturating_add(1))"
+
+TEST_ONLY_FILENAMES = frozenset({"tests.rs", "test_helpers.rs"})
+TEST_ONLY_SUFFIXES = ("_tests.rs", "_test_support.rs")
 
 FORBIDDEN_PROD_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (".unwrap()", re.compile(r"\.unwrap\s*\(")),
@@ -19,52 +20,6 @@ FORBIDDEN_PROD_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("panic!()", re.compile(r"\bpanic!\s*\(")),
     ("todo!()", re.compile(r"\btodo!\s*\(")),
     ("unimplemented!()", re.compile(r"\bunimplemented!\s*\(")),
-)
-
-# (relative_path, required_substrings, forbidden_substrings, error_message)
-SECURITY_CONTRACT_RULES: tuple[tuple[str, tuple[str, ...], tuple[str, ...], str], ...] = (
-    (
-        "webhook.rs",
-        ("max_redirects: 0", "http_status_as_error: false"),
-        (),
-        "webhook.rs must enforce max_redirects: 0 and http_status_as_error: false",
-    ),
-    (
-        "transport.rs",
-        (f"pub fn {NO_REDIRECT_FN}", "max_redirects: 0", "pub const DEFAULT_MUSE_WS_HEARTBEAT_SECS: u64 = 10;"),
-        (),
-        "transport.rs must expose ureq_agent_no_redirect_with_timeout (max_redirects: 0) and 10s WS heartbeat",
-    ),
-    (
-        "image/service.rs",
-        (NO_REDIRECT_FN, TAKE_PLUS_ONE, "> max_bytes"),
-        (),
-        "image/service.rs must enforce max_redirects=0 and .take(max_bytes + 1) truncation guard",
-    ),
-    (
-        "video/multi_scene.rs",
-        ("pub fn has_valid_mp4_ftyp_magic(", NO_REDIRECT_FN, TAKE_PLUS_ONE),
-        (),
-        "video/multi_scene.rs must validate ISO-BMFF ftyp MP4 magic bytes, max_redirects=0, and .take(max_bytes + 1)",
-    ),
-    (
-        "video/media.rs",
-        (NO_REDIRECT_FN, "saturating_add(1)"),
-        (),
-        "video/media.rs must enforce max_redirects=0 and +1 overflow check on attachment downloads",
-    ),
-    (
-        "chat/media_sync.rs",
-        ("pub fn process_deferred_media_frame(", "classify_chat_stream_reset(code, &reason)"),
-        (),
-        "chat/media_sync.rs must preserve ServiceFrameKind::Reset via classify_chat_stream_reset",
-    ),
-    (
-        "video/multipart.rs",
-        ('fields.remove("job_id")', 'fields.remove("id")'),
-        ('fields.remove("job_id").or_else(|| fields.remove("id"))',),
-        "video/multipart.rs must preserve distinct 'job_id' and 'id' fields",
-    ),
 )
 
 
@@ -83,6 +38,15 @@ def resolve_museai_root() -> tuple[pathlib.Path, bool]:
     fail("Could not locate Muse-AI source tree in repository")
 
 
+def is_test_only_rust_file(path: pathlib.Path, base: pathlib.Path) -> bool:
+    rel_parts = path.relative_to(base).parts
+    return (
+        "tests" in rel_parts
+        or path.name in TEST_ONLY_FILENAMES
+        or path.name.endswith(TEST_ONLY_SUFFIXES)
+    )
+
+
 def strip_cfg_test_and_comments(rust_src: str) -> str:
     """Strips inline `#[cfg(test)]` tail modules, line comments, and string literals for zero-panic scanning."""
     cfg_match = re.search(r"(?m)^\s*#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]", rust_src)
@@ -95,56 +59,94 @@ def strip_cfg_test_and_comments(rust_src: str) -> str:
     return "\n".join(cleaned_lines)
 
 
+def scan_file_for_prod_panics(rs_file: pathlib.Path) -> list[str]:
+    rel = rs_file.relative_to(ROOT).as_posix()
+    prod_code = strip_cfg_test_and_comments(rs_file.read_text(encoding="utf-8"))
+    return [
+        f"{rel}: forbidden production `{label}`"
+        for label, pattern in FORBIDDEN_PROD_PATTERNS
+        if pattern.search(prod_code)
+    ]
+
+
 def verify_zero_prod_panics(scan_roots: list[pathlib.Path]) -> int:
     checked = 0
     violations: list[str] = []
     for base in scan_roots:
         for rs_file in sorted(base.rglob("*.rs")):
+            if is_test_only_rust_file(rs_file, base):
+                continue
             checked += 1
-            rel = rs_file.relative_to(ROOT).as_posix()
-            prod_code = strip_cfg_test_and_comments(rs_file.read_text(encoding="utf-8"))
-            for label, pattern in FORBIDDEN_PROD_PATTERNS:
-                if pattern.search(prod_code):
-                    violations.append(f"{rel}: forbidden production `{label}`")
+            violations.extend(scan_file_for_prod_panics(rs_file))
     if violations:
         fail("Production panic/unwrap violations:\n  " + "\n  ".join(violations))
     return checked
 
 
 def verify_security_and_failover_contracts(muse_root: pathlib.Path) -> None:
-    for rel_path, required_tokens, forbidden_tokens, err_msg in SECURITY_CONTRACT_RULES:
-        content = (muse_root / rel_path).read_text(encoding="utf-8")
-        missing = any(tok not in content for tok in required_tokens)
-        banned = any(tok in content for tok in forbidden_tokens)
-        if missing or banned:
-            fail(err_msg)
+    webhook_rs = (muse_root / "webhook.rs").read_text(encoding="utf-8")
+    if webhook_rs.count("max_redirects: 0") < 1 or "http_status_as_error: false" not in webhook_rs:
+        fail("webhook.rs must enforce max_redirects: 0 and http_status_as_error: false")
+
+    transport_rs = (muse_root / "transport.rs").read_text(encoding="utf-8")
+    if "pub fn ureq_agent_no_redirect_with_timeout(" not in transport_rs or "max_redirects: 0" not in transport_rs:
+        fail("transport.rs must expose ureq_agent_no_redirect_with_timeout with max_redirects: 0")
+    if "pub const DEFAULT_MUSE_WS_HEARTBEAT_SECS: u64 = 10;" not in transport_rs:
+        fail("transport.rs must preserve 10s WebSocket heartbeat")
+
+    img_service = (muse_root / "image" / "service.rs").read_text(encoding="utf-8")
+    if "ureq_agent_no_redirect_with_timeout(" not in img_service:
+        fail("image/service.rs must use ureq_agent_no_redirect_with_timeout (max_redirects=0)")
+    if ".take(max_bytes.saturating_add(1))" not in img_service or "> max_bytes" not in img_service:
+        fail("image/service.rs must enforce .take(max_bytes + 1) truncation guard")
+
+    multi_scene = (muse_root / "video" / "multi_scene.rs").read_text(encoding="utf-8")
+    if "pub fn has_valid_mp4_ftyp_magic(" not in multi_scene:
+        fail("video/multi_scene.rs must validate ISO-BMFF ftyp MP4 magic bytes")
+    if "ureq_agent_no_redirect_with_timeout(" not in multi_scene or ".take(max_bytes.saturating_add(1))" not in multi_scene:
+        fail("video/multi_scene.rs must enforce max_redirects=0 and .take(max_bytes + 1) truncation guard")
+
+    video_media = (muse_root / "video" / "media.rs").read_text(encoding="utf-8")
+    if "ureq_agent_no_redirect_with_timeout(" not in video_media or "saturating_add(1)" not in video_media:
+        fail("video/media.rs must enforce max_redirects=0 and +1 overflow check on attachment downloads")
+
+    media_sync = (muse_root / "chat" / "media_sync.rs").read_text(encoding="utf-8")
+    if "pub fn process_deferred_media_frame(" not in media_sync or "classify_chat_stream_reset(code, &reason)" not in media_sync:
+        fail("chat/media_sync.rs must preserve ServiceFrameKind::Reset via classify_chat_stream_reset")
+
+    multipart_rs = (muse_root / "video" / "multipart.rs").read_text(encoding="utf-8")
+    if 'fields.remove("job_id").or_else(|| fields.remove("id"))' in multipart_rs:
+        fail("video/multipart.rs must NOT collapse client 'id' into parent 'job_id'")
+    if 'fields.remove("job_id")' not in multipart_rs or 'fields.remove("id")' not in multipart_rs:
+        fail("video/multipart.rs must preserve distinct 'job_id' and 'id' fields")
+
+
+def collect_loc_targets(is_standalone_repo: bool) -> list[pathlib.Path]:
+    if not is_standalone_repo:
+        return [ROOT / "src", ROOT / "tests"]
+    return [
+        ROOT / "modules" / "muse-ai" / "src",
+        ROOT / "modules" / "muse-ai" / "tests",
+        ROOT / "modules" / "mcp-connect-gemini-web" / "src",
+        ROOT / "modules" / "mcp-connect-gemini-web" / "tests",
+        ROOT / "modules" / "daily-news" / "src",
+        ROOT / "modules" / "daily-news" / "tests",
+        ROOT / "modules" / "gemini-web-module" / "src",
+        ROOT / "modules" / "gemini-web-module" / "tests",
+        ROOT / "modules" / "colab-cron" / "src",
+        ROOT / "modules" / "proxy-guard" / "src",
+    ]
 
 
 def verify_strict_loc_ceilings(is_standalone_repo: bool) -> int:
     checked = 0
     over: list[tuple[str, int]] = []
-    if is_standalone_repo:
-        targets = [
-            ROOT / "modules" / "muse-ai" / "src",
-            ROOT / "modules" / "muse-ai" / "tests",
-            ROOT / "modules" / "mcp-connect-gemini-web" / "src",
-            ROOT / "modules" / "mcp-connect-gemini-web" / "tests",
-            ROOT / "modules" / "daily-news" / "src",
-            ROOT / "modules" / "daily-news" / "tests",
-            ROOT / "modules" / "gemini-web-module" / "src",
-            ROOT / "modules" / "gemini-web-module" / "tests",
-            ROOT / "modules" / "colab-cron" / "src",
-            ROOT / "modules" / "proxy-guard" / "src",
-        ]
-    else:
-        targets = [ROOT / "src", ROOT / "tests"]
-
-    for base in targets:
+    for base in collect_loc_targets(is_standalone_repo):
         if not base.exists():
             continue
-        for p in sorted(base.rglob("*.rs")):
-            rel = p.relative_to(ROOT).as_posix()
-            lines = len(p.read_text(encoding="utf-8").splitlines())
+        for path in sorted(base.rglob("*.rs")):
+            rel = path.relative_to(ROOT).as_posix()
+            lines = len(path.read_text(encoding="utf-8").splitlines())
             checked += 1
             if lines >= HARD_LOC_LIMIT:
                 over.append((rel, lines))
@@ -156,17 +158,17 @@ def verify_strict_loc_ceilings(is_standalone_repo: bool) -> int:
 def main() -> None:
     muse_root, is_standalone = resolve_museai_root()
     panic_roots = (
-        [ROOT / "modules" / "muse-ai" / "src"]
+        sorted((ROOT / "modules").glob("*/src"))
         if is_standalone
-        else [ROOT / "src" / "modules" / "builtins" / "museai"]
+        else [ROOT / "src"]
     )
     zero_panic_files = verify_zero_prod_panics(panic_roots)
     verify_security_and_failover_contracts(muse_root)
     loc_files = verify_strict_loc_ceilings(is_standalone)
-    mode = "gateway-modules/muse-ai" if is_standalone else "toolcase-gateway/builtins/museai"
+    mode = "gateway-modules (all 6 Rust crates)" if is_standalone else "toolcase-gateway (full src/)"
     print(
-        f"[OK] verify_museai_invariants ({mode}): "
-        f"{zero_panic_files} files zero-prod-panic, 7 security/failover contracts locked, "
+        f"[OK] verify_museai_invariants [{mode}]: "
+        f"{zero_panic_files} prod files zero-panic, 7 security/failover contracts locked, "
         f"{loc_files} Rust files strictly < {HARD_LOC_LIMIT} LOC."
     )
 
