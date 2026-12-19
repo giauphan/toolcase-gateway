@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /*
  * Deterministic browser workflow checks for the embedded pages and modern UI shell.
- * Zero waitForTimeout sleeps: all assertions synchronize on explicit network/DOM/layout conditions.
+ * Zero fixed-delay sleeps: all assertions synchronize on explicit network/DOM/layout conditions.
  */
 "use strict";
 
