@@ -77,7 +77,12 @@ impl MuseSentinelClient {
 
         session
             .perform_client_handshake(&mut socket, &config.museai_notary_token)
-            .map_err(|e| io::Error::other(format!("Noise handshake error: {e}")))?;
+            .map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    format!("Noise handshake error: {e}"),
+                )
+            })?;
 
         Ok(Self {
             socket,
@@ -157,9 +162,10 @@ impl MuseSentinelClient {
                     }
                 }
                 ServiceFrameKind::Reset { code, reason } => {
-                    return Err(io::Error::other(format!(
-                        "Sentinel stream reset: code={code}, reason={reason}"
-                    )));
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionReset,
+                        format!("Sentinel stream reset: code={code}, reason={reason}"),
+                    ));
                 }
             }
         }

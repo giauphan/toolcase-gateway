@@ -115,6 +115,20 @@ pub fn encode_service_frame_body_chunk(stream_id: u64, chunk: &[u8]) -> Vec<u8> 
     output
 }
 
+pub fn encode_service_frame_reset(stream_id: u64, code: u32, reason: &str) -> Vec<u8> {
+    let mut reset = Vec::new();
+    if code != 0 {
+        write_varint_field(1, u64::from(code), &mut reset);
+    }
+    if !reason.is_empty() {
+        write_bytes_field(2, reason.as_bytes(), &mut reset);
+    }
+    let mut output = Vec::new();
+    write_varint_field(1, stream_id, &mut output);
+    write_bytes_field(5, &reset, &mut output);
+    output
+}
+
 pub fn encode_service_frame_request(stream_id: u64, request: &[u8]) -> Vec<u8> {
     let mut output = Vec::new();
     write_varint_field(1, stream_id, &mut output);

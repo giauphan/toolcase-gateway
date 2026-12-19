@@ -41,6 +41,17 @@ fn is_auth_refreshable_error(err: &io::Error) -> bool {
 pub(crate) const QUOTA_WEEKLY_COOLDOWN_SECS: u64 = 21_600;
 pub(crate) const QUOTA_DAILY_COOLDOWN_SECS: u64 = 10_800;
 pub(crate) const QUOTA_TRANSIENT_COOLDOWN_SECS: u64 = 1_800;
+const COLD_WAKE_AUTH_RETRY_BACKOFF_MS: u64 = 750;
+
+fn is_cvm_stream_or_handshake_reset_text(lower: &str) -> bool {
+    lower.contains("muse chat reset")
+        || lower.contains("sentinel stream reset")
+        || lower.contains("reset stream with code")
+        || lower.contains("cvm session")
+        || lower.contains("noise handshake error")
+        || lower.contains("muse websocket connection failed")
+        || lower.contains("muse vm session is not ready")
+}
 
 fn is_account_quota_or_missing_media_error(lower: &str) -> bool {
     lower.contains("rate limit")
@@ -98,7 +109,7 @@ pub(crate) fn quota_cooldown_secs(err: &io::Error) -> Option<u64> {
     Some(QUOTA_TRANSIENT_COOLDOWN_SECS)
 }
 
-pub(crate) fn is_retryable_account_error(err: &io::Error) -> bool {
+pub fn is_retryable_account_error(err: &io::Error) -> bool {
     if matches!(
         err.kind(),
         io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData
@@ -130,6 +141,7 @@ pub(crate) fn is_retryable_account_error(err: &io::Error) -> bool {
     }
     let lower = err.to_string().to_ascii_lowercase();
     is_account_quota_or_missing_media_error(&lower)
+        || is_cvm_stream_or_handshake_reset_text(&lower)
         || lower.contains("timed out")
         || lower.contains("timeout")
         || lower.contains("connection reset")
@@ -137,10 +149,12 @@ pub(crate) fn is_retryable_account_error(err: &io::Error) -> bool {
         || lower.contains("unexpected eof")
 }
 
-pub(crate) fn should_mark_account_cooldown(err: &io::Error) -> bool {
+pub fn should_mark_account_cooldown(err: &io::Error) -> bool {
     if matches!(
         err.kind(),
-        io::ErrorKind::PermissionDenied | io::ErrorKind::WouldBlock
+        io::ErrorKind::PermissionDenied
+            | io::ErrorKind::WouldBlock
+            | io::ErrorKind::ConnectionReset
     ) {
         return true;
     }
@@ -155,6 +169,7 @@ pub(crate) fn should_mark_account_cooldown(err: &io::Error) -> bool {
     }
     let lower = err.to_string().to_ascii_lowercase();
     is_account_quota_or_missing_media_error(&lower)
+        || is_cvm_stream_or_handshake_reset_text(&lower)
         || lower.contains("unauthorized")
         || lower.contains("vm offline")
 }
@@ -305,6 +320,81 @@ where
     }))
 }
 
+/// Executes a request across eligible accounts in `pool`, automatically marking capability-scoped
+/// or transient cooldowns and failing over on retryable errors (including CVM stream resets).
+pub fn dispatch_across_pool_with_runner<F>(
+    pool: &MuseAccountPool,
+    request_body: &[u8],
+    job_id_hint: Option<&str>,
+    artifact_wait: ArtifactWait,
+    mut runner: F,
+) -> io::Result<String>
+where
+    F: FnMut(&MuseAccountLease) -> io::Result<String>,
+{
+    let capability = PoolCapability::from(artifact_wait);
+    let max_attempts = pool.eligible_account_count(capability).clamp(1, 64);
+    let mut tried_ids = Vec::with_capacity(max_attempts);
+    let mut last_err: Option<io::Error> = None;
+
+    for _ in 0..max_attempts {
+        let lease = match acquire_account_with_wait(pool, &tried_ids, None, capability) {
+            Ok(l) => l,
+            Err(e) => {
+                if last_err.is_none() {
+                    last_err = Some(e);
+                }
+                break;
+            }
+        };
+        let acc_id = lease.account_id().to_string();
+        let acc_label = lease.account().label.clone();
+        crate::runtime::logger::log_message(
+            "INFO",
+            "museai_chat",
+            &format!(
+                "Acquired pooled Muse account id={} label='{}' cap={:?} strategy={} rr_enabled={}",
+                acc_id,
+                acc_label,
+                capability,
+                pool.rotation_strategy().as_str(),
+                pool.round_robin_enabled()
+            ),
+        );
+        match runner(&lease) {
+            Ok(resp) => {
+                if artifact_wait == ArtifactWait::Video {
+                    let (jid, sidx, dur) = extract_video_ledger_meta(request_body, job_id_hint);
+                    pool.record_video_clip_generated(&acc_id, &jid, sidx, dur);
+                }
+                return Ok(resp);
+            }
+            Err(err) if is_retryable_account_error(&err) => {
+                let mark_cd = should_mark_account_cooldown(&err);
+                let safe_err =
+                    crate::providers::museai::media::sanitize_api_error(&err.to_string());
+                crate::runtime::logger::log_message(
+                    "WARN",
+                    "museai_chat",
+                    &format!(
+                        "Pooled Muse account id={acc_id} label='{acc_label}' failed (cooldown={mark_cd}): {safe_err}; failing over to next account"
+                    ),
+                );
+                if mark_cd {
+                    apply_capability_scoped_cooldown(pool, &acc_id, artifact_wait, &err);
+                }
+                tried_ids.push(acc_id);
+                last_err = Some(err);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| {
+        io::Error::other("All Muse accounts failed during round-robin execution")
+    }))
+}
+
 pub fn request_museai_chat_completion_with_pool(
     request_body: &[u8],
     config: &Config,
@@ -349,6 +439,7 @@ pub fn request_museai_chat_completion_with_pool(
                     if effective_cfg.museai_cookie.trim().is_empty() {
                         return Err(err);
                     }
+                    maybe_pause_before_cold_wake_auth_retry(effective_cfg);
                     let fresh_cfg = bootstrap_museai_config_with_options(effective_cfg, true)?;
                     let _ = crate::providers::museai::skills::ensure_account_skills_bootstrapped(
                         "default",
@@ -393,76 +484,35 @@ pub fn request_museai_chat_completion_with_pool(
         }
     }
 
-    let max_attempts = pool.eligible_account_count(capability).clamp(1, 64);
-    let mut tried_ids = Vec::with_capacity(max_attempts);
-    let mut last_err: Option<io::Error> = None;
+    dispatch_across_pool_with_runner(
+        pool,
+        request_body,
+        job_id_hint.as_deref(),
+        artifact_wait,
+        |lease| {
+            run_leased_attempt(
+                pool,
+                lease,
+                request_body,
+                &prompt,
+                existing_thread_id.clone(),
+                job_id_hint.as_deref(),
+                config,
+                artifact_wait,
+            )
+        },
+    )
+}
 
-    for _ in 0..max_attempts {
-        let lease = match acquire_account_with_wait(pool, &tried_ids, None, capability) {
-            Ok(l) => l,
-            Err(e) => {
-                if last_err.is_none() {
-                    last_err = Some(e);
-                }
-                break;
-            }
-        };
-        let acc_id = lease.account_id().to_string();
-        let acc_label = lease.account().label.clone();
-        crate::runtime::logger::log_message(
-            "INFO",
-            "museai_chat",
-            &format!(
-                "Acquired pooled Muse account id={} label='{}' cap={:?} strategy={} rr_enabled={}",
-                acc_id,
-                acc_label,
-                capability,
-                pool.rotation_strategy().as_str(),
-                pool.round_robin_enabled()
-            ),
-        );
-        match run_leased_attempt(
-            pool,
-            &lease,
-            request_body,
-            &prompt,
-            existing_thread_id.clone(),
-            job_id_hint.as_deref(),
-            config,
-            artifact_wait,
-        ) {
-            Ok(resp) => {
-                if artifact_wait == ArtifactWait::Video {
-                    let (jid, sidx, dur) =
-                        extract_video_ledger_meta(request_body, job_id_hint.as_deref());
-                    pool.record_video_clip_generated(&acc_id, &jid, sidx, dur);
-                }
-                return Ok(resp);
-            }
-            Err(err) if is_retryable_account_error(&err) => {
-                let mark_cd = should_mark_account_cooldown(&err);
-                let safe_err =
-                    crate::providers::museai::media::sanitize_api_error(&err.to_string());
-                crate::runtime::logger::log_message(
-                    "WARN",
-                    "museai_chat",
-                    &format!(
-                        "Pooled Muse account id={acc_id} label='{acc_label}' failed (cooldown={mark_cd}): {safe_err}; failing over to next account"
-                    ),
-                );
-                if mark_cd {
-                    apply_capability_scoped_cooldown(pool, &acc_id, artifact_wait, &err);
-                }
-                tried_ids.push(acc_id);
-                last_err = Some(err);
-            }
-            Err(err) => return Err(err),
-        }
+fn maybe_pause_before_cold_wake_auth_retry(cfg: &Config) {
+    let base_check = if cfg.museai_base_url.trim().is_empty() {
+        "https://muse.ai"
+    } else {
+        cfg.museai_base_url.trim()
+    };
+    if !crate::providers::museai::transport::is_loopback_url(base_check) {
+        std::thread::sleep(Duration::from_millis(COLD_WAKE_AUTH_RETRY_BACKOFF_MS));
     }
-
-    Err(last_err.unwrap_or_else(|| {
-        io::Error::other("All Muse accounts failed during round-robin execution")
-    }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -507,6 +557,7 @@ fn run_leased_attempt(
                 if effective_cfg.museai_cookie.trim().is_empty() {
                     return Err(err);
                 }
+                maybe_pause_before_cold_wake_auth_retry(effective_cfg);
                 let (fresh_cfg, _) =
                     bootstrap_museai_config_for_lease(effective_cfg, pool, lease, true)?;
                 let _ = crate::providers::museai::skills::ensure_account_skills_bootstrapped(
@@ -532,8 +583,52 @@ fn run_leased_attempt(
 mod tests {
     use super::*;
     use crate::providers::museai::chat::{
-        apply_static_media_proxy, rewrite_proxy_url_for_static_media,
+        apply_static_media_proxy, classify_chat_stream_reset, rewrite_proxy_url_for_static_media,
     };
+
+    #[test]
+    fn cvm_reset_code_5_and_stream_resets_classify_retryable_and_cooldown() {
+        let typed_reset = classify_chat_stream_reset(5, "");
+        assert_eq!(typed_reset.kind(), io::ErrorKind::ConnectionReset);
+        assert_eq!(typed_reset.to_string(), "Muse chat reset code=5");
+        assert!(is_retryable_account_error(&typed_reset));
+        assert!(should_mark_account_cooldown(&typed_reset));
+
+        let legacy_other_reset = io::Error::other("Muse chat reset code=5");
+        assert!(is_retryable_account_error(&legacy_other_reset));
+        assert!(should_mark_account_cooldown(&legacy_other_reset));
+
+        let quota_reset = classify_chat_stream_reset(
+            5,
+            "You’ve reached your weekly video generation limit. Upgrade now to create more videos.",
+        );
+        assert_eq!(quota_reset.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(
+            quota_cooldown_secs(&quota_reset),
+            Some(QUOTA_WEEKLY_COOLDOWN_SECS)
+        );
+
+        let region_reset = classify_chat_stream_reset(
+            5,
+            "video generation is not available for the country/region this account is in",
+        );
+        assert_eq!(region_reset.kind(), io::ErrorKind::Unsupported);
+        assert!(is_retryable_account_error(&region_reset));
+
+        for msg in [
+            "Sentinel stream reset: code=5, reason=daemon restart",
+            "fs.raw reset stream with code 5: stream closed",
+            "Noise handshake error: WebSocket closed mid-handshake",
+            "Muse WebSocket connection failed: HTTP error: 503 Service Unavailable",
+        ] {
+            let err = io::Error::other(msg);
+            assert!(is_retryable_account_error(&err), "must retry on: {msg}");
+            assert!(
+                should_mark_account_cooldown(&err),
+                "must mark transient cooldown on: {msg}"
+            );
+        }
+    }
 
     #[test]
     fn quota_412_7d_and_region_errors_classify_and_fail_over_cleanly() {
