@@ -35,6 +35,8 @@ use toolcase_gateway::museai::video::{
 use toolcase_gateway::routes::route_request;
 use toolcase_gateway::storage::{DatabaseEngine, SqliteStorage, StorageRepository};
 
+static GW_STATE_ENV_LOCK: Mutex<()> = Mutex::new(());
+
 fn send_http(method: &str, path: &str, body: &[u8], store: &ConfigStore) -> (u16, Vec<u8>) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback");
     let addr = listener.local_addr().expect("local addr");
@@ -437,6 +439,7 @@ fn muse_video_2_single_clip_30s_planning_and_limit_classifiers_match_empirical_c
 
 #[test]
 fn muse_video_2_post_probe_i2v_auto_continuation_stitches_short_single_clip() {
+    let _env_guard = GW_STATE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let state_dir = std::env::temp_dir().join(format!("tg_v0190_v2fb_{}", uuid::Uuid::new_v4()));
     fs::create_dir_all(&state_dir).unwrap();
     std::env::set_var("GW_STATE_DIR", &state_dir);
@@ -593,6 +596,7 @@ fn thirty_account_pool_failover_reaches_past_16_cap_and_enforces_cooldown_clamps
 
 #[test]
 fn muse_chat_reset_code_5_and_cvm_stream_resets_fail_over_across_pool_e2e() {
+    let _env_guard = GW_STATE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = std::env::temp_dir().join(format!("tg_reset_c5_{}", uuid::Uuid::new_v4()));
     fs::create_dir_all(&dir).unwrap();
     std::env::set_var("GW_STATE_DIR", &dir);
