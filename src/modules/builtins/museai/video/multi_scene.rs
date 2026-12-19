@@ -120,21 +120,52 @@ fn media_direct_bypass_enabled() -> bool {
         })
 }
 
-fn download_clip_with_proxy(raw_url: &str, proxy: Option<&str>) -> Option<Vec<u8>> {
+/// Verifies ISO-BMFF (`ftyp` / `styp` / `moov`) container header magic bytes so HTML/JSON
+/// error pages or corrupted streams are never saved as `.mp4` clips.
+pub fn has_valid_mp4_ftyp_magic(bytes: &[u8]) -> bool {
+    if bytes.len() < 12 {
+        return false;
+    }
+    let box_len = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let box_tag = &bytes[4..8];
+    (box_len == 1 || box_len >= 8)
+        && matches!(
+            box_tag,
+            b"ftyp" | b"styp" | b"moov" | b"free" | b"skip" | b"wide"
+        )
+}
+
+pub fn download_remote_clip_bytes_capped(
+    raw_url: &str,
+    proxy: Option<&str>,
+    min_bytes: usize,
+    max_bytes: u64,
+) -> Option<Vec<u8>> {
     use std::io::Read;
-    let agent = crate::providers::museai::transport::ureq_agent_for_proxy_with_timeout(
+    let agent = crate::providers::museai::transport::ureq_agent_no_redirect_with_timeout(
         raw_url,
         proxy,
         std::time::Duration::from_secs(90),
     )
     .ok()?;
     let resp = agent.get(raw_url).call().ok()?;
-    let mut reader = resp.into_body().into_reader().take(MAX_REMOTE_CLIP_BYTES);
+    let mut reader = resp
+        .into_body()
+        .into_reader()
+        .take(max_bytes.saturating_add(1));
     let mut bytes = Vec::new();
-    if reader.read_to_end(&mut bytes).is_err() || bytes.len() < 1024 {
+    if reader.read_to_end(&mut bytes).is_err()
+        || bytes.len() < min_bytes
+        || (bytes.len() as u64) > max_bytes
+        || !has_valid_mp4_ftyp_magic(&bytes)
+    {
         return None;
     }
     Some(bytes)
+}
+
+fn download_clip_with_proxy(raw_url: &str, proxy: Option<&str>) -> Option<Vec<u8>> {
+    download_remote_clip_bytes_capped(raw_url, proxy, 1024, MAX_REMOTE_CLIP_BYTES)
 }
 
 pub(crate) fn try_cache_remote_clip(raw_url: &str, clip_job_id: &str, config: &Config) -> bool {

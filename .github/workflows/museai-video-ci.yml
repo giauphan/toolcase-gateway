@@ -26,11 +26,15 @@ on:
       - "tests/large_video_and_external_auth_e2e.rs"
       - "tests/muse_skill_and_video_memory_e2e.rs"
       - "tests/video_weekly_limit_and_video2_v0190_e2e.rs"
+      - "tests/muse_security_failover_concurrency_e2e.rs"
+      - "tests/muse_media_bounds_and_deferred_reset_e2e.rs"
+      - "tests/gateway_core_auth_and_sqlite_isolation_e2e.rs"
       - "tests/ui_design_system_tests.rs"
       - "tests/uiux/**"
       - "scripts/muse_*.py"
       - "scripts/test_muse_*.py"
       - "scripts/verify_muse_multithread_smoke.py"
+      - "scripts/verify_museai_invariants.py"
       - ".github/workflows/museai-video-ci.yml"
   pull_request:
     branches:
@@ -51,11 +55,15 @@ on:
       - "tests/large_video_and_external_auth_e2e.rs"
       - "tests/muse_skill_and_video_memory_e2e.rs"
       - "tests/video_weekly_limit_and_video2_v0190_e2e.rs"
+      - "tests/muse_security_failover_concurrency_e2e.rs"
+      - "tests/muse_media_bounds_and_deferred_reset_e2e.rs"
+      - "tests/gateway_core_auth_and_sqlite_isolation_e2e.rs"
       - "tests/ui_design_system_tests.rs"
       - "tests/uiux/**"
       - "scripts/muse_*.py"
       - "scripts/test_muse_*.py"
       - "scripts/verify_muse_multithread_smoke.py"
+      - "scripts/verify_museai_invariants.py"
       - ".github/workflows/museai-video-ci.yml"
   workflow_dispatch:
 
@@ -99,11 +107,15 @@ jobs:
             scripts/muse_vm_cron.py \
             scripts/muse_vm_checker.py \
             scripts/muse_studio_pool_filter.py \
-            scripts/muse_studio_recycler.py
+            scripts/muse_studio_recycler.py \
+            scripts/muse_gateway_sync.py \
+            scripts/verify_museai_invariants.py
+          python3 scripts/verify_museai_invariants.py
           python3 -m unittest \
             scripts/test_muse_vm_cron.py \
             scripts/test_muse_studio_pool_filter.py \
-            scripts/test_museai_config.py -v
+            scripts/test_museai_config.py \
+            scripts/test_muse_gateway_sync_and_invariants.py -v
           python3 - <<'PY'
           import pathlib, sys
 
@@ -153,7 +165,8 @@ jobs:
               "src/config/hydration.rs",
               "src/features/auth",
               "src/features/dashboard",
-              "src/routes/muse.rs",
+              "src",
+              "tests",
               "tests/muse_video_pipeline_e2e.rs",
               "tests/large_video_and_external_auth_e2e.rs",
               "tests/muse_skill_and_video_memory_e2e.rs",
@@ -221,6 +234,9 @@ jobs:
           cargo test --locked --test large_video_and_external_auth_e2e -- --nocapture
           cargo test --locked --test muse_skill_and_video_memory_e2e -- --nocapture
           cargo test --locked --test video_weekly_limit_and_video2_v0190_e2e -- --nocapture
+          cargo test --locked --test muse_security_failover_concurrency_e2e -- --nocapture
+          cargo test --locked --test muse_media_bounds_and_deferred_reset_e2e -- --nocapture
+          cargo test --locked --test gateway_core_auth_and_sqlite_isolation_e2e -- --nocapture
           cargo test --locked --test ui_design_system_tests -- --nocapture
 
       - name: Run Muse & multi-scene video_template integration suites

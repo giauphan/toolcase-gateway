@@ -8,7 +8,10 @@ mod stream;
 
 pub use crate::providers::museai::media::ArtifactWait;
 pub use executor::{classify_chat_stream_reset, request_museai_chat_completion};
-pub use media_sync::{MUSE_POST_COMPLETION_IMAGE_WAIT_SECS, MUSE_POST_COMPLETION_WAIT_SECS};
+pub use media_sync::{
+    process_deferred_media_frame, DeferredFrameOutcome, MediaKind,
+    MUSE_POST_COMPLETION_IMAGE_WAIT_SECS, MUSE_POST_COMPLETION_WAIT_SECS,
+};
 pub use parser::{
     classify_muse_limit_text, explicit_video_refusal, extract_video_url_from_stream,
     find_image_url_in_json, find_video_url_in_json, is_content_policy_refusal,

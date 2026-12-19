@@ -248,11 +248,14 @@ fn deliver_webhook_blocking(
             bypass_proxy,
             proxy_url: None,
             timeout_global: Some(WEBHOOK_HTTP_TIMEOUT),
-            ..Default::default()
+            max_redirects: 0,
+            http_status_as_error: false,
         })
         .unwrap_or_else(|_| {
-            let mut builder =
-                ureq::Agent::config_builder().timeout_global(Some(WEBHOOK_HTTP_TIMEOUT));
+            let mut builder = ureq::Agent::config_builder()
+                .timeout_global(Some(WEBHOOK_HTTP_TIMEOUT))
+                .max_redirects(0)
+                .http_status_as_error(false);
             if bypass_proxy {
                 builder = builder.proxy(None);
             }

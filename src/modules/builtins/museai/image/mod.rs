@@ -21,9 +21,9 @@ pub use media::{
 };
 pub use request::{parse_and_validate_image_request, ValidatedImageRequest};
 pub use service::{
-    create_image, create_image_with_completion, create_image_with_pool, image_job_response,
-    submit_image, submit_image_with_completion, submit_image_with_completion_and_queue,
-    submit_image_with_pool,
+    create_image, create_image_with_completion, create_image_with_pool,
+    download_remote_image_bytes_capped, image_job_response, submit_image,
+    submit_image_with_completion, submit_image_with_completion_and_queue, submit_image_with_pool,
 };
 pub use url::{
     build_image_prompt, explicit_image_refusal, extract_image_url_from_text,
