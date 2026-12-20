@@ -19,7 +19,6 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 from pathlib import Path
-import re
 import sqlite3
 import sys
 from typing import Any, Callable, Mapping
@@ -29,7 +28,11 @@ if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
 from muse_studio_recycler import (  # noqa: E402
+    collect_active_order_emails,
     ensure_studio_pool_reserved_in_shop,
+    extract_hatch_sess_from_text,
+    load_shop_sold_or_ordered_identities,
+    purge_evicted_account_thread_files,
     remove_from_recycle_ledger,
     reserve_1b_for_studio,
 )
@@ -43,7 +46,6 @@ from muse_vm_checker import (  # noqa: E402
 ALLOWED_STUDIO_TOKEN_TIERS = frozenset({"1B", "2B"})
 DEFAULT_SHOP_DB_PATH = Path("/home/ubuntu/projects/tg-shop-workflow/data/shop.db")
 _LOOPBACK_HTTP_SCHEME = "http"
-_HATCH_SESS_RE = re.compile(r"(?:^|;\s*)hatch_sess=([^;\s]+)")
 _ZERO_BALANCE_PREFIXES = ("0b", "0 token", "0.0b", "free plan", "0 left")
 _PERMANENT_DEAD_COOKIE_REASONS = frozenset(
     {
@@ -97,8 +99,7 @@ class _ReplenishContext:
 
 def extract_hatch_sess_token(cookie_header: str) -> str:
     """Extract raw `hatch_sess` token value from a Cookie header for deduplication."""
-    match = _HATCH_SESS_RE.search(cookie_header or "")
-    return match.group(1).strip() if match else ""
+    return extract_hatch_sess_from_text(cookie_header)
 
 
 def is_permanent_cookie_failure(reason: str) -> bool:
@@ -289,68 +290,6 @@ def _evaluate_account_for_eviction(
     return False
 
 
-def _collect_sold_inventory_markers(sc: sqlite3.Connection) -> tuple[set[str], set[str]]:
-    inv_cols = {str(r[1]) for r in sc.execute("PRAGMA table_info(inventory)").fetchall()}
-    if not inv_cols:
-        return set(), set()
-    swap_expr = "COALESCE(swapped_to_email, '')" if "swapped_to_email" in inv_cols else "''"
-    cred_expr = "COALESCE(credentials, '')" if "credentials" in inv_cols else "''"
-    rows = sc.execute(
-        f"SELECT COALESCE(email, ''), {swap_expr}, {cred_expr} "
-        "FROM inventory WHERE UPPER(COALESCE(status, ''))='SOLD' OR order_id IS NOT NULL"
-    ).fetchall()
-    emails: set[str] = set()
-    tokens: set[str] = set()
-    for raw_em, raw_swap, raw_cred in rows:
-        for val in (raw_em, raw_swap):
-            clean = str(val or "").strip().lower()
-            if "@" in clean:
-                emails.add(clean)
-        cred_str = str(raw_cred or "")
-        first = cred_str.split("|", 1)[0].strip().lower()
-        if "@" in first and " " not in first and "://" not in first:
-            emails.add(first)
-        tok = extract_hatch_sess_token(cred_str)
-        if tok:
-            tokens.add(tok)
-    return emails, tokens
-
-
-def _collect_active_order_emails(sc: sqlite3.Connection) -> set[str]:
-    ord_cols = {str(r[1]) for r in sc.execute("PRAGMA table_info(orders)").fetchall()}
-    if "customer_input" not in ord_cols:
-        return set()
-    status_clause = (
-        "AND UPPER(COALESCE(status, '')) NOT IN ('EXPIRED', 'REFUNDED')"
-        if "status" in ord_cols
-        else ""
-    )
-    rows = sc.execute(
-        f"SELECT customer_input FROM orders WHERE customer_input IS NOT NULL AND customer_input != '' {status_clause}"
-    ).fetchall()
-    emails: set[str] = set()
-    for (raw_inp,) in rows:
-        for part in str(raw_inp or "").split("|"):
-            clean = part.strip().lower()
-            if "@" in clean and " " not in clean and "://" not in clean:
-                emails.add(clean)
-    return emails
-
-
-def _load_shop_sold_or_ordered_identities(shop_db: Path | None) -> tuple[set[str], set[str]]:
-    """Return `(sold_emails, sold_hatch_tokens)` for all SOLD or order-attached rows in `shop.db`."""
-    if shop_db is None or not shop_db.is_file():
-        return set(), set()
-    try:
-        with closing(sqlite3.connect(shop_db.resolve(), timeout=5.0)) as sc:
-            sc.execute("PRAGMA query_only = ON")
-            sold_emails, sold_tokens = _collect_sold_inventory_markers(sc)
-            sold_emails.update(_collect_active_order_emails(sc))
-            return sold_emails, sold_tokens
-    except (sqlite3.Error, OSError):
-        return set(), set()
-
-
 def _is_account_sold_in_shop(
     acc: Mapping[str, Any],
     sold_emails: set[str],
@@ -361,28 +300,6 @@ def _is_account_sold_in_shop(
         return True
     tok = extract_hatch_sess_token(str(acc.get("cookie") or ""))
     return bool(tok and tok in sold_tokens)
-
-
-def _purge_evicted_account_thread_files(state_dir: Path | None, evicted_ids: set[str]) -> int:
-    """Delete persisted `.gw_state/threads/thread-*.json` records belonging to evicted account IDs."""
-    if state_dir is None or not evicted_ids:
-        return 0
-    threads_dir = state_dir / "threads"
-    if not threads_dir.is_dir():
-        return 0
-    removed = 0
-    for fp in threads_dir.glob("*.json"):
-        try:
-            rec = json.loads(fp.read_text(encoding="utf-8"))
-        except (ValueError, OSError):
-            continue
-        if isinstance(rec, dict) and str(rec.get("account_id") or "").strip() in evicted_ids:
-            try:
-                fp.unlink()
-                removed += 1
-            except OSError:
-                continue
-    return removed
 
 
 def _mark_sold_in_muse_state_db(mconn: sqlite3.Connection | None, sold_labels: list[str]) -> None:
@@ -408,7 +325,7 @@ def evict_ineligible_studio_accounts(
     if not accounts:
         return [], [], []
 
-    sold_emails, sold_tokens = _load_shop_sold_or_ordered_identities(shop_db)
+    sold_emails, sold_tokens = load_shop_sold_or_ordered_identities(shop_db)
     muse_db = (muse_reg_dir / "cache" / "muse_state.db") if muse_reg_dir is not None else None
     has_muse_db = muse_db is not None and muse_db.is_file()
     if not has_muse_db and not sold_emails and not sold_tokens:
@@ -453,7 +370,7 @@ def evict_ineligible_studio_accounts(
     if evicted_labels:
         remove_from_recycle_ledger(evicted_labels, state_dir=state_dir)
     if evicted_ids:
-        _purge_evicted_account_thread_files(state_dir, set(evicted_ids))
+        purge_evicted_account_thread_files(state_dir, set(evicted_ids))
     if shop_db is not None and shop_db.is_file() and kept:
         kept_emails = [str(a.get("label") or "").strip().lower() for a in kept]
         ensure_studio_pool_reserved_in_shop(kept_emails, shop_db=shop_db, state_dir=state_dir)
@@ -477,7 +394,7 @@ def _load_shop_inventory_sets(shop_db: Path) -> tuple[set[str], set[str]]:
                     clean = str(val or "").strip().lower()
                     if "@" in clean:
                         sold_or_resv.add(clean)
-            sold_or_resv.update(_collect_active_order_emails(sc))
+            sold_or_resv.update(collect_active_order_emails(sc))
             avail_emails = {
                 (r[0] or "").strip().lower()
                 for r in sc.execute(
