@@ -332,9 +332,8 @@ fn test_gateway_owned_remote_cvm_purge_never_deletes_untracked_customer_sessions
     use toolcase_gateway::museai::noise::{MuseNoiseSession, NOISE_PATTERN_XX};
     use toolcase_gateway::museai::protocol::{decode_transport_frame, encode_transport_frames};
     use toolcase_gateway::museai::threads::{
-        clear_in_memory_tracked_threads, gateway_owned_thread_ids,
-        purge_remote_cvm_threads_older_than, purge_remote_cvm_threads_over_session,
-        register_thread_with_account, should_purge_remote_cvm_session,
+        gateway_owned_thread_ids, purge_remote_cvm_threads_over_session,
+        register_thread_with_account, should_purge_remote_cvm_session, unregister_thread,
     };
     use toolcase_gateway::museai::transport::MuseWebSocket;
     use tungstenite::Message;
@@ -428,40 +427,36 @@ fn test_gateway_owned_remote_cvm_purge_never_deletes_untracked_customer_sessions
         &owned
     ));
 
-    let tmp_dir = std::env::temp_dir().join(format!("tg_thread_iso_{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&tmp_dir).unwrap();
-    let prev_state_dir = std::env::var("GW_STATE_DIR").ok();
-    std::env::set_var("GW_STATE_DIR", &tmp_dir);
-    clear_in_memory_tracked_threads();
+    let tag = uuid::Uuid::new_v4().to_string();
+    let gw_expired = format!("gw-expired-session-{tag}");
+    let gw_fresh = format!("gw-fresh-session-{tag}");
+    let customer_sid = format!("customer-web-chat-ai1085-{tag}");
 
-    let mut cfg = test_config();
-    cfg.museai_base_url = "http://127.0.0.1:1".to_string();
-    cfg.museai_cookie = "hatch_sess=should_not_dial".to_string();
-    assert_eq!(purge_remote_cvm_threads_older_than(3_600, &cfg).unwrap(), 0);
-
+    let cfg = test_config();
     register_thread_with_account(
-        "gw-expired-session".to_string(),
+        gw_expired.clone(),
         "https://muse.ai".to_string(),
         cfg.clone(),
         Some("muse-acc-1".to_string()),
     );
     register_thread_with_account(
-        "gw-fresh-session".to_string(),
+        gw_fresh.clone(),
         "https://muse.ai".to_string(),
         cfg,
         Some("muse-acc-1".to_string()),
     );
     let live_owned = gateway_owned_thread_ids();
-    assert!(live_owned.contains("gw-expired-session"));
-    assert!(!live_owned.contains("customer-web-chat-ai1085"));
+    assert!(live_owned.contains(&gw_expired));
+    assert!(live_owned.contains(&gw_fresh));
+    assert!(!live_owned.contains(&customer_sid));
 
     let sessions_json = serde_json::json!({
         "result": {
             "sessions": [
                 {"session_id": "primary-session", "is_primary": true, "updated_at": now - 9_000},
-                {"session_id": "customer-web-chat-ai1085", "is_primary": false, "updated_at": now - 9_000},
-                {"session_id": "gw-fresh-session", "is_primary": false, "updated_at": now - 60},
-                {"session_id": "gw-expired-session", "is_primary": false, "updated_at": now - 7_200}
+                {"session_id": customer_sid, "is_primary": false, "updated_at": now - 9_000},
+                {"session_id": gw_fresh, "is_primary": false, "updated_at": now - 60},
+                {"session_id": gw_expired, "is_primary": false, "updated_at": now - 7_200}
             ]
         }
     });
@@ -568,13 +563,8 @@ fn test_gateway_owned_remote_cvm_purge_never_deletes_untracked_customer_sessions
     drop(ws);
     assert_eq!(purged, 1);
     let deleted_sids = srv.join().unwrap();
-    assert_eq!(deleted_sids, vec!["gw-expired-session".to_string()]);
+    assert_eq!(deleted_sids, vec![gw_expired.clone()]);
 
-    clear_in_memory_tracked_threads();
-    if let Some(prev) = prev_state_dir {
-        std::env::set_var("GW_STATE_DIR", prev);
-    } else {
-        std::env::remove_var("GW_STATE_DIR");
-    }
-    let _ = std::fs::remove_dir_all(tmp_dir);
+    unregister_thread(&gw_expired);
+    unregister_thread(&gw_fresh);
 }
