@@ -1,4 +1,8 @@
 // GW_STATE_DIR changes below must stay in a single-test integration binary.
+use toolcase_gateway::config::Config;
+use toolcase_gateway::museai::threads::{
+    clear_in_memory_tracked_threads, gateway_owned_thread_ids, purge_remote_cvm_threads_older_than,
+};
 use toolcase_gateway::museai::{load_video_job, save_video_job, VideoJobRecord};
 
 #[test]
@@ -9,6 +13,19 @@ fn cleanup_expired_video_jobs_removes_only_eligible_records() {
         uuid::Uuid::new_v4()
     ));
     std::env::set_var("GW_STATE_DIR", &state_dir);
+    clear_in_memory_tracked_threads();
+
+    // Empty gateway_owned_thread_ids() must short-circuit without dialing remote CVM
+    assert!(gateway_owned_thread_ids().is_empty());
+    let no_dial_cfg = Config {
+        museai_base_url: "http://127.0.0.1:1".into(),
+        museai_cookie: "hatch_sess=should_not_dial_when_empty".into(),
+        ..Config::default()
+    };
+    assert_eq!(
+        purge_remote_cvm_threads_older_than(3_600, &no_dial_cfg).unwrap(),
+        0
+    );
 
     let expired_id = format!("video-expired-{}", uuid::Uuid::new_v4());
     let pinned_id = format!("video-pinned-{}", uuid::Uuid::new_v4());
@@ -76,6 +93,7 @@ fn cleanup_expired_video_jobs_removes_only_eligible_records() {
         ..Default::default()
     })
     .unwrap();
+    assert!(gateway_owned_thread_ids().contains("thread-mock-expired"));
 
     let (_threads_cleaned, jobs_cleaned) = toolcase_gateway::museai::cleanup_cycle_once();
     assert!(jobs_cleaned >= 1);

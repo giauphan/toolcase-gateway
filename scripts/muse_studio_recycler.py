@@ -1,24 +1,36 @@
-"""Cohesive 7-day recycle manager for 1B/2B Muse accounts borrowed from shopbot into Studio pool.
+"""Cohesive 7-day recycle & shop.db Studio isolation manager for 1B/2B Muse accounts.
 
 Lifecycle:
-  1. Borrowed from shop.db AVAILABLE -> marked RESERVED (never sold while in Studio).
-  2. When weekly video limit hits (or account is retired from Studio), gateway auto-cleanup
-     clears chats/threads and recycler parks the account in COOLDOWN_7D for 7 full days.
-  3. After 7 full days (weekly limit reset), recycler restores the shop.db row back to AVAILABLE.
+  1. Borrowed from shop.db AVAILABLE -> marked RESERVED under dedicated STUDIO_RESERVE_SENTINEL
+     ('9999-12-29T23:59:59', isolated from shopbot's '9999-12-31T23:59:59' 4B/30B upgrade lock).
+  2. Any SOLD or order-attached row in shop.db (email, swapped_to_email, credentials hatch_sess,
+     or active orders.customer_input) is immediately identified for eviction and purged from
+     the recycle ledger and .gw_state/threads/.
+  3. After 7 full days in COOLDOWN_7D, recycler restores unsold RESERVED rows back to AVAILABLE.
 """
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 from typing import Any
 
 RECYCLE_COOLDOWN_DAYS = 7
 LEDGER_FILENAME = "studio_recycled_1b.json"
+STUDIO_RESERVE_SENTINEL = "9999-12-29T23:59:59"
+LEGACY_UPGRADE_SENTINEL = "9999-12-31T23:59:59"
+_HATCH_SESS_RE = re.compile(r"(?:^|;\s*)hatch_sess=([^;\s]+)")
+
+
+def extract_hatch_sess_from_text(raw_text: str) -> str:
+    match = _HATCH_SESS_RE.search(raw_text or "")
+    return match.group(1).strip() if match else ""
 
 
 def _load_ledger(ledger_path: Path) -> dict[str, dict[str, Any]]:
@@ -46,7 +58,7 @@ def reserve_1b_for_studio(
     state_dir: Path,
     now: datetime | None = None,
 ) -> bool:
-    """Atomically reserve an unsold AVAILABLE row in shop.db and record it in the recycle ledger."""
+    """Atomically reserve an unsold AVAILABLE row in shop.db under 9999-12-29T23:59:59 and record it."""
     clean = (email or "").strip().lower()
     if not clean or not shop_db.exists():
         return False
@@ -55,9 +67,9 @@ def reserve_1b_for_studio(
     try:
         with closing(sqlite3.connect(shop_db.resolve(), timeout=5.0)) as sc:
             cur = sc.execute(
-                "UPDATE inventory SET status='RESERVED', reserved_until='9999-12-31T23:59:59' "
+                "UPDATE inventory SET status='RESERVED', reserved_until=? "
                 "WHERE LOWER(email)=? AND status='AVAILABLE' AND order_id IS NULL",
-                (clean,),
+                (STUDIO_RESERVE_SENTINEL, clean),
             )
             sc.commit()
             reserved = cur.rowcount > 0
@@ -74,6 +86,157 @@ def reserve_1b_for_studio(
         }
         _save_ledger(ledger_path, ledger)
     return reserved
+
+
+def ensure_studio_pool_reserved_in_shop(
+    emails: Iterable[str],
+    *,
+    shop_db: Path,
+    state_dir: Path | None = None,
+    now: datetime | None = None,
+) -> int:
+    """Self-heal any unsold active Studio pool rows in shop.db to RESERVED (9999-12-29T23:59:59)."""
+    clean_emails = sorted({(e or "").strip().lower() for e in emails if e and "@" in e})
+    if not clean_emails or not shop_db.is_file():
+        return 0
+    now_dt = now or datetime.now(timezone.utc)
+    locked: list[str] = []
+    try:
+        with closing(sqlite3.connect(shop_db.resolve(), timeout=5.0)) as sc:
+            for em in clean_emails:
+                cur = sc.execute(
+                    "UPDATE inventory SET status='RESERVED', reserved_until=? "
+                    "WHERE LOWER(email)=? AND order_id IS NULL "
+                    "AND (status='AVAILABLE' OR (status='RESERVED' AND reserved_until=?))",
+                    (STUDIO_RESERVE_SENTINEL, em, LEGACY_UPGRADE_SENTINEL),
+                )
+                if cur.rowcount > 0:
+                    locked.append(em)
+            if locked:
+                sc.commit()
+    except (sqlite3.Error, OSError):
+        return 0
+    if locked and state_dir is not None:
+        ledger_path = state_dir / LEDGER_FILENAME
+        ledger = _load_ledger(ledger_path)
+        changed = False
+        for em in locked:
+            if em not in ledger:
+                ledger[em] = {
+                    "email": em,
+                    "status": "IN_STUDIO",
+                    "pulled_at": now_dt.isoformat(),
+                    "cooldown_until": None,
+                }
+                changed = True
+        if changed:
+            _save_ledger(ledger_path, ledger)
+    return len(locked)
+
+
+def remove_from_recycle_ledger(
+    emails: Iterable[str],
+    *,
+    state_dir: Path | None,
+) -> int:
+    """Remove sold or permanently evicted accounts from studio_recycled_1b.json."""
+    if state_dir is None:
+        return 0
+    clean_emails = {(e or "").strip().lower() for e in emails if e and "@" in e}
+    if not clean_emails:
+        return 0
+    ledger_path = state_dir / LEDGER_FILENAME
+    ledger = _load_ledger(ledger_path)
+    if not ledger:
+        return 0
+    removed = sum(1 for em in clean_emails if ledger.pop(em, None) is not None)
+    if removed > 0:
+        _save_ledger(ledger_path, ledger)
+    return removed
+
+
+def collect_active_order_emails(sc: sqlite3.Connection) -> set[str]:
+    ord_cols = {str(r[1]) for r in sc.execute("PRAGMA table_info(orders)").fetchall()}
+    if "customer_input" not in ord_cols:
+        return set()
+    status_clause = (
+        "AND UPPER(COALESCE(status, '')) NOT IN ('EXPIRED', 'REFUNDED')"
+        if "status" in ord_cols
+        else ""
+    )
+    rows = sc.execute(
+        f"SELECT customer_input FROM orders WHERE customer_input IS NOT NULL AND customer_input != '' {status_clause}"
+    ).fetchall()
+    emails: set[str] = set()
+    for (raw_inp,) in rows:
+        for part in str(raw_inp or "").split("|"):
+            clean = part.strip().lower()
+            if "@" in clean and " " not in clean and "://" not in clean:
+                emails.add(clean)
+    return emails
+
+
+def _collect_sold_inventory_markers(sc: sqlite3.Connection) -> tuple[set[str], set[str]]:
+    inv_cols = {str(r[1]) for r in sc.execute("PRAGMA table_info(inventory)").fetchall()}
+    if not inv_cols:
+        return set(), set()
+    swap_expr = "COALESCE(swapped_to_email, '')" if "swapped_to_email" in inv_cols else "''"
+    cred_expr = "COALESCE(credentials, '')" if "credentials" in inv_cols else "''"
+    rows = sc.execute(
+        f"SELECT COALESCE(email, ''), {swap_expr}, {cred_expr} "
+        "FROM inventory WHERE UPPER(COALESCE(status, ''))='SOLD' OR order_id IS NOT NULL"
+    ).fetchall()
+    emails: set[str] = set()
+    tokens: set[str] = set()
+    for raw_em, raw_swap, raw_cred in rows:
+        for val in (raw_em, raw_swap):
+            clean = str(val or "").strip().lower()
+            if "@" in clean:
+                emails.add(clean)
+        cred_str = str(raw_cred or "")
+        first = cred_str.split("|", 1)[0].strip().lower()
+        if "@" in first and " " not in first and "://" not in first:
+            emails.add(first)
+        tok = extract_hatch_sess_from_text(cred_str)
+        if tok:
+            tokens.add(tok)
+    return emails, tokens
+
+
+def load_shop_sold_or_ordered_identities(shop_db: Path | None) -> tuple[set[str], set[str]]:
+    """Return `(sold_emails, sold_hatch_tokens)` for all SOLD or order-attached rows in `shop.db`."""
+    if shop_db is None or not shop_db.is_file():
+        return set(), set()
+    try:
+        with closing(sqlite3.connect(shop_db.resolve(), timeout=5.0)) as sc:
+            sc.execute("PRAGMA query_only = ON")
+            sold_emails, sold_tokens = _collect_sold_inventory_markers(sc)
+            sold_emails.update(collect_active_order_emails(sc))
+            return sold_emails, sold_tokens
+    except (sqlite3.Error, OSError):
+        return set(), set()
+
+
+def purge_evicted_account_thread_files(state_dir: Path | None, evicted_ids: set[str]) -> int:
+    """Delete persisted `.gw_state/threads/thread-*.json` records belonging to evicted account IDs."""
+    if state_dir is None or not evicted_ids:
+        return 0
+    threads_dir = state_dir / "threads"
+    if not threads_dir.is_dir():
+        return 0
+    removed = 0
+    for fp in threads_dir.glob("*.json"):
+        try:
+            rec = json.loads(fp.read_text(encoding="utf-8"))
+        except (ValueError, OSError):
+            continue
+        if isinstance(rec, dict) and str(rec.get("account_id") or "").strip() in evicted_ids:
+            try:
+                fp.unlink()
+                removed += 1
+            except OSError:
+                continue
+    return removed
 
 
 def mark_recycled_1b_cooldown(
@@ -137,8 +300,9 @@ def reconcile_recycled_1b_returns(
                     continue
                 cur = sc.execute(
                     "UPDATE inventory SET status='AVAILABLE', reserved_until=NULL "
-                    "WHERE LOWER(email)=? AND status='RESERVED' AND order_id IS NULL",
-                    (em,),
+                    "WHERE LOWER(email)=? AND status='RESERVED' AND order_id IS NULL "
+                    "AND COALESCE(reserved_until, '') IN (?, '', ?)",
+                    (em, STUDIO_RESERVE_SENTINEL, LEGACY_UPGRADE_SENTINEL),
                 )
                 if cur.rowcount > 0:
                     returned.append(em)

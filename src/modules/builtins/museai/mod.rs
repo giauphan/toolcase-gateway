@@ -64,10 +64,12 @@ pub use skills::{
 pub use threads::spawn_muse_thread;
 pub use threads::{
     cleanup_cycle_once, cleanup_cycle_with_config, cleanup_cycle_with_ttl,
-    delete_cvm_session_over_noise, delete_muse_thread, extract_session_timestamp,
-    get_cleanup_stats, purge_remote_cvm_threads_older_than, register_thread, start_cleanup_worker,
-    start_cleanup_worker_with_interval, start_cleanup_worker_with_store, unregister_thread,
-    CleanupStats,
+    clear_in_memory_tracked_threads, delete_cvm_session_over_noise, delete_muse_thread,
+    extract_session_timestamp, gateway_owned_account_ids, gateway_owned_thread_ids,
+    get_cleanup_stats, purge_remote_cvm_threads_older_than, purge_remote_cvm_threads_over_session,
+    register_thread, register_thread_with_account, should_purge_remote_cvm_session,
+    start_cleanup_worker, start_cleanup_worker_with_interval, start_cleanup_worker_with_store,
+    unregister_thread, CleanupStats,
 };
 pub use transport::send_museai_request;
 pub use video::build_video_prompt;

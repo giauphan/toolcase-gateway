@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Cronjob orchestrator: verifies Muse AI accounts, updates GW_MUSEAI_VM_ID,
-evicts blank 0B accounts, replenishes only funded old 1B/2B accounts, flags
-permanently dead saved cookies in muse_state.db, and syncs active/inactive
-states with Toolcase Gateway.
+evicts SOLD/ordered shop.db accounts & blank 0B accounts, replenishes only
+funded old 1B/2B accounts locked under 9999-12-29T23:59:59, flags permanently
+dead saved cookies in muse_state.db, and syncs active/inactive states with
+Toolcase Gateway.
 """
 
 from __future__ import annotations
@@ -35,6 +36,7 @@ from muse_gateway_sync import (  # noqa: E402
     sync_standalone_muse_pool as _sync_standalone_muse_pool,
     write_text_atomic_0600 as _write_text_atomic_0600,
 )
+import muse_studio_pool_filter as _pool_filter  # noqa: E402
 from muse_studio_pool_filter import (  # noqa: E402
     evict_ineligible_studio_accounts,
     reconcile_dead_pool_cookies_in_state_db,
@@ -70,6 +72,18 @@ _GATEWAY_DB_NAME = "gateway.db"
 _UNMETERED_TAG = "~unmetered:"
 _MUSE_UNMETERED_TAG = "~muse~unmetered:"
 _LOOPBACK_HTTP_SCHEME = "http"
+_BLOCKED_DIRECT_FALLBACK_HOSTS = (
+    "surfshark.",
+    "totallyacdn.",
+    "windscribe.",
+    "bifrostnetwork.",
+    "oxylabs.",
+    "brightdata.",
+    "dataimpulse.",
+    "smartproxy.",
+    "iproyal.",
+    "evomi.",
+)
 
 
 @dataclass
@@ -130,6 +144,15 @@ def update_env_file_atomic(path: Path, updates: dict[str, str]) -> None:
     _write_text_atomic_0600(path, "\n".join(out_lines) + "\n")
 
 
+def _normalize_fallback_proxy_url(url: str) -> str | None:
+    ul = url.lower()
+    if any(host in ul for host in _BLOCKED_DIRECT_FALLBACK_HOSTS):
+        return None
+    if ul.startswith(("socks5://127.0.0.1:279", "socks5h://127.0.0.1:279")):
+        url = f"{_LOOPBACK_HTTP_SCHEME}://" + url.split("://", 1)[1]
+    return url if url.lower().startswith(("http://", "https://")) else None
+
+
 def load_us_proxies_from_db(db_path: Path) -> list[str]:
     try:
         resolved_path = db_path.resolve()
@@ -155,11 +178,8 @@ def load_us_proxies_from_db(db_path: Path) -> list[str]:
                 continue
     except sqlite3.Error:
         return []
-    blocked_vpn = ("surfshark.", "totallyacdn.", "windscribe.")
-    non_vpn = [u for u in proxies if not any(v in u.lower() for v in blocked_vpn)]
-    pool = non_vpn if non_vpn else proxies
-    pool.sort(key=lambda u: 0 if ("bifrost" in u.lower() or "resi" in u.lower()) else 1)
-    return pool[:4]
+    normalized = [norm for u in proxies if (norm := _normalize_fallback_proxy_url(u)) is not None]
+    return normalized[:4]
 
 
 def _resolve_gateway_url(gateway_url: str | None, env: dict[str, str]) -> str:
@@ -180,7 +200,7 @@ def _resolve_gateway_url(gateway_url: str | None, env: dict[str, str]) -> str:
 def _rewrite_muse_unmetered_proxy(url_val: Any) -> str | None:
     if (
         isinstance(url_val, str)
-        and "residential~" in url_val
+        and ("residential~" in url_val or "bridge_resi~" in url_val)
         and _UNMETERED_TAG in url_val
         and _MUSE_UNMETERED_TAG not in url_val
     ):
@@ -279,7 +299,7 @@ def _run_prod_housekeeping(
     from muse_studio_recycler import reconcile_recycled_1b_returns
 
     reconcile_recycled_1b_returns(
-        shop_db=Path("/home/ubuntu/projects/tg-shop-workflow/data/shop.db"),
+        shop_db=_pool_filter.DEFAULT_SHOP_DB_PATH,
         state_dir=state_dir,
     )
     active_cnt = sum(1 for r in results if r.active)
@@ -360,6 +380,7 @@ def _replenish_if_below_target(
     muse_reg_dir: Path | None,
     fallback_proxies: list[str],
     state_dir: Path,
+    shop_db: Path,
     target_active: int,
     max_add_per_run: int,
 ) -> bool:
@@ -376,6 +397,7 @@ def _replenish_if_below_target(
         target_active=target_active,
         max_add_per_run=max_add_per_run,
         min_active=threshold,
+        shop_db=shop_db,
         verify_fn=verify_account_status,
     )
     if not replenished:
@@ -433,6 +455,7 @@ def run_cycle(
     rpc_url: str = "http://127.0.0.1:8787",
     rpc_env_file: Path | None = None,
     muse_reg_dir: Path | None = None,
+    shop_db: Path | None = None,
     on_switch_cmd: str = "",
     dry_run: bool = False,
     target_active: int = 3,
@@ -454,6 +477,7 @@ def run_cycle(
     )
     resolved_gw_url = _resolve_gateway_url(gateway_url, env)
     rpc_key = parse_env_file(rpc_env_file).get("MUSE_RPC_API_KEY", "") if rpc_env_file else ""
+    eff_shop_db = shop_db if shop_db is not None else _pool_filter.DEFAULT_SHOP_DB_PATH
 
     if not cfg_path.exists():
         raise FileNotFoundError(f"Missing gateway_config.json at {cfg_path}")
@@ -464,8 +488,13 @@ def run_cycle(
     prev_primary_id, auto_disabled_ids, last_low_pool_alert_ts = _load_cron_state(paths.cron_state_path)
 
     evicted_ids: list[str] = []
-    if not dry_run and muse_reg_dir is not None:
-        accounts, evicted_ids, _ = evict_ineligible_studio_accounts(accounts, muse_reg_dir=muse_reg_dir)
+    if not dry_run:
+        accounts, evicted_ids, _ = evict_ineligible_studio_accounts(
+            accounts,
+            muse_reg_dir=muse_reg_dir,
+            shop_db=eff_shop_db,
+            state_dir=state_dir,
+        )
         if evicted_ids:
             auto_disabled_ids.difference_update(evicted_ids)
             cfg_data["museai_accounts"] = accounts
@@ -484,6 +513,7 @@ def run_cycle(
             muse_reg_dir=muse_reg_dir,
             fallback_proxies=fallback_proxies,
             state_dir=state_dir,
+            shop_db=eff_shop_db,
             target_active=target_active,
             max_add_per_run=max_add_per_run,
         )

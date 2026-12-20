@@ -1,17 +1,13 @@
-"""Strict funded old 1B/2B eligibility filter, 0B eviction, and replenishment for Toolcase Gateway Studio pool.
+"""Strict funded old 1B/2B eligibility filter, SOLD/0B eviction, and replenishment for Toolcase Gateway Studio pool.
 
 Guarantees:
   - Blank 0B unredeemed accounts (invite_redeemed=0, empty invite_code, ready_for_invite=1, or 0B token markers,
     including phone-registered accounts) are NEVER added to `/muse-accounts` video & image workers.
-  - High-tier / upgrading shop accounts (4B, 30B, 31B, UPGRADING_*, reserved_for_upgrade) and SOLD/RESERVED
-    customer shop inventory are NEVER touched.
-  - Only redeemed old 1B or 2B accounts (`seq_order ASC`) with saved `hatch_sess` cookies, strictly 1-to-1
-    non-shared sessions, and verified live `vm_id`s are imported into Toolcase Gateway.
-  - Dead/missing saved cookies (redirect to `/login`, `missing_hasHatchAccess`, `401/403`, or missing `hatch_sess`
-    in profile) are automatically flagged `cookie_expired=1` in `muse_state.db` while transient network/proxy
-    errors leave `cookie_expired=0` untouched.
-  - Any previously imported 0B / unredeemed account is automatically evicted from `museai_accounts` and, if
-    healthy, restored back to `ready_for_invite=1, imported_to_shopbot=0` in `muse_state.db`.
+  - Any account SOLD or attached to an order (`status='SOLD' OR order_id IS NOT NULL`) in `shop.db` (matched via
+    `email`, `swapped_to_email`, `credentials` `hatch_sess` token, or active `orders.customer_input`) is IMMEDIATELY
+    evicted from `museai_accounts`, `studio_recycled_1b.json`, and `.gw_state/threads/`.
+  - All unsold active Studio pool accounts are kept locked under dedicated `STUDIO_RESERVE_SENTINEL`
+    (`9999-12-29T23:59:59`) in `shop.db` so shopbot `/checkmuse` (`9999-12-31T23:59:59`) never unlocks them.
 """
 
 from __future__ import annotations
@@ -23,7 +19,6 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 from pathlib import Path
-import re
 import sqlite3
 import sys
 from typing import Any, Callable, Mapping
@@ -32,7 +27,15 @@ _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
-from muse_studio_recycler import reserve_1b_for_studio  # noqa: E402
+from muse_studio_recycler import (  # noqa: E402
+    collect_active_order_emails,
+    ensure_studio_pool_reserved_in_shop,
+    extract_hatch_sess_from_text,
+    load_shop_sold_or_ordered_identities,
+    purge_evicted_account_thread_files,
+    remove_from_recycle_ledger,
+    reserve_1b_for_studio,
+)
 from muse_vm_checker import (  # noqa: E402
     AccountCheckResult,
     _load_cookies_from_profile,
@@ -43,7 +46,6 @@ from muse_vm_checker import (  # noqa: E402
 ALLOWED_STUDIO_TOKEN_TIERS = frozenset({"1B", "2B"})
 DEFAULT_SHOP_DB_PATH = Path("/home/ubuntu/projects/tg-shop-workflow/data/shop.db")
 _LOOPBACK_HTTP_SCHEME = "http"
-_HATCH_SESS_RE = re.compile(r"(?:^|;\s*)hatch_sess=([^;\s]+)")
 _ZERO_BALANCE_PREFIXES = ("0b", "0 token", "0.0b", "free plan", "0 left")
 _PERMANENT_DEAD_COOKIE_REASONS = frozenset(
     {
@@ -97,8 +99,7 @@ class _ReplenishContext:
 
 def extract_hatch_sess_token(cookie_header: str) -> str:
     """Extract raw `hatch_sess` token value from a Cookie header for deduplication."""
-    match = _HATCH_SESS_RE.search(cookie_header or "")
-    return match.group(1).strip() if match else ""
+    return extract_hatch_sess_from_text(cookie_header)
 
 
 def is_permanent_cookie_failure(reason: str) -> bool:
@@ -289,35 +290,90 @@ def _evaluate_account_for_eviction(
     return False
 
 
+def _is_account_sold_in_shop(
+    acc: Mapping[str, Any],
+    sold_emails: set[str],
+    sold_tokens: set[str],
+) -> bool:
+    label_low = str(acc.get("label") or "").strip().lower()
+    if label_low and label_low in sold_emails:
+        return True
+    tok = extract_hatch_sess_token(str(acc.get("cookie") or ""))
+    return bool(tok and tok in sold_tokens)
+
+
+def _mark_sold_in_muse_state_db(mconn: sqlite3.Connection | None, sold_labels: list[str]) -> None:
+    if mconn is None or not sold_labels:
+        return
+    for email_low in sold_labels:
+        if "@" not in email_low:
+            continue
+        mconn.execute(
+            "UPDATE accounts SET imported_to_shopbot=1, ready_for_invite=0 WHERE LOWER(genro_email)=?",
+            (email_low,),
+        )
+
+
 def evict_ineligible_studio_accounts(
     accounts: list[dict[str, Any]],
     *,
     muse_reg_dir: Path | None,
+    shop_db: Path | None = None,
+    state_dir: Path | None = None,
 ) -> tuple[list[dict[str, Any]], list[str], list[str]]:
-    """Remove 0B/unredeemed or non-1B/2B accounts from Studio pool and reconcile `muse_state.db`."""
-    if muse_reg_dir is None or not accounts:
-        return list(accounts), [], []
-    muse_db = muse_reg_dir / "cache" / "muse_state.db"
-    if not muse_db.is_file():
+    """Evict SOLD/ordered `shop.db` accounts and 0B/non-1B/2B accounts, self-healing Studio locks."""
+    if not accounts:
+        return [], [], []
+
+    sold_emails, sold_tokens = load_shop_sold_or_ordered_identities(shop_db)
+    muse_db = (muse_reg_dir / "cache" / "muse_state.db") if muse_reg_dir is not None else None
+    has_muse_db = muse_db is not None and muse_db.is_file()
+    if not has_muse_db and not sold_emails and not sold_tokens:
+        if shop_db is not None and shop_db.is_file():
+            kept_emails = [str(a.get("label") or "").strip().lower() for a in accounts]
+            ensure_studio_pool_reserved_in_shop(kept_emails, shop_db=shop_db, state_dir=state_dir)
         return list(accounts), [], []
 
     kept: list[dict[str, Any]] = []
     evicted_ids: list[str] = []
     evicted_labels: list[str] = []
+    sold_evicted_labels: list[str] = []
+
     try:
-        with closing(sqlite3.connect(muse_db.resolve(), timeout=5.0)) as mconn:
+        mconn = sqlite3.connect(muse_db.resolve(), timeout=5.0) if (has_muse_db and muse_db is not None) else None
+        try:
             for acc in accounts:
-                if _evaluate_account_for_eviction(mconn, acc):
-                    kept.append(acc)
+                label_low = str(acc.get("label") or "").strip().lower()
+                if _is_account_sold_in_shop(acc, sold_emails, sold_tokens):
+                    acc_id = str(acc.get("id") or "").strip()
+                    if acc_id:
+                        evicted_ids.append(acc_id)
+                    evicted_labels.append(label_low)
+                    sold_evicted_labels.append(label_low)
                     continue
-                acc_id = str(acc.get("id") or "").strip()
-                if acc_id:
-                    evicted_ids.append(acc_id)
-                evicted_labels.append(str(acc.get("label") or "").strip().lower())
-            if evicted_labels:
+                if mconn is not None and not _evaluate_account_for_eviction(mconn, acc):
+                    acc_id = str(acc.get("id") or "").strip()
+                    if acc_id:
+                        evicted_ids.append(acc_id)
+                    evicted_labels.append(label_low)
+                    continue
+                kept.append(acc)
+            _mark_sold_in_muse_state_db(mconn, sold_evicted_labels)
+            if mconn is not None and evicted_labels:
                 mconn.commit()
+        finally:
+            if mconn is not None:
+                mconn.close()
     except (sqlite3.Error, OSError):
         return list(accounts), [], []
+
+    if evicted_labels:
+        remove_from_recycle_ledger(evicted_labels, state_dir=state_dir)
+    if evicted_ids:
+        purge_evicted_account_thread_files(state_dir, set(evicted_ids))
+    if shop_db is not None and shop_db.is_file() and kept:
+        kept_emails = [str(a.get("label") or "").strip().lower() for a in kept]
+        ensure_studio_pool_reserved_in_shop(kept_emails, shop_db=shop_db, state_dir=state_dir)
     return kept, evicted_ids, evicted_labels
 
 
@@ -327,16 +383,22 @@ def _load_shop_inventory_sets(shop_db: Path) -> tuple[set[str], set[str]]:
     try:
         with closing(sqlite3.connect(shop_db.resolve(), timeout=5.0)) as sc:
             sc.execute("PRAGMA query_only = ON")
-            sold_or_resv = {
-                (r[0] or "").strip().lower()
-                for r in sc.execute(
-                    "SELECT email FROM inventory WHERE status IN ('SOLD','RESERVED') AND email != ''"
-                )
-            }
+            inv_cols = {str(r[1]) for r in sc.execute("PRAGMA table_info(inventory)").fetchall()}
+            swap_expr = "COALESCE(swapped_to_email, '')" if "swapped_to_email" in inv_cols else "''"
+            sold_or_resv: set[str] = set()
+            for r in sc.execute(
+                f"SELECT COALESCE(email, ''), {swap_expr} FROM inventory "
+                "WHERE (status IN ('SOLD','RESERVED') OR order_id IS NOT NULL)"
+            ):
+                for val in r:
+                    clean = str(val or "").strip().lower()
+                    if "@" in clean:
+                        sold_or_resv.add(clean)
+            sold_or_resv.update(collect_active_order_emails(sc))
             avail_emails = {
                 (r[0] or "").strip().lower()
                 for r in sc.execute(
-                    "SELECT email FROM inventory WHERE status='AVAILABLE' AND email != ''"
+                    "SELECT email FROM inventory WHERE status='AVAILABLE' AND order_id IS NULL AND email != ''"
                 )
             }
             return sold_or_resv, avail_emails
@@ -366,7 +428,7 @@ def _load_saved_profile_cookie(item: Mapping[str, Any], base_dir: Path) -> str:
 def _build_account_proxy(template_proxy: str, slot_idx: int) -> str:
     if "@127.0.0.1:3128" in template_proxy and ":" in template_proxy.split("@", 1)[0]:
         pg_pw = template_proxy.split("@", 1)[0].rsplit(":", 1)[1]
-        return f"{_LOOPBACK_HTTP_SCHEME}://residential~US~museacc{slot_idx}~muse~unmetered:{pg_pw}@127.0.0.1:3128"
+        return f"{_LOOPBACK_HTTP_SCHEME}://bridge_resi~US~museacc{slot_idx}~muse~unmetered:{pg_pw}@127.0.0.1:3128"
     return template_proxy
 
 

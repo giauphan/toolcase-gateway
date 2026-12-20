@@ -1,9 +1,29 @@
-use super::registry::unregister_thread;
+use super::registry::{gateway_owned_thread_ids, unregister_thread};
 use super::remote::{cvm_json_headers, debug_log, extract_session_timestamp};
 use crate::config::Config;
 use crate::providers::museai::protocol::{Header, ServiceFrameKind, SERVICE_DAEMON};
+use std::collections::HashSet;
 use std::io;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Pure isolation predicate: returns `true` ONLY when `sid` is non-primary, explicitly
+/// created/tracked by this gateway (`owned_thread_ids`), has a valid timestamp, and
+/// has reached/exceeded `ttl_secs`. Untracked user/web sessions are NEVER eligible.
+pub fn should_purge_remote_cvm_session(
+    sid: &str,
+    is_primary: bool,
+    timestamp_sec: u64,
+    now_sec: u64,
+    ttl_secs: u64,
+    owned_thread_ids: &HashSet<String>,
+) -> bool {
+    let trimmed = sid.trim();
+    !trimmed.is_empty()
+        && !is_primary
+        && owned_thread_ids.contains(trimmed)
+        && timestamp_sec > 0
+        && now_sec >= timestamp_sec.saturating_add(ttl_secs)
+}
 
 fn init_remote_cvm_session(
     config: &Config,
@@ -227,17 +247,20 @@ fn archive_cvm_session_remote(
     mutate_cvm_session_remote(socket, session, "archive", sid, stream_id)
 }
 
-pub fn purge_remote_cvm_threads_older_than(ttl_secs: u64, config: &Config) -> io::Result<usize> {
-    if config.museai_cookie.is_empty() && config.museai_notary_token.is_empty() {
+/// Lists sessions over an established Noise XX CVM session and deletes/archives ONLY
+/// non-primary sessions explicitly present in `owned_thread_ids` whose age >= `ttl_secs`.
+pub fn purge_remote_cvm_threads_over_session(
+    socket: &mut crate::providers::museai::transport::MuseWebSocket,
+    session: &mut crate::providers::museai::noise::MuseNoiseSession,
+    ttl_secs: u64,
+    owned_thread_ids: &HashSet<String>,
+) -> io::Result<usize> {
+    if owned_thread_ids.is_empty() {
         return Ok(0);
     }
 
-    let Some((mut socket, mut session)) = init_remote_cvm_session(config)? else {
-        return Ok(0);
-    };
-
     let mut stream_id: u64 = 1;
-    let Some(sessions) = fetch_remote_session_list(&mut socket, &mut session, stream_id) else {
+    let Some(sessions) = fetch_remote_session_list(socket, session, stream_id) else {
         crate::runtime::logger::log_message(
             "INFO",
             "museai_threads",
@@ -246,15 +269,6 @@ pub fn purge_remote_cvm_threads_older_than(ttl_secs: u64, config: &Config) -> io
         return Ok(0);
     };
 
-    crate::runtime::logger::log_message(
-        "INFO",
-        "museai_threads",
-        &format!(
-            "Found {} remote CVM sessions in session list",
-            sessions.len()
-        ),
-    );
-
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -262,51 +276,89 @@ pub fn purge_remote_cvm_threads_older_than(ttl_secs: u64, config: &Config) -> io
 
     let mut purged = 0;
     for s in sessions {
-        let sid = match s.get("session_id").and_then(|v| v.as_str()) {
-            Some(id) if !id.is_empty() => id,
+        let sid = match s
+            .get("session_id")
+            .or_else(|| s.get("id"))
+            .and_then(|v| v.as_str())
+        {
+            Some(id) if !id.trim().is_empty() => id.trim(),
             _ => continue,
         };
 
         let is_primary = s.get("is_primary").and_then(|v| v.as_bool()) == Some(true);
         let timestamp_sec = extract_session_timestamp(&s);
+
+        if !owned_thread_ids.contains(sid) {
+            debug_log(&format!(
+                "Skipping untracked non-gateway CVM session {sid} (is_primary={is_primary})"
+            ));
+            continue;
+        }
+
         let age_secs = if timestamp_sec > 0 && now >= timestamp_sec {
             now - timestamp_sec
         } else {
             0
         };
-
         crate::runtime::logger::log_message(
             "INFO",
             "museai_threads",
             &format!(
-                "Session {sid}: is_primary={is_primary}, ts={timestamp_sec}, age={age_secs}s, ttl={ttl_secs}s"
+                "Gateway-owned CVM session {sid}: is_primary={is_primary}, ts={timestamp_sec}, age={age_secs}s, ttl={ttl_secs}s"
             ),
         );
 
-        if is_primary {
-            continue;
-        }
-
-        if timestamp_sec > 0 && now >= timestamp_sec.saturating_add(ttl_secs) {
-            if delete_cvm_session_remote(&mut socket, &mut session, sid, &mut stream_id) {
+        if should_purge_remote_cvm_session(
+            sid,
+            is_primary,
+            timestamp_sec,
+            now,
+            ttl_secs,
+            owned_thread_ids,
+        ) {
+            if delete_cvm_session_remote(socket, session, sid, &mut stream_id) {
                 unregister_thread(sid);
                 purged += 1;
                 crate::runtime::logger::log_message(
                     "INFO",
                     "museai_threads",
-                    &format!("Purged remote CVM thread session {sid} older than {ttl_secs}s"),
+                    &format!(
+                        "Purged gateway-owned remote CVM thread session {sid} older than {ttl_secs}s"
+                    ),
                 );
-            } else if archive_cvm_session_remote(&mut socket, &mut session, sid, &mut stream_id) {
+            } else if archive_cvm_session_remote(socket, session, sid, &mut stream_id) {
                 unregister_thread(sid);
                 purged += 1;
                 crate::runtime::logger::log_message(
                     "INFO",
                     "museai_threads",
-                    &format!("Archived remote CVM thread session {sid} older than {ttl_secs}s"),
+                    &format!(
+                        "Archived gateway-owned remote CVM thread session {sid} older than {ttl_secs}s"
+                    ),
                 );
             }
         }
     }
 
     Ok(purged)
+}
+
+pub fn purge_remote_cvm_threads_older_than(ttl_secs: u64, config: &Config) -> io::Result<usize> {
+    if config.museai_cookie.trim().is_empty()
+        && config.museai_access_token.trim().is_empty()
+        && config.museai_notary_token.trim().is_empty()
+    {
+        return Ok(0);
+    }
+
+    let owned_thread_ids = gateway_owned_thread_ids();
+    if owned_thread_ids.is_empty() {
+        return Ok(0);
+    }
+
+    let Some((mut socket, mut session)) = init_remote_cvm_session(config)? else {
+        return Ok(0);
+    };
+
+    purge_remote_cvm_threads_over_session(&mut socket, &mut session, ttl_secs, &owned_thread_ids)
 }

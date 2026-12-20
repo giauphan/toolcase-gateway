@@ -1,5 +1,6 @@
 use crate::config::Config;
 use crate::providers::museai::accounts::MuseAccountPool;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -196,6 +197,12 @@ pub fn sync_threads_from_disk() {
     }
 }
 
+pub fn clear_in_memory_tracked_threads() {
+    if let Ok(mut threads) = tracked_threads().lock() {
+        threads.clear();
+    }
+}
+
 pub fn unregister_thread(thread_id: &str) {
     remove_thread_from_disk(thread_id);
     if let Ok(mut threads) = tracked_threads().lock() {
@@ -256,4 +263,117 @@ pub fn lookup_thread_account(thread_id: &str) -> Option<String> {
     (record.id == thread_id)
         .then_some(record.account_id)
         .flatten()
+}
+
+/// Returns the strict allowlist of CVM thread/session IDs explicitly created and tracked
+/// by this gateway (in-memory/disk tracked threads + persisted video/image job records).
+/// Remote CVM cleanup MUST never delete any session absent from this set.
+pub fn gateway_owned_thread_ids() -> HashSet<String> {
+    sync_threads_from_disk();
+    let mut owned = HashSet::new();
+    if let Ok(threads) = tracked_threads().lock() {
+        for t in threads.iter() {
+            let tid = t.id.trim();
+            if !tid.is_empty() {
+                owned.insert(tid.to_string());
+            }
+        }
+    }
+    if let Ok(vjobs) = super::super::lifecycle::list_video_jobs() {
+        for job in vjobs {
+            if let Some(tid) = job
+                .thread_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                owned.insert(tid.to_string());
+            }
+        }
+    }
+    if let Ok(ijobs) = super::super::image::lifecycle::list_image_jobs() {
+        for job in ijobs {
+            if let Some(tid) = job
+                .thread_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                owned.insert(tid.to_string());
+            }
+            if let Some(tid) = job
+                .requested_thread_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                owned.insert(tid.to_string());
+            }
+        }
+    }
+    owned
+}
+
+/// Returns `(owned_account_ids, has_unscoped_threads)` across all gateway-owned threads
+/// so multi-account cleanup cycles only dial CVM WebSockets on accounts that actually own
+/// tracked gateway threads.
+pub fn gateway_owned_account_ids() -> (HashSet<String>, bool) {
+    sync_threads_from_disk();
+    let mut accounts = HashSet::new();
+    let mut scoped_tids = HashSet::new();
+    let mut has_unscoped = false;
+
+    if let Ok(threads) = tracked_threads().lock() {
+        for t in threads.iter() {
+            let tid = t.id.trim();
+            if tid.is_empty() {
+                continue;
+            }
+            if let Some(acc) = t
+                .account_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                accounts.insert(acc.to_string());
+                scoped_tids.insert(tid.to_string());
+            } else {
+                has_unscoped = true;
+            }
+        }
+    }
+
+    let mut check_job_tid = |raw_tid: Option<&str>| {
+        let Some(tid) = raw_tid.map(str::trim).filter(|s| !s.is_empty()) else {
+            return;
+        };
+        if scoped_tids.contains(tid) {
+            return;
+        }
+        if let Some(acc) = lookup_thread_account(tid)
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        {
+            accounts.insert(acc);
+            scoped_tids.insert(tid.to_string());
+        } else {
+            has_unscoped = true;
+        }
+    };
+
+    if let Ok(vjobs) = super::super::lifecycle::list_video_jobs() {
+        for job in vjobs {
+            check_job_tid(job.thread_id.as_deref());
+        }
+    }
+    if let Ok(ijobs) = super::super::image::lifecycle::list_image_jobs() {
+        for job in ijobs {
+            check_job_tid(job.thread_id.as_deref());
+            check_job_tid(job.requested_thread_id.as_deref());
+        }
+    }
+
+    (accounts, has_unscoped)
 }
