@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for strict old 1B/2B Studio pool eligibility, 0B eviction, dead-cookie flagging, and 7d recycling."""
+"""Unit tests for strict old 1B/2B Studio pool eligibility, SOLD/0B eviction, 9999-12-29 sentinel, and 7d recycling."""
 
 from __future__ import annotations
 
@@ -42,7 +42,11 @@ def _init_shop_db(db_path: Path) -> sqlite3.Connection:
     conn.execute(
         "CREATE TABLE inventory ("
         "id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT, status TEXT, "
-        "order_id INTEGER, reserved_until TEXT)"
+        "order_id INTEGER, reserved_until TEXT, swapped_to_email TEXT, credentials TEXT)"
+    )
+    conn.execute(
+        "CREATE TABLE orders ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, order_code TEXT, status TEXT, customer_input TEXT)"
     )
     conn.commit()
     return conn
@@ -250,6 +254,89 @@ class TestMuseStudioPoolFilter(unittest.TestCase):
             self.assertEqual(r_dead, (0, 1))
             chk.close()
 
+    def test_evicts_sold_ordered_swapped_and_cookie_matched_shop_accounts_and_self_heals_sentinel(self) -> None:
+        """Order AI1085 regression: SOLD / order_id!=NULL accounts are immediately evicted and unsold rows locked at 9999-12-29."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shop_db = root / "shop.db"
+            state_dir = root / ".gw_state"
+            threads_dir = state_dir / "threads"
+            threads_dir.mkdir(parents=True)
+
+            sconn = _init_shop_db(shop_db)
+            sconn.executemany(
+                "INSERT INTO inventory (email, status, order_id, reserved_until, swapped_to_email, credentials) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                [
+                    ("amywilson@genrostore.com", "SOLD", 85, None, None, "amywilson@genrostore.com|link"),
+                    ("pending_ord@genrostore.com", "RESERVED", 99, "2026-12-20T12:00:00", None, ""),
+                    ("orig_before_swap@genrostore.com", "SOLD", 88, None, "buyer@gmail.com", ""),
+                    ("hidden_email@genrostore.com", "SOLD", None, None, None, "hatch_sess=tok_sold_cookie_777"),
+                    ("unlocked_in_studio@genrostore.com", "AVAILABLE", None, None, None, ""),
+                    ("legacy_lock@genrostore.com", "RESERVED", None, recycler.LEGACY_UPGRADE_SENTINEL, None, ""),
+                ],
+            )
+            sconn.execute(
+                "INSERT INTO orders (order_code, status, customer_input) VALUES ('AI1090', 'PAID', 'order_inp@genrostore.com|new@gmail.com')"
+            )
+            sconn.commit()
+            sconn.close()
+
+            (state_dir / recycler.LEDGER_FILENAME).write_text(
+                json.dumps(
+                    {
+                        "amywilson@genrostore.com": {"email": "amywilson@genrostore.com", "status": "IN_STUDIO"},
+                        "unlocked_in_studio@genrostore.com": {
+                            "email": "unlocked_in_studio@genrostore.com",
+                            "status": "IN_STUDIO",
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (threads_dir / "thread-evicted.json").write_text(
+                json.dumps({"id": "t-evict", "account_id": "muse-acc-5"}), encoding="utf-8"
+            )
+            (threads_dir / "thread-kept.json").write_text(
+                json.dumps({"id": "t-keep", "account_id": "muse-acc-10"}), encoding="utf-8"
+            )
+
+            accounts = [
+                {"id": "muse-acc-5", "label": "amywilson@genrostore.com", "cookie": "hatch_sess=amy", "enabled": True},
+                {"id": "muse-acc-6", "label": "pending_ord@genrostore.com", "cookie": "hatch_sess=pend", "enabled": True},
+                {"id": "muse-acc-7", "label": "buyer@gmail.com", "cookie": "hatch_sess=swap", "enabled": True},
+                {"id": "muse-acc-8", "label": "opaque-label", "cookie": "datr=1; hatch_sess=tok_sold_cookie_777", "enabled": True},
+                {"id": "muse-acc-9", "label": "order_inp@genrostore.com", "cookie": "hatch_sess=ord", "enabled": True},
+                {"id": "muse-acc-10", "label": "unlocked_in_studio@genrostore.com", "cookie": "hatch_sess=keep1", "enabled": True},
+                {"id": "muse-acc-11", "label": "legacy_lock@genrostore.com", "cookie": "hatch_sess=keep2", "enabled": True},
+            ]
+
+            kept, evicted_ids, _evicted_labels = pool_filter.evict_ineligible_studio_accounts(
+                accounts,
+                muse_reg_dir=None,
+                shop_db=shop_db,
+                state_dir=state_dir,
+            )
+
+            self.assertEqual([a["id"] for a in kept], ["muse-acc-10", "muse-acc-11"])
+            self.assertEqual(evicted_ids, ["muse-acc-5", "muse-acc-6", "muse-acc-7", "muse-acc-8", "muse-acc-9"])
+            self.assertFalse((threads_dir / "thread-evicted.json").exists())
+            self.assertTrue((threads_dir / "thread-kept.json").exists())
+
+            ledger_after = json.loads((state_dir / recycler.LEDGER_FILENAME).read_text(encoding="utf-8"))
+            self.assertNotIn("amywilson@genrostore.com", ledger_after)
+            self.assertIn("unlocked_in_studio@genrostore.com", ledger_after)
+            self.assertIn("legacy_lock@genrostore.com", ledger_after)
+
+            with sqlite3.connect(shop_db) as schk:
+                by_em = {
+                    em: (st, ru)
+                    for em, st, ru in schk.execute("SELECT email, status, reserved_until FROM inventory")
+                }
+            self.assertEqual(by_em["amywilson@genrostore.com"], ("SOLD", None))
+            self.assertEqual(by_em["unlocked_in_studio@genrostore.com"], ("RESERVED", recycler.STUDIO_RESERVE_SENTINEL))
+            self.assertEqual(by_em["legacy_lock@genrostore.com"], ("RESERVED", recycler.STUDIO_RESERVE_SENTINEL))
+
     def test_replenishes_only_old_1b_2b_in_seq_order_asc_deduplicates_cookies_and_reserves_shop(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -302,7 +389,7 @@ class TestMuseStudioPoolFilter(unittest.TestCase):
                     "id": "muse-acc-2",
                     "label": "existing@genrostore.com",
                     "cookie": "hatch_sess=sess_existing",
-                    "proxy_url": "http://residential~US~museacc2~muse~unmetered:pw@127.0.0.1:3128",
+                    "proxy_url": "http://bridge_resi~US~museacc2~muse~unmetered:pw@127.0.0.1:3128",
                     "vm_id": "vm-existing",
                     "enabled": True,
                 }
@@ -346,6 +433,7 @@ class TestMuseStudioPoolFilter(unittest.TestCase):
                 ["old2bfree@genrostore.com", "old14@genrostore.com", "old16@genrostore.com"],
             )
             self.assertEqual([a["id"] for a in accounts], ["muse-acc-2", "muse-acc-1", "muse-acc-3", "muse-acc-4"])
+            self.assertIn("bridge_resi~US~museacc1~muse~unmetered:pw@127.0.0.1:3128", accounts[1]["proxy_url"])
 
             mchk = sqlite3.connect(reg_dir / "cache" / "muse_state.db")
             phone_st = mchk.execute(
@@ -355,10 +443,10 @@ class TestMuseStudioPoolFilter(unittest.TestCase):
             mchk.close()
 
             schk = sqlite3.connect(shop_db)
-            statuses = dict(schk.execute("SELECT email, status FROM inventory").fetchall())
-            self.assertEqual(statuses["old14@genrostore.com"], "RESERVED")
-            self.assertEqual(statuses["old16@genrostore.com"], "RESERVED")
-            self.assertEqual(statuses["sold1b@genrostore.com"], "SOLD")
+            rows = {em: (st, ru) for em, st, ru in schk.execute("SELECT email, status, reserved_until FROM inventory")}
+            self.assertEqual(rows["old14@genrostore.com"], ("RESERVED", recycler.STUDIO_RESERVE_SENTINEL))
+            self.assertEqual(rows["old16@genrostore.com"], ("RESERVED", recycler.STUDIO_RESERVE_SENTINEL))
+            self.assertEqual(rows["sold1b@genrostore.com"], ("SOLD", None))
             schk.close()
 
     def test_auto_flags_cookie_expired_on_dead_or_missing_cookies_but_preserves_transient_errors(self) -> None:
@@ -418,7 +506,6 @@ class TestMuseStudioPoolFilter(unittest.TestCase):
             self.assertEqual(rows["nohatch@genrostore.com"][1]["last_studio_probe_reason"], "missing_hatch_sess_in_profile")
             self.assertEqual(rows["deadssr@genrostore.com"][0], 1)
             self.assertEqual(rows["deadssr@genrostore.com"][1]["last_studio_probe_reason"], "missing_hasHatchAccess")
-            # Transient proxy timeout must NOT mark cookie_expired=1
             self.assertEqual(rows["transient@genrostore.com"][0], 0)
             self.assertEqual(rows["good1b@genrostore.com"][0], 0)
 
@@ -429,11 +516,19 @@ class TestMuseStudioPoolFilter(unittest.TestCase):
             state_dir = root / ".gw_state"
             sconn = _init_shop_db(shop_db)
             sconn.execute("INSERT INTO inventory (email, status, order_id) VALUES ('old1b@genrostore.com', 'AVAILABLE', NULL)")
+            sconn.execute(
+                "INSERT INTO inventory (email, status, order_id, reserved_until) "
+                "VALUES ('quarantined@genrostore.com', 'RESERVED', NULL, '9999-12-30T23:59:59')"
+            )
             sconn.commit()
             sconn.close()
 
             t0 = datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc)
             self.assertTrue(recycler.reserve_1b_for_studio("old1b@genrostore.com", shop_db=shop_db, state_dir=state_dir, now=t0))
+            with sqlite3.connect(shop_db) as schk:
+                ru = schk.execute("SELECT reserved_until FROM inventory WHERE email='old1b@genrostore.com'").fetchone()[0]
+            self.assertEqual(ru, "9999-12-29T23:59:59")
+
             self.assertTrue(recycler.mark_recycled_1b_cooldown("old1b@genrostore.com", state_dir=state_dir, now=t0))
 
             early = recycler.reconcile_recycled_1b_returns(shop_db=shop_db, state_dir=state_dir, now=t0 + timedelta(days=6))
@@ -445,15 +540,23 @@ class TestMuseStudioPoolFilter(unittest.TestCase):
             self.assertEqual(returned, ["old1b@genrostore.com"])
             with sqlite3.connect(shop_db) as schk:
                 st = schk.execute("SELECT status FROM inventory WHERE email='old1b@genrostore.com'").fetchone()[0]
+                q_ru = schk.execute("SELECT reserved_until FROM inventory WHERE email='quarantined@genrostore.com'").fetchone()[0]
             self.assertEqual(st, "AVAILABLE")
+            self.assertEqual(q_ru, "9999-12-30T23:59:59")
 
-    def test_run_cycle_evicts_0b_flags_dead_pool_cookies_and_fills_old_1b_2b(self) -> None:
+    def test_run_cycle_evicts_sold_and_0b_flags_dead_pool_cookies_and_fills_old_1b_2b(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             gw_dir = root / "gw"
             state_dir = gw_dir / ".gw_state"
             reg_dir = root / "reg"
+            shop_db = root / "shop.db"
             state_dir.mkdir(parents=True)
+
+            sconn = _init_shop_db(shop_db)
+            sconn.execute("INSERT INTO inventory (email, status, order_id) VALUES ('sold_live@genrostore.com', 'SOLD', 85)")
+            sconn.commit()
+            sconn.close()
 
             (gw_dir / ".env").write_text("GW_LISTEN_HOST=127.0.0.1\nGW_LISTEN_PORT=29999\n", encoding="utf-8")
             (gw_dir / "gateway_config.json").write_text(
@@ -462,6 +565,7 @@ class TestMuseStudioPoolFilter(unittest.TestCase):
                         "museai_accounts": [
                             {"id": "muse-acc-1", "label": "keep2b@genrostore.com", "cookie": "hatch_sess=keep2b", "enabled": True},
                             {"id": "muse-acc-2", "label": "expired1b@genrostore.com", "cookie": "hatch_sess=exp1b", "enabled": True},
+                            {"id": "muse-acc-5", "label": "sold_live@genrostore.com", "cookie": "hatch_sess=sold85", "enabled": True},
                             {"id": "muse-acc-31", "label": "phone0b@genrostore.com", "cookie": "hatch_sess=phone0b", "enabled": True},
                         ]
                     }
@@ -474,7 +578,11 @@ class TestMuseStudioPoolFilter(unittest.TestCase):
             gwdb.execute("CREATE TABLE mod_muse_ai__account (id TEXT PRIMARY KEY, label TEXT)")
             gwdb.executemany(
                 "INSERT INTO mod_muse_ai__account VALUES (?, ?)",
-                [("muse-acc-1", "keep2b@genrostore.com"), ("muse-acc-31", "phone0b@genrostore.com")],
+                [
+                    ("muse-acc-1", "keep2b@genrostore.com"),
+                    ("muse-acc-5", "sold_live@genrostore.com"),
+                    ("muse-acc-31", "phone0b@genrostore.com"),
+                ],
             )
             gwdb.commit()
             gwdb.close()
@@ -486,6 +594,7 @@ class TestMuseStudioPoolFilter(unittest.TestCase):
                 [
                     (50, "keep2b@genrostore.com", "K2B", "SUCCESS", "2B", 0, 0, 1, json.dumps({"details": {}}), 1, 1),
                     (60, "expired1b@genrostore.com", "EXP1", "SUCCESS", "1B", 0, 0, 1, json.dumps({"details": {}}), 1, 1),
+                    (70, "sold_live@genrostore.com", "SOLD85", "SUCCESS", "1B", 0, 0, 1, json.dumps({"details": {}}), 1, 1),
                     (
                         10044,
                         "phone0b@genrostore.com",
@@ -524,7 +633,7 @@ class TestMuseStudioPoolFilter(unittest.TestCase):
 
             with (
                 mock.patch.object(cron, "verify_account_status", side_effect=fake_verify),
-                mock.patch.object(pool_filter, "DEFAULT_SHOP_DB_PATH", root / "no_shop.db"),
+                mock.patch.object(pool_filter, "DEFAULT_SHOP_DB_PATH", shop_db),
             ):
                 summary = cron.run_cycle(
                     gateway_dir=gw_dir,
@@ -534,8 +643,13 @@ class TestMuseStudioPoolFilter(unittest.TestCase):
                 )
 
             self.assertTrue(summary["ok"])
-            self.assertEqual(summary["evicted_ids"], ["muse-acc-31"])
+            self.assertEqual(summary["evicted_ids"], ["muse-acc-5", "muse-acc-31"])
             self.assertEqual(summary["active_count"], 2)
+
+            with sqlite3.connect(state_dir / "gateway.db") as gchk:
+                rem_ids = [r[0] for r in gchk.execute("SELECT id FROM mod_muse_ai__account")]
+            self.assertNotIn("muse-acc-5", rem_ids)
+            self.assertNotIn("muse-acc-31", rem_ids)
 
             with sqlite3.connect(reg_dir / "cache" / "muse_state.db") as mchk:
                 ce_exp = mchk.execute(

@@ -175,27 +175,35 @@ pub fn cleanup_cycle_with_config(ttl_secs: u64, config: &Config) -> (usize, usiz
 
     let global_pool = active_cleanup_account_pool();
     let mut remote_purged = 0usize;
-    let mut seen_identities = std::collections::HashSet::new();
-    let mut candidate_configs = Vec::new();
-    if let Some(ref pool) = global_pool {
-        for (_acc_id, acc_cfg) in pool.enabled_account_configs(config) {
-            candidate_configs.push(acc_cfg);
+    let owned_threads = gateway_owned_thread_ids();
+    if !owned_threads.is_empty() {
+        let (owned_accounts, has_unscoped) = gateway_owned_account_ids();
+        let mut seen_identities = std::collections::HashSet::new();
+        let mut candidate_configs = Vec::new();
+        if let Some(ref pool) = global_pool {
+            for (acc_id, acc_cfg) in pool.enabled_account_configs(config) {
+                if has_unscoped || owned_accounts.contains(&acc_id) {
+                    candidate_configs.push(acc_cfg);
+                }
+            }
         }
-    }
-    candidate_configs.push(config.clone());
-    for cand in candidate_configs {
-        if cand.museai_cookie.trim().is_empty()
-            && cand.museai_access_token.trim().is_empty()
-            && cand.museai_notary_token.trim().is_empty()
-        {
-            continue;
+        if has_unscoped || global_pool.is_none() {
+            candidate_configs.push(config.clone());
         }
-        let key = format!(
-            "{}|{}|{}",
-            cand.museai_base_url, cand.museai_cookie, cand.museai_access_token
-        );
-        if seen_identities.insert(key) {
-            remote_purged += purge_remote_cvm_threads_older_than(ttl_secs, &cand).unwrap_or(0);
+        for cand in candidate_configs {
+            if cand.museai_cookie.trim().is_empty()
+                && cand.museai_access_token.trim().is_empty()
+                && cand.museai_notary_token.trim().is_empty()
+            {
+                continue;
+            }
+            let key = format!(
+                "{}|{}|{}",
+                cand.museai_base_url, cand.museai_cookie, cand.museai_access_token
+            );
+            if seen_identities.insert(key) {
+                remote_purged += purge_remote_cvm_threads_older_than(ttl_secs, &cand).unwrap_or(0);
+            }
         }
     }
 

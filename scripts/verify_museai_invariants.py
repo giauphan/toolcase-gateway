@@ -120,6 +120,10 @@ def verify_security_and_failover_contracts(muse_root: pathlib.Path) -> None:
     if 'fields.remove("job_id")' not in multipart_rs or 'fields.remove("id")' not in multipart_rs:
         fail("video/multipart.rs must preserve distinct 'job_id' and 'id' fields")
 
+    purge_rs = (muse_root / "threads" / "purge.rs").read_text(encoding="utf-8")
+    if "gateway_owned_thread_ids()" not in purge_rs or "should_purge_remote_cvm_session(" not in purge_rs:
+        fail("threads/purge.rs must restrict remote CVM session deletion strictly to gateway_owned_thread_ids()")
+
 
 def collect_loc_targets(is_standalone_repo: bool) -> list[pathlib.Path]:
     if not is_standalone_repo:
@@ -168,7 +172,7 @@ def main() -> None:
     mode = "gateway-modules (all 6 Rust crates)" if is_standalone else "toolcase-gateway (full src/)"
     print(
         f"[OK] verify_museai_invariants [{mode}]: "
-        f"{zero_panic_files} prod files zero-panic, 7 security/failover contracts locked, "
+        f"{zero_panic_files} prod files zero-panic, 8 security/isolation contracts locked, "
         f"{loc_files} Rust files strictly < {HARD_LOC_LIMIT} LOC."
     )
 
