@@ -11,14 +11,15 @@ Lifecycle:
 
 from __future__ import annotations
 
-from collections.abc import Iterable
-from contextlib import closing
+from collections.abc import Iterable, Iterator
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
 import re
 import sqlite3
+import tempfile
 from typing import Any
 
 RECYCLE_COOLDOWN_DAYS = 7
@@ -33,6 +34,34 @@ def extract_hatch_sess_from_text(raw_text: str) -> str:
     return match.group(1).strip() if match else ""
 
 
+@contextmanager
+def open_wal_sqlite(db_path: Path, *, query_only: bool = False, timeout_s: float = 5.0) -> Iterator[sqlite3.Connection]:
+    conn = sqlite3.connect(db_path.resolve(), timeout=timeout_s, isolation_level=None)
+    try:
+        conn.execute(f"PRAGMA busy_timeout = {int(timeout_s * 1000)};")
+        if query_only:
+            conn.execute("PRAGMA query_only = ON;")
+        else:
+            conn.execute("PRAGMA journal_mode = WAL;")
+            conn.execute("PRAGMA synchronous = NORMAL;")
+            conn.execute("PRAGMA foreign_keys = ON;")
+        yield conn
+    finally:
+        conn.close()
+
+
+@contextmanager
+def begin_immediate(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    conn.execute("BEGIN IMMEDIATE;")
+    try:
+        yield conn
+        conn.execute("COMMIT;")
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK;")
+        raise
+
+
 def _load_ledger(ledger_path: Path) -> dict[str, dict[str, Any]]:
     if not ledger_path.exists():
         return {}
@@ -45,10 +74,21 @@ def _load_ledger(ledger_path: Path) -> dict[str, dict[str, Any]]:
 
 def _save_ledger(ledger_path: Path, data: dict[str, dict[str, Any]]) -> None:
     ledger_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = ledger_path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    os.chmod(tmp, 0o600)
-    tmp.replace(ledger_path)
+    payload = json.dumps(data, indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{ledger_path.name}.", dir=str(ledger_path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, ledger_path)
+    finally:
+        if os.path.exists(tmp_name):
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
 
 
 def reserve_1b_for_studio(
@@ -65,13 +105,12 @@ def reserve_1b_for_studio(
     now_dt = now or datetime.now(timezone.utc)
     reserved = False
     try:
-        with closing(sqlite3.connect(shop_db.resolve(), timeout=5.0)) as sc:
+        with open_wal_sqlite(shop_db) as sc, begin_immediate(sc):
             cur = sc.execute(
                 "UPDATE inventory SET status='RESERVED', reserved_until=? "
                 "WHERE LOWER(email)=? AND status='AVAILABLE' AND order_id IS NULL",
                 (STUDIO_RESERVE_SENTINEL, clean),
             )
-            sc.commit()
             reserved = cur.rowcount > 0
     except (sqlite3.Error, OSError):
         return False
@@ -102,7 +141,7 @@ def ensure_studio_pool_reserved_in_shop(
     now_dt = now or datetime.now(timezone.utc)
     locked: list[str] = []
     try:
-        with closing(sqlite3.connect(shop_db.resolve(), timeout=5.0)) as sc:
+        with open_wal_sqlite(shop_db) as sc, begin_immediate(sc):
             for em in clean_emails:
                 cur = sc.execute(
                     "UPDATE inventory SET status='RESERVED', reserved_until=? "
@@ -112,8 +151,6 @@ def ensure_studio_pool_reserved_in_shop(
                 )
                 if cur.rowcount > 0:
                     locked.append(em)
-            if locked:
-                sc.commit()
     except (sqlite3.Error, OSError):
         return 0
     if locked and state_dir is not None:
@@ -208,8 +245,7 @@ def load_shop_sold_or_ordered_identities(shop_db: Path | None) -> tuple[set[str]
     if shop_db is None or not shop_db.is_file():
         return set(), set()
     try:
-        with closing(sqlite3.connect(shop_db.resolve(), timeout=5.0)) as sc:
-            sc.execute("PRAGMA query_only = ON")
+        with open_wal_sqlite(shop_db, query_only=True) as sc:
             sold_emails, sold_tokens = _collect_sold_inventory_markers(sc)
             sold_emails.update(collect_active_order_emails(sc))
             return sold_emails, sold_tokens
@@ -294,7 +330,7 @@ def reconcile_recycled_1b_returns(
     returned: list[str] = []
     changed = False
     try:
-        with closing(sqlite3.connect(shop_db.resolve(), timeout=5.0)) as sc:
+        with open_wal_sqlite(shop_db) as sc, begin_immediate(sc):
             for em, entry in list(ledger.items()):
                 if not isinstance(entry, dict) or not _is_cooldown_elapsed(entry, now_dt):
                     continue
@@ -308,7 +344,6 @@ def reconcile_recycled_1b_returns(
                     returned.append(em)
                 ledger.pop(em, None)
                 changed = True
-            sc.commit()
     except (sqlite3.Error, OSError):
         return []
     if changed:

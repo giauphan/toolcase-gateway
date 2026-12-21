@@ -112,7 +112,11 @@ def unprotect_credential(stored: str, encryption_key: str) -> str:
 
 
 def init_schema(conn: sqlite3.Connection):
-    """Initializes schema if not present."""
+    """Initializes WAL pragmas and schema if not present."""
+    conn.execute("PRAGMA journal_mode = WAL;")
+    conn.execute("PRAGMA synchronous = NORMAL;")
+    conn.execute("PRAGMA busy_timeout = 5000;")
+    conn.execute("PRAGMA foreign_keys = ON;")
     with conn:
         conn.executescript("""
             CREATE TABLE IF NOT EXISTS settings (
@@ -453,8 +457,11 @@ def resolve_encryption_key(auto_generate: bool, env_vars: Optional[Dict[str, str
         new_key = secrets.token_hex(32)
         env_path = Path(".env")
         try:
-            with open(env_path, "a", encoding="utf-8") as f:
+            fd = os.open(str(env_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            with os.fdopen(fd, "a", encoding="utf-8") as f:
                 f.write(f"\n# Auto-generated storage encryption key\nGW_ENCRYPTION_KEY={new_key}\n")
+                f.flush()
+                os.fsync(f.fileno())
             print(f"[SECURITY] Generated new GW_ENCRYPTION_KEY and saved to {env_path}")
             return new_key
         except Exception as e:
@@ -550,7 +557,7 @@ def main():
     else:
         print("[*] Credential Protection: Standard Plaintext (use --generate-key to enable)")
 
-    conn = sqlite3.connect(str(db_path), uri=False)
+    conn = sqlite3.connect(str(db_path), timeout=5.0, uri=False)
     try:
         init_schema(conn)
         if show_only:

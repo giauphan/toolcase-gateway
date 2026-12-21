@@ -1,16 +1,50 @@
 use std::fs;
+use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard};
 use toolcase_gateway::museai::lifecycle::{
     job_file_path, list_video_jobs, reserve_video_job, save_video_job, VideoJobRecord,
 };
 
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+struct ScopedStateDirGuard<'a> {
+    _lock: MutexGuard<'a, ()>,
+    previous: Option<String>,
+    temp_dir: PathBuf,
+}
+
+impl<'a> ScopedStateDirGuard<'a> {
+    fn acquire() -> Self {
+        let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = std::env::var("GW_STATE_DIR").ok();
+        let temp_dir =
+            std::env::temp_dir().join(format!("muse-lifecycle-{}", uuid::Uuid::new_v4()));
+        std::env::set_var("GW_STATE_DIR", &temp_dir);
+        Self {
+            _lock: lock,
+            previous,
+            temp_dir,
+        }
+    }
+}
+
+impl Drop for ScopedStateDirGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(prev) = &self.previous {
+            std::env::set_var("GW_STATE_DIR", prev);
+        } else {
+            std::env::remove_var("GW_STATE_DIR");
+        }
+        let _ = fs::remove_dir_all(&self.temp_dir);
+    }
+}
+
 #[test]
 fn isolated_lifecycle_regressions() {
-    let state_dir = std::env::temp_dir().join(format!("muse-lifecycle-{}", uuid::Uuid::new_v4()));
-    std::env::set_var("GW_STATE_DIR", &state_dir);
+    let _guard = ScopedStateDirGuard::acquire();
     listing_valid_jobs_skips_corrupt_json_files();
     keyed_reservation_skips_corrupt_job_records();
     reservation_rejects_existing_job_id_without_overwriting_record();
-    std::fs::remove_dir_all(state_dir).unwrap();
 }
 
 fn listing_valid_jobs_skips_corrupt_json_files() {

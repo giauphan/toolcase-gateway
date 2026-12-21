@@ -43,6 +43,7 @@ _WAITLIST_ADMITTED_RE = re.compile(r'"waitlistStatus"\s*:\s*(?:"admitted"|null\b
 _SAFE_PROXY_HOST_RE = re.compile(r"^[A-Za-z0-9.-]{1,253}$")
 _INVALID_VM_IDS = {"", ".", "vm-438"}
 _MIME_JSON = "application/json"
+_MAX_TRUSTED_REDIRECTS = 3
 _DEFAULT_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36"
@@ -132,6 +133,20 @@ def _escape_curl_cfg(value: str) -> str:
     return value.replace("\\", "\\\\").replace('"', '\\"').replace("\r", "").replace("\n", "")
 
 
+def _is_trusted_muse_https_redirect(target_url: str) -> bool:
+    parsed = urllib.parse.urlsplit(target_url)
+    host = (parsed.hostname or "").strip().lower()
+    if parsed.scheme.lower() != "https" or not host:
+        return False
+    return (
+        host == "muse.ai"
+        or host.endswith(".muse.ai")
+        or host.endswith(".metaaivm.com")
+        or host == "meta.ai"
+        or host.endswith(".meta.ai")
+    )
+
+
 def _https_proxy_http_call(
     url: str,
     *,
@@ -144,8 +159,24 @@ def _https_proxy_http_call(
     try:
         import httpx  # type: ignore
 
-        with httpx.Client(proxy=proxy_url, timeout=timeout, follow_redirects=True) as client:
-            resp = client.request(method, url, headers=headers, json=json_body)
+        current_url = url
+        current_method = method
+        current_body = json_body
+        with httpx.Client(proxy=proxy_url, timeout=timeout, follow_redirects=False) as client:
+            for _ in range(_MAX_TRUSTED_REDIRECTS + 1):
+                resp = client.request(current_method, current_url, headers=headers, json=current_body)
+                if resp.status_code not in (301, 302, 303, 307, 308):
+                    return resp.status_code, str(resp.url), resp.text
+                loc = (resp.headers.get("location") or "").strip()
+                if not loc:
+                    return resp.status_code, str(resp.url), resp.text
+                next_url = urllib.parse.urljoin(str(resp.url), loc)
+                if not _is_trusted_muse_https_redirect(next_url):
+                    return resp.status_code, next_url, resp.text
+                current_url = next_url
+                if resp.status_code in (301, 302, 303) and current_method.upper() != "GET":
+                    current_method = "GET"
+                    current_body = None
             return resp.status_code, str(resp.url), resp.text
     except ImportError:
         pass
@@ -163,7 +194,19 @@ def _https_proxy_http_call(
         body_str = json.dumps(json_body)
         cfg_lines.append(f'data = "{_escape_curl_cfg(body_str)}"')
     proc = subprocess.run(
-        ["curl", "-sS", "-L", "-K", "-", "-w", f"\n{marker}:%{{http_code}}:%{{url_effective}}"],
+        [
+            "curl",
+            "-sS",
+            "-L",
+            "--proto-redir",
+            "=https",
+            "--max-redirs",
+            str(_MAX_TRUSTED_REDIRECTS),
+            "-K",
+            "-",
+            "-w",
+            f"\n{marker}:%{{http_code}}:%{{url_effective}}",
+        ],
         input="\n".join(cfg_lines) + "\n",
         text=True,
         capture_output=True,
@@ -248,7 +291,8 @@ def _read_profile_cookie_from_state_db(email: str, muse_reg_dir: Path) -> str:
     db_path = (resolved_base / "cache" / "muse_state.db").resolve()
     if not db_path.is_file():
         return ""
-    with closing(sqlite3.connect(db_path)) as conn:
+    with closing(sqlite3.connect(db_path, timeout=5.0)) as conn:
+        conn.execute("PRAGMA busy_timeout = 5000")
         conn.execute("PRAGMA query_only = ON")
         row = conn.execute(
             "SELECT payload_json FROM accounts WHERE LOWER(genro_email)=LOWER(?)",

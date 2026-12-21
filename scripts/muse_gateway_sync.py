@@ -20,6 +20,7 @@ _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
+from muse_studio_recycler import begin_immediate, open_wal_sqlite  # noqa: E402
 from muse_vm_checker import AccountCheckResult  # noqa: E402
 
 _MIME_JSON = "application/json"
@@ -32,6 +33,8 @@ def write_text_atomic_0600(path: Path, content: str) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
         os.chmod(tmp_name, 0o600)
         os.replace(tmp_name, path)
     finally:
@@ -325,7 +328,7 @@ def clear_stale_gateway_db_muse_accounts(db_path: Path, valid_ids: set[str] | No
     if not db_path.is_file():
         return
     try:
-        with closing(sqlite3.connect(db_path.resolve(), timeout=5.0)) as conn:
+        with open_wal_sqlite(db_path) as conn, begin_immediate(conn):
             conn.execute("DELETE FROM accounts WHERE provider = 'muse'")
             has_mod_table = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='mod_muse_ai__account'"
@@ -339,7 +342,6 @@ def clear_stale_gateway_db_muse_accounts(db_path: Path, valid_ids: set[str] | No
                     )
                 else:
                     conn.execute("DELETE FROM mod_muse_ai__account")
-            conn.commit()
     except (sqlite3.Error, OSError) as exc:
         print(f"[warn] failed clearing stale muse rows in gateway.db: {exc}", file=sys.stderr)
 

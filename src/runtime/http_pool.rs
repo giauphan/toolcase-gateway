@@ -32,7 +32,7 @@ impl Default for HttpAgentOptions<'_> {
             bypass_proxy: false,
             proxy_url: None,
             timeout_global: None,
-            max_redirects: 10,
+            max_redirects: 0,
             http_status_as_error: true,
         }
     }
@@ -122,6 +122,11 @@ pub fn pooled_http_agent(opts: HttpAgentOptions<'_>) -> io::Result<ureq::Agent> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_options_disable_redirects_to_prevent_ssrf_footguns() {
+        assert_eq!(HttpAgentOptions::default().max_redirects, 0);
+    }
 
     #[test]
     fn pooled_http_agent_rejects_malformed_proxy_and_caches_valid_configs() {

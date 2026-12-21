@@ -162,7 +162,8 @@ def load_us_proxies_from_db(db_path: Path) -> list[str]:
         return []
     proxies: list[str] = []
     try:
-        with closing(sqlite3.connect(resolved_path)) as conn:
+        with closing(sqlite3.connect(resolved_path, timeout=5.0)) as conn:
+            conn.execute("PRAGMA busy_timeout = 5000")
             conn.execute("PRAGMA query_only = ON")
             rows = conn.execute(
                 "SELECT proxy_json FROM mod_proxy_guard__proxies "

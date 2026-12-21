@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
@@ -28,10 +28,12 @@ if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
 from muse_studio_recycler import (  # noqa: E402
+    begin_immediate,
     collect_active_order_emails,
     ensure_studio_pool_reserved_in_shop,
     extract_hatch_sess_from_text,
     load_shop_sold_or_ordered_identities,
+    open_wal_sqlite,
     purge_evicted_account_thread_files,
     remove_from_recycle_ledger,
     reserve_1b_for_studio,
@@ -200,7 +202,7 @@ def reconcile_dead_pool_cookies_in_state_db(
     flagged = 0
     now_iso = datetime.now(timezone.utc).isoformat()
     try:
-        with closing(sqlite3.connect(muse_db.resolve(), timeout=5.0)) as mconn:
+        with open_wal_sqlite(muse_db) as mconn, begin_immediate(mconn):
             for email_low, reason in dead:
                 row = mconn.execute(
                     "SELECT cookie_expired, payload_json FROM accounts WHERE LOWER(genro_email)=?",
@@ -211,8 +213,6 @@ def reconcile_dead_pool_cookies_in_state_db(
                 item, det = _parse_payload_details(row[1])
                 _mark_cookie_expired_row(mconn, email_low, item, det, reason, now_iso)
                 flagged += 1
-            if flagged > 0:
-                mconn.commit()
     except (sqlite3.Error, OSError):
         return flagged
     return flagged
@@ -340,8 +340,11 @@ def evict_ineligible_studio_accounts(
     sold_evicted_labels: list[str] = []
 
     try:
-        mconn = sqlite3.connect(muse_db.resolve(), timeout=5.0) if (has_muse_db and muse_db is not None) else None
-        try:
+        with ExitStack() as stack:
+            mconn: sqlite3.Connection | None = None
+            if has_muse_db and muse_db is not None:
+                mconn = stack.enter_context(open_wal_sqlite(muse_db))
+                stack.enter_context(begin_immediate(mconn))
             for acc in accounts:
                 label_low = str(acc.get("label") or "").strip().lower()
                 if _is_account_sold_in_shop(acc, sold_emails, sold_tokens):
@@ -359,11 +362,6 @@ def evict_ineligible_studio_accounts(
                     continue
                 kept.append(acc)
             _mark_sold_in_muse_state_db(mconn, sold_evicted_labels)
-            if mconn is not None and evicted_labels:
-                mconn.commit()
-        finally:
-            if mconn is not None:
-                mconn.close()
     except (sqlite3.Error, OSError):
         return list(accounts), [], []
 
@@ -381,8 +379,7 @@ def _load_shop_inventory_sets(shop_db: Path) -> tuple[set[str], set[str]]:
     if not shop_db.is_file():
         return set(), set()
     try:
-        with closing(sqlite3.connect(shop_db.resolve(), timeout=5.0)) as sc:
-            sc.execute("PRAGMA query_only = ON")
+        with open_wal_sqlite(shop_db, query_only=True) as sc:
             inv_cols = {str(r[1]) for r in sc.execute("PRAGMA table_info(inventory)").fetchall()}
             swap_expr = "COALESCE(swapped_to_email, '')" if "swapped_to_email" in inv_cols else "''"
             sold_or_resv: set[str] = set()
@@ -448,12 +445,12 @@ def _mark_imported_to_gateway(
     cand.details["imported_at"] = now_iso
     cand.details["ready_for_invite_bot"] = False
     cand.item["details"] = cand.details
-    mconn.execute(
-        "UPDATE accounts SET imported_to_shopbot=1, ready_for_invite=0, payload_json=? "
-        "WHERE LOWER(genro_email)=?",
-        (json.dumps(cand.item), cand.email),
-    )
-    mconn.commit()
+    with begin_immediate(mconn):
+        mconn.execute(
+            "UPDATE accounts SET imported_to_shopbot=1, ready_for_invite=0, payload_json=? "
+            "WHERE LOWER(genro_email)=?",
+            (json.dumps(cand.item), cand.email),
+        )
 
 
 def _candidate_priority(email_low: str, tier_upper: str, avail_emails: set[str]) -> int:
@@ -488,7 +485,8 @@ def _stage_single_row(
     hatch_tok = extract_hatch_sess_token(cookie)
     if not cookie or not hatch_tok:
         if item.get("storage_state_file") or item.get("cookies_file"):
-            _mark_cookie_expired_row(mconn, ge, item, det, "missing_hatch_sess_in_profile", now_iso)
+            with begin_immediate(mconn):
+                _mark_cookie_expired_row(mconn, ge, item, det, "missing_hatch_sess_in_profile", now_iso)
         return None
     tier = str(tok_tier or "").strip().upper()
     return seq_order, tier, hatch_tok, _PoolCandidate(ge, item, det, cookie, hatch_tok)
@@ -518,7 +516,6 @@ def _prepare_unique_old_candidates(
         prio = _candidate_priority(cand.email, tier, avail_emails)
         staged.append((prio, seq_order, cand))
 
-    mconn.commit()
     staged.sort(key=lambda entry: (entry[0], entry[1]))
     return [
         cand
@@ -659,8 +656,8 @@ def _record_dead_probe_if_permanent(
     if res.active or not is_permanent_cookie_failure(res.reason):
         return
     try:
-        _mark_cookie_expired_row(mconn, cand.email, cand.item, cand.details, res.reason, now_iso)
-        mconn.commit()
+        with begin_immediate(mconn):
+            _mark_cookie_expired_row(mconn, cand.email, cand.item, cand.details, res.reason, now_iso)
     except sqlite3.Error:
         pass
 
@@ -732,7 +729,7 @@ def replenish_old_1b_2b_studio_pool(
     )
 
     try:
-        with closing(sqlite3.connect(muse_db.resolve(), timeout=5.0)) as mconn:
+        with open_wal_sqlite(muse_db) as mconn:
             candidates = _prepare_unique_old_candidates(
                 mconn, _query_raw_1b_2b_rows(mconn), muse_reg_dir, avail_emails, sold_or_resv, ctx.seen, ctx.now_iso
             )
