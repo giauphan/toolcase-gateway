@@ -93,8 +93,14 @@ impl MuseVideoLedger {
     fn connect(&self) -> io::Result<Connection> {
         let conn = Connection::open(&self.db_path)
             .map_err(|e| io::Error::other(format!("muse ledger sqlite open failed: {e}")))?;
-        let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
-        let _ = conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(|e| io::Error::other(format!("muse ledger busy_timeout failed: {e}")))?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA foreign_keys = ON;",
+        )
+        .map_err(|e| io::Error::other(format!("muse ledger pragma init failed: {e}")))?;
         Ok(conn)
     }
 

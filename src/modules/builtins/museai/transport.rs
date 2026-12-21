@@ -12,12 +12,11 @@ use tungstenite::{client_tls_with_config, connect, HandshakeError, Message, WebS
 
 const MAX_MUSE_WS_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const MAX_MUSE_ASSEMBLED_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
+const FIRST_PARTY_MUSE_MAX_REDIRECTS: u32 = 3;
 
 pub const MUSE_WS_OPERATION_DEADLINE_SECS: u64 = 360;
 pub const DEFAULT_MUSE_WS_HEARTBEAT_SECS: u64 = 10;
 
-/// Ensures a process-wide default `rustls` `CryptoProvider` (`ring`) is installed before any TLS
-/// handshake when transitive dependencies co-enable `aws-lc-rs` alongside `ring`.
 #[allow(deprecated)]
 pub fn ensure_rustls_crypto_provider() {
     static INIT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
@@ -106,10 +105,12 @@ pub fn ureq_agent_for(url: &str) -> ureq::Agent {
     ensure_rustls_crypto_provider();
     let opts = crate::runtime::http_pool::HttpAgentOptions {
         bypass_proxy: is_loopback_url(url),
+        max_redirects: FIRST_PARTY_MUSE_MAX_REDIRECTS,
         ..Default::default()
     };
     crate::runtime::http_pool::pooled_http_agent(opts).unwrap_or_else(|_| {
-        let mut builder = ureq::Agent::config_builder();
+        let mut builder =
+            ureq::Agent::config_builder().max_redirects(FIRST_PARTY_MUSE_MAX_REDIRECTS);
         if opts.bypass_proxy {
             builder = builder.proxy(None);
         }
@@ -117,14 +118,10 @@ pub fn ureq_agent_for(url: &str) -> ureq::Agent {
     })
 }
 
-/// Returns a pooled `ureq::Agent` with optional explicit per-account HTTP/HTTPS proxy (bypassing for loopback)
-/// and a bounded 30-second global HTTP timeout so stalled proxies fail over promptly.
-/// Fails closed with `InvalidInput` if an explicit non-empty proxy URL cannot be parsed.
 pub fn ureq_agent_for_proxy(url: &str, proxy_url: Option<&str>) -> io::Result<ureq::Agent> {
     ureq_agent_for_proxy_with_timeout(url, proxy_url, Duration::from_secs(30))
 }
 
-/// Returns a pooled `ureq::Agent` with optional explicit per-account HTTP/HTTPS proxy and custom timeout.
 pub fn ureq_agent_for_proxy_with_timeout(
     url: &str,
     proxy_url: Option<&str>,
@@ -135,6 +132,7 @@ pub fn ureq_agent_for_proxy_with_timeout(
         bypass_proxy: is_loopback_url(url),
         proxy_url,
         timeout_global: Some(timeout),
+        max_redirects: FIRST_PARTY_MUSE_MAX_REDIRECTS,
         ..Default::default()
     };
     crate::runtime::http_pool::pooled_http_agent(opts).map_err(|err| {
@@ -252,8 +250,6 @@ pub(crate) fn build_ws_request(
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         request.headers_mut().insert(name, hv);
     }
-    // Real browsers never attach `muse.ai` domain cookies cross-site to `*.metaaivm.com` WebSockets;
-    // keep Cookie attachment strictly for non-metaaivm loopback test mocks.
     if !cookie.is_empty() && !is_metaaivm_ws_url(url) {
         let hv = HeaderValue::from_str(cookie)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
@@ -400,8 +396,6 @@ impl MuseWebSocket {
                             "Muse operation deadline exceeded",
                         ));
                     }
-                    // Send active WebSocket Ping keepalive so Static ISP proxies / NAT tables
-                    // never drop silent 60-180s CVM video render connections, and dead peers fail fast.
                     self.apply_deadline()?;
                     self.socket.send(Message::Ping(b"muse-hb".to_vec()))?;
                     continue;
@@ -445,8 +439,6 @@ impl MuseWebSocket {
         body: &[u8],
     ) -> io::Result<()> {
         let chunk_id = (uuid::Uuid::new_v4().as_u128() & 0x7FFF_FFFF_FFFF_FFFF) as i64;
-
-        // Send single ApplicationRequest with body and end_body = true
         let app_req = crate::providers::museai::protocol::encode_application_request(
             verb, path, headers, body, true,
         );

@@ -1,6 +1,6 @@
 //! SQLite adapter implementing the `StorageRepository` port.
 
-use rusqlite::{params, Connection, OpenFlags};
+use rusqlite::{params, Connection, OpenFlags, TransactionBehavior};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -73,14 +73,14 @@ impl SqliteStorage {
         };
 
         // Enable WAL mode, busy_timeout, and foreign keys for durability and concurrent performance
-        let _ = conn.execute_batch(
+        conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA foreign_keys = ON;
              PRAGMA synchronous = NORMAL;
              PRAGMA busy_timeout = 5000;
              PRAGMA cache_size = -16000;
              PRAGMA temp_store = MEMORY;",
-        );
+        )?;
 
         let mut storage = Self {
             conn: Mutex::new(conn),
@@ -193,9 +193,6 @@ impl SqliteStorage {
     }
 
     /// Encrypts credentials that older builds stored as plaintext.
-    ///
-    /// Runs once per startup when a master key is configured, so production
-    /// databases stop carrying readable secrets regardless of their history.
     pub fn encrypt_plaintext_credentials(&self) -> Result<usize, StorageError> {
         if self.encryption_key.trim().is_empty() {
             return Ok(0);
@@ -207,7 +204,7 @@ impl SqliteStorage {
             .conn
             .lock()
             .map_err(|e| StorageError::Database(e.to_string()))?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let pending = {
             let mut stmt = tx.prepare("SELECT id, key FROM accounts")?;
             let rows = stmt.query_map([], |row| {
@@ -232,9 +229,6 @@ impl SqliteStorage {
             migrated += 1;
         }
         if migrated > 0 {
-            // Persist the intent in the same transaction: a crash before the
-            // scrub completes must not let the next startup skip cleanup just
-            // because every row already looks encrypted.
             tx.execute(
                 "INSERT INTO settings (key, value, updated_at)
                  VALUES (?1, '1', CURRENT_TIMESTAMP)
@@ -245,9 +239,6 @@ impl SqliteStorage {
         tx.commit()?;
 
         if migrated > 0 || cleanup_pending {
-            // WAL retains the pre-update pages until a checkpoint, and freed
-            // pages can still hold the old bytes. Rewrite the database so no
-            // readable credential survives on disk before startup completes.
             Self::scrub_plaintext_pages(&conn)?;
             conn.execute(
                 "DELETE FROM settings WHERE key = ?1",
@@ -257,14 +248,12 @@ impl SqliteStorage {
         Ok(migrated)
     }
 
-    /// Flushes and rewrites the database file so no plaintext page survives.
     fn scrub_plaintext_pages(conn: &Connection) -> Result<(), StorageError> {
         Self::checkpoint_truncate(conn)?;
         conn.execute_batch("VACUUM;")?;
         Self::checkpoint_truncate(conn)
     }
 
-    /// Runs `wal_checkpoint(TRUNCATE)` and fails when SQLite reports it blocked.
     fn checkpoint_truncate(conn: &Connection) -> Result<(), StorageError> {
         for attempt in 0..5 {
             let busy = {
@@ -283,7 +272,6 @@ impl SqliteStorage {
         ))
     }
 
-    /// Access the underlying path of the SQLite database.
     pub fn db_path(&self) -> &Path {
         &self.db_path
     }
@@ -332,11 +320,9 @@ impl StorageRepository for SqliteStorage {
             .conn
             .lock()
             .map_err(|e| StorageError::Database(e.to_string()))?;
-        // Enforce FULL durability for atomic security-state commits (e.g. password rotation)
-        // so SQLite fsyncs the WAL commit before reporting success.
         conn.execute_batch("PRAGMA synchronous = FULL;")?;
         let commit_res = (|| -> Result<(), StorageError> {
-            let tx = conn.transaction()?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             for (key, value) in entries {
                 tx.execute(
                     "INSERT INTO settings (key, value, updated_at) VALUES (?1, ?2, CURRENT_TIMESTAMP)
@@ -384,7 +370,7 @@ impl StorageRepository for SqliteStorage {
             .conn
             .lock()
             .map_err(|e| StorageError::Database(e.to_string()))?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute("DELETE FROM accounts", [])?;
         {
             let mut stmt = tx.prepare(
@@ -425,7 +411,7 @@ impl StorageRepository for SqliteStorage {
             .conn
             .lock()
             .map_err(|e| StorageError::Database(e.to_string()))?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
             "DELETE FROM accounts WHERE provider = ?1",
             params![provider],
