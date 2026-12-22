@@ -78,15 +78,9 @@ def is_valid_vm_id(vm_id: str | None) -> bool:
 def extract_vm_and_ws_from_session(session: dict[str, Any]) -> tuple[str, str, str]:
     """Extract (vm_id, ws_url, notary_token) from Muse /api/session payload."""
     vms = session.get("vms") if isinstance(session.get("vms"), list) else []
-    preferred = next(
-        (vm for vm in vms if isinstance(vm, dict) and vm.get("is_preferred") is True),
-        None,
-    )
+    preferred = next((vm for vm in vms if isinstance(vm, dict) and vm.get("is_preferred") is True), None)
     if preferred is None:
-        preferred = next(
-            (vm for vm in vms if isinstance(vm, dict) and vm.get("endpoint_url")),
-            None,
-        )
+        preferred = next((vm for vm in vms if isinstance(vm, dict) and vm.get("endpoint_url")), None)
     if preferred is None and vms and isinstance(vms[0], dict):
         preferred = vms[0]
 
@@ -121,12 +115,8 @@ def inspect_muse_ssr_html(html: str, final_url: str) -> tuple[bool, str]:
 
 
 def _build_opener(proxy_url: str | None) -> urllib.request.OpenerDirector:
-    proxy_handler = (
-        urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})
-        if proxy_url
-        else urllib.request.ProxyHandler({})
-    )
-    return urllib.request.build_opener(proxy_handler)
+    handler = urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url} if proxy_url else {})
+    return urllib.request.build_opener(handler)
 
 
 def _escape_curl_cfg(value: str) -> str:
@@ -138,13 +128,7 @@ def _is_trusted_muse_https_redirect(target_url: str) -> bool:
     host = (parsed.hostname or "").strip().lower()
     if parsed.scheme.lower() != "https" or not host:
         return False
-    return (
-        host == "muse.ai"
-        or host.endswith(".muse.ai")
-        or host.endswith(".metaaivm.com")
-        or host == "meta.ai"
-        or host.endswith(".meta.ai")
-    )
+    return host in {"muse.ai", "meta.ai"} or host.endswith((".muse.ai", ".metaaivm.com", ".meta.ai"))
 
 
 def _https_proxy_http_call(
@@ -159,9 +143,7 @@ def _https_proxy_http_call(
     try:
         import httpx  # type: ignore
 
-        current_url = url
-        current_method = method
-        current_body = json_body
+        current_url, current_method, current_body = url, method, json_body
         with httpx.Client(proxy=proxy_url, timeout=timeout, follow_redirects=False) as client:
             for _ in range(_MAX_TRUSTED_REDIRECTS + 1):
                 resp = client.request(current_method, current_url, headers=headers, json=current_body)
@@ -175,8 +157,7 @@ def _https_proxy_http_call(
                     return resp.status_code, next_url, resp.text
                 current_url = next_url
                 if resp.status_code in (301, 302, 303) and current_method.upper() != "GET":
-                    current_method = "GET"
-                    current_body = None
+                    current_method, current_body = "GET", None
             return resp.status_code, str(resp.url), resp.text
     except ImportError:
         pass
@@ -187,26 +168,17 @@ def _https_proxy_http_call(
         f'url = "{_escape_curl_cfg(url)}"',
         f'request = "{_escape_curl_cfg(method)}"',
         f"max-time = {max(1, int(timeout))}",
+        *(f'header = "{_escape_curl_cfg(f"{k}: {v}")}"' for k, v in headers.items()),
     ]
-    for k, v in headers.items():
-        cfg_lines.append(f'header = "{_escape_curl_cfg(f"{k}: {v}")}"')
     if json_body is not None:
-        body_str = json.dumps(json_body)
-        cfg_lines.append(f'data = "{_escape_curl_cfg(body_str)}"')
+        cfg_lines.append(f'data = "{_escape_curl_cfg(json.dumps(json_body))}"')
+    curl_args = [
+        "curl", "-sS", "-L", "--proto-redir", "=https",
+        "--max-redirs", str(_MAX_TRUSTED_REDIRECTS), "-K", "-",
+        "-w", f"\n{marker}:%{{http_code}}:%{{url_effective}}",
+    ]
     proc = subprocess.run(
-        [
-            "curl",
-            "-sS",
-            "-L",
-            "--proto-redir",
-            "=https",
-            "--max-redirs",
-            str(_MAX_TRUSTED_REDIRECTS),
-            "-K",
-            "-",
-            "-w",
-            f"\n{marker}:%{{http_code}}:%{{url_effective}}",
-        ],
+        curl_args,
         input="\n".join(cfg_lines) + "\n",
         text=True,
         capture_output=True,
@@ -223,9 +195,7 @@ def _https_proxy_http_call(
 def _encode_request_body(method: str, json_body: dict[str, Any] | None) -> bytes | None:
     if json_body is not None:
         return json.dumps(json_body).encode("utf-8")
-    if method.upper() == "POST":
-        return b""
-    return None
+    return b"" if method.upper() == "POST" else None
 
 
 def http_call(
@@ -245,12 +215,10 @@ def http_call(
             url, method=method, headers=hdrs, json_body=json_body, proxy_url=proxy_url, timeout=timeout
         )
     opener = _build_opener(proxy_url)
-    data = _encode_request_body(method, json_body)
-    req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+    req = urllib.request.Request(url, data=_encode_request_body(method, json_body), headers=hdrs, method=method)
     try:
         with opener.open(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
-            return resp.status, str(resp.geturl()), raw
+            return resp.status, str(resp.geturl()), resp.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
         return exc.code, str(exc.geturl()), body
@@ -260,9 +228,7 @@ def _extract_cookie_list(raw: Any) -> list[Any]:
     if isinstance(raw, dict):
         cookies = raw.get("cookies", [])
         return cookies if isinstance(cookies, list) else []
-    if isinstance(raw, list):
-        return raw
-    return []
+    return raw if isinstance(raw, list) else []
 
 
 def _load_cookies_from_profile(cookies_file: Path) -> str:
@@ -335,13 +301,7 @@ def _try_reload_cookie_via_rpc(
             f"{rpc_url.rstrip('/')}/v1/accounts/check",
             method="POST",
             headers=headers,
-            json_body={
-                "email": email,
-                "capture_proof": False,
-                "refresh_balance": False,
-                "auto_reload": True,
-                "fast_http": False,
-            },
+            json_body={"email": email, "capture_proof": False, "refresh_balance": False, "auto_reload": True, "fast_http": False},
             timeout=15.0,
         )
         if status == 200 and str(json.loads(body).get("status") or "").upper() == "ACTIVE":
@@ -356,9 +316,7 @@ def _try_reload_cookie_via_rpc(
             )
             if r_status == 200 and int(json.loads(r_body).get("reloaded") or 0) >= 1:
                 reloaded_ok = True
-        if not reloaded_ok:
-            return ""
-        return _read_profile_cookie_from_state_db(email, muse_reg_dir)
+        return _read_profile_cookie_from_state_db(email, muse_reg_dir) if reloaded_ok else ""
     except Exception:
         return ""
 
@@ -417,40 +375,77 @@ def _open_ws_tunnel_socket(
     return sock, "ok"
 
 
+def _muse_api_post_headers(base_url: str, cookie: str) -> dict[str, str]:
+    return {
+        "Cookie": cookie,
+        "Accept": _MIME_JSON,
+        "Origin": base_url,
+        "Referer": f"{base_url}/",
+        "sec-fetch-dest": "empty",
+        "sec-fetch-mode": "cors",
+        "sec-fetch-site": "same-origin",
+    }
+
+
 def _fetch_ws_auth_token(
-    base_url: str,
-    cookie: str,
-    proxy_url: str | None,
-    http_fn: Callable[..., tuple[int, str, str]],
+    base_url: str, cookie: str, proxy_url: str | None, http_fn: Callable[..., tuple[int, str, str]]
 ) -> tuple[str, str]:
     try:
         st, _, raw_auth = http_fn(
             f"{base_url}/api/auth/check",
             method="POST",
-            headers={
-                "Cookie": cookie,
-                "Accept": _MIME_JSON,
-                "Origin": base_url,
-                "Referer": f"{base_url}/",
-                "sec-fetch-dest": "empty",
-                "sec-fetch-mode": "cors",
-                "sec-fetch-site": "same-origin",
-            },
+            headers=_muse_api_post_headers(base_url, cookie),
             proxy_url=proxy_url,
             timeout=12.0,
         )
     except Exception as exc:
         return "", f"auth_check_network_error:{exc}"
-
     if st != 200:
         return "", f"auth_check_http_{st}"
     try:
         tok = str(json.loads(raw_auth or "{}").get("access_token") or "").strip()
     except ValueError:
         return "", "auth_check_invalid_json"
-    if not tok:
-        return "", "auth_check_empty_token"
-    return tok, "ok"
+    return (tok, "ok") if tok else ("", "auth_check_empty_token")
+
+
+def _fetch_hatch_ws_tokens(
+    base_url: str,
+    vm_id: str,
+    ws_url: str,
+    cookie: str,
+    proxy_url: str | None,
+    http_fn: Callable[..., tuple[int, str, str]],
+) -> tuple[str, str, str]:
+    """Mint VM-bound `muse-secret-edge-...` JWT + `endorsement.v1...` notary token via POST /api/hatch/token."""
+    vm_addr = ws_url or (f"wss://{vm_id}.metaaivm.com/" if is_valid_vm_id(vm_id) else "wss://hatch.metaaivm.com/v1/noise")
+    payload: dict[str, Any] = {"vmAddress": vm_addr, **({"vmName": vm_id} if is_valid_vm_id(vm_id) else {})}
+    try:
+        st, _, raw_body = http_fn(
+            f"{base_url}/api/hatch/token",
+            method="POST",
+            headers=_muse_api_post_headers(base_url, cookie),
+            json_body=payload,
+            proxy_url=proxy_url,
+            timeout=12.0,
+        )
+    except Exception as exc:
+        return "", "", f"hatch_token_network_error:{exc}"
+    if st in (401, 403):
+        return "", "", f"hatch_token_http_{st}"
+    if st == 200:
+        try:
+            data = json.loads(raw_body or "{}")
+        except ValueError:
+            return "", "", "hatch_token_invalid_json"
+        tok = str(data.get("token") or data.get("access_token") or "").strip()
+        notary = str(data.get("notary_token") or data.get("notaryToken") or "").strip()
+        if notary.startswith("delegation."):
+            notary = ""
+        if tok:
+            return tok, notary, "ok"
+    tok, reason = _fetch_ws_auth_token(base_url, cookie, proxy_url, http_fn)
+    return tok, "", reason
 
 
 def _close_sockets_quietly(*socks: socket.socket | ssl.SSLSocket | None) -> None:
@@ -479,43 +474,41 @@ def _check_ws_noise_upgrade(
     cookie: str,
     proxy_url: str | None,
     http_fn: Callable[..., tuple[int, str, str]],
-) -> tuple[bool, str]:
-    """Verify POST /api/auth/check token minting + wss://hatch.metaaivm.com/v1/noise HTTP 101 upgrade."""
-    tok, auth_reason = _fetch_ws_auth_token(base_url, cookie, proxy_url, http_fn)
+    *,
+    ws_url: str = "",
+) -> tuple[bool, str, str]:
+    """Verify POST /api/hatch/token VM-bound edge JWT + wss://hatch.metaaivm.com/v1/noise HTTP 101 upgrade."""
+    tok, notary, auth_reason = _fetch_hatch_ws_tokens(base_url, vm_id, ws_url, cookie, proxy_url, http_fn)
     if not tok:
-        return False, auth_reason
+        return False, auth_reason, ""
     if http_fn is not http_call:
-        return True, "ok"
+        return True, "ok", notary
 
     ws_host = "hatch.metaaivm.com"
-    q = urllib.parse.urlencode(
-        {"vm_id": vm_id, "auth_token": tok, "app_id": "hatch-web", "request_id": str(uuid.uuid4())}
-    )
+    q_params = {"vm_id": vm_id, "auth_token": tok, "app_id": "hatch-web", "app_version": "2", "request_id": str(uuid.uuid4())}
+    if notary:
+        q_params["notary_token"] = notary
+    q = urllib.parse.urlencode(q_params)
     raw_sock = None
     tls_sock = None
     try:
         raw_sock, status_msg = _open_ws_tunnel_socket(ws_host, 443, proxy_url)
         if status_msg == "skip":
-            return True, "ok"
+            return True, "ok", notary
         if raw_sock is None:
-            return False, status_msg
+            return False, status_msg, ""
         tls_sock = _create_tls12_context().wrap_socket(raw_sock, server_hostname=ws_host)
         raw_sock = None
         wkey = base64.b64encode(os.urandom(16)).decode()
         upgrade_req = (
-            f"GET /v1/noise?{q} HTTP/1.1\r\n"
-            f"Host: {ws_host}\r\n"
-            f"Upgrade: websocket\r\n"
-            f"Connection: Upgrade\r\n"
-            f"Sec-WebSocket-Key: {wkey}\r\n"
-            f"Sec-WebSocket-Version: 13\r\n"
-            f"Origin: {base_url}\r\n"
-            f"User-Agent: {_DEFAULT_UA}\r\n\r\n"
+            f"GET /v1/noise?{q} HTTP/1.1\r\nHost: {ws_host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {wkey}\r\nSec-WebSocket-Version: 13\r\nOrigin: {base_url}\r\nUser-Agent: {_DEFAULT_UA}\r\n\r\n"
         )
         tls_sock.sendall(upgrade_req.encode())
-        return _parse_ws_handshake_response(tls_sock.recv(4096).decode(errors="replace"))
+        ok, reason = _parse_ws_handshake_response(tls_sock.recv(4096).decode(errors="replace"))
+        return ok, reason, (notary if ok else "")
     except Exception as exc:
-        return False, f"ws_upgrade_error:{exc}"
+        return False, f"ws_upgrade_error:{exc}", ""
     finally:
         _close_sockets_quietly(tls_sock, raw_sock)
 
@@ -532,10 +525,7 @@ def _check_ssr_active(
             st, final_url, html = http_fn(
                 f"{base_url}/",
                 method="GET",
-                headers={
-                    "Cookie": cookie,
-                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                },
+                headers={"Cookie": cookie, "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},
                 proxy_url=ssr_proxy,
                 timeout=15.0,
             )
@@ -550,12 +540,7 @@ def _check_ssr_active(
 
 
 def _wake_vm_if_needed(
-    base_url: str,
-    vm_id: str,
-    vm_state: str,
-    cookie: str,
-    proxy: str | None,
-    http_fn: Callable[..., tuple[int, str, str]],
+    base_url: str, vm_id: str, vm_state: str, cookie: str, proxy: str | None, http_fn: Callable[..., tuple[int, str, str]]
 ) -> None:
     if vm_state.upper() in ("RUNNING", "ASSIGNED", "READY"):
         return
@@ -563,12 +548,7 @@ def _wake_vm_if_needed(
         http_fn(
             f"{base_url}/api/hatch/vm/wake",
             method="POST",
-            headers={
-                "Cookie": cookie,
-                "Accept": _MIME_JSON,
-                "Origin": base_url,
-                "Referer": f"{base_url}/",
-            },
+            headers=_muse_api_post_headers(base_url, cookie),
             json_body={"vm_id": vm_id, "retry_count": 0, "connect_attempt_id": str(uuid.uuid4())},
             proxy_url=proxy,
             timeout=10.0,
@@ -632,9 +612,13 @@ def _probe_single_proxy_session(
 
     _wake_vm_if_needed(base_url, vm_id, str(sess.get("vm_state") or ""), cookie, proxy, http_fn)
     if http_fn is http_call:
-        ws_ok, ws_reason = _check_ws_noise_upgrade(base_url, vm_id, cookie, proxy, http_fn)
+        ws_ok, ws_reason, minted_notary = _check_ws_noise_upgrade(
+            base_url, vm_id, cookie, proxy, http_fn, ws_url=ws_url
+        )
         if not ws_ok:
             return None, ws_reason, False
+        if minted_notary:
+            notary_token = minted_notary
     return (vm_id, ws_url, notary_token, proxy or "direct"), "active", False
 
 
@@ -654,7 +638,7 @@ def _probe_session_across_proxies(
         last_reason = reason
         if fatal_auth:
             return None, last_reason
-        if reason in ("ws_auth_http_401", "ws_auth_http_403"):
+        if reason in ("ws_auth_http_401", "ws_auth_http_403", "hatch_token_http_401", "hatch_token_http_403"):
             ws_auth_fails += 1
             if ws_auth_fails >= 2:
                 break

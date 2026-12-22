@@ -61,8 +61,8 @@ _PERMANENT_DEAD_COOKIE_REASONS = frozenset(
         "session_auth_http_403",
         "auth_check_http_401",
         "auth_check_http_403",
+        "hatch_token_http_401",
         "ws_auth_http_401",
-        "ws_auth_http_403",
     }
 )
 _RawAccountTuple = tuple[int, str, str, str, int, int, str]

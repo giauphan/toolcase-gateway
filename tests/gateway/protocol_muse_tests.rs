@@ -334,7 +334,7 @@ fn test_museai_bootstrap_falls_back_on_retryable_unavailable_when_vm_configured(
     config.museai_ws_url = "wss://5519984b-6b65-4014-8929-86b54a86f23c.metaaivm.com/".into();
 
     let bootstrapped = toolcase_gateway::museai::bootstrap_museai_config(&config).unwrap();
-    assert_eq!(bootstrapped.museai_access_token, "validated-access-tok");
+    assert_eq!(bootstrapped.museai_access_token, "hatch-tok");
     assert_eq!(bootstrapped.museai_notary_token, "validated-notary-tok");
     assert_eq!(
         bootstrapped.museai_vm_id,
@@ -345,6 +345,70 @@ fn test_museai_bootstrap_falls_back_on_retryable_unavailable_when_vm_configured(
         "wss://5519984b-6b65-4014-8929-86b54a86f23c.metaaivm.com/"
     );
     server_thread.join().unwrap();
+}
+
+#[test]
+fn test_museai_bootstrap_supersedes_abra_oauth_with_hatch_edge_jwt_and_remints_on_vm_migration() {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let migrated_vm = "ee3da572-3e13-474d-9b10-2c8abf447cb3";
+
+    let worker = std::thread::spawn(move || {
+        let steps: [(&str, Option<&str>, &str); 5] = [
+            (
+                "/api/hatch/vm/wake",
+                None,
+                r#"{"status":"already_running"}"#,
+            ),
+            (
+                "/api/auth/check",
+                None,
+                r#"{"ok":true,"access_token":"ABRAQWZAN_BROWSER_OAUTH_ONLY"}"#,
+            ),
+            (
+                "/api/hatch/token",
+                Some("stale-vm-old"),
+                r#"{"token":"muse-secret-edge-eyJold","notary_token":"endorsement.v1.old"}"#,
+            ),
+            (
+                "/api/session",
+                None,
+                r#"{"status":"assigned","vm_state":"RUNNING","vm_id":"ee3da572-3e13-474d-9b10-2c8abf447cb3","endpoint_url":"wss://ee3da572-3e13-474d-9b10-2c8abf447cb3.metaaivm.com/"}"#,
+            ),
+            (
+                "/api/hatch/token",
+                Some("ee3da572-3e13-474d-9b10-2c8abf447cb3"),
+                r#"{"token":"muse-secret-edge-eyJfresh","notary_token":"endorsement.v1.fresh"}"#,
+            ),
+        ];
+        for (expected_path, expected_vm_name, json_payload) in steps {
+            let (mut sock, _) = listener.accept().unwrap();
+            let incoming = toolcase_gateway::http::read_request(&mut sock).unwrap();
+            assert_eq!(incoming.path, expected_path);
+            if let Some(vm_name) = expected_vm_name {
+                let parsed: serde_json::Value = serde_json::from_slice(&incoming.body).unwrap();
+                assert_eq!(parsed["vmName"], vm_name);
+            }
+            let wire = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json_payload}",
+                json_payload.len()
+            );
+            sock.write_all(wire.as_bytes()).unwrap();
+        }
+    });
+
+    let mut cfg = test_config();
+    cfg.museai_base_url = format!("http://{addr}");
+    cfg.museai_cookie = "hatch_sess=live_cookie".into();
+    cfg.museai_vm_id = "stale-vm-old".into();
+    cfg.museai_ws_url = "wss://stale-vm-old.metaaivm.com/".into();
+    cfg.museai_notary_token = "endorsement.v1.cached_prior".into();
+
+    let resolved = toolcase_gateway::museai::bootstrap_museai_config(&cfg).unwrap();
+    assert_eq!(resolved.museai_vm_id, migrated_vm);
+    assert_eq!(resolved.museai_access_token, "muse-secret-edge-eyJfresh");
+    assert_eq!(resolved.museai_notary_token, "endorsement.v1.fresh");
+    worker.join().unwrap();
 }
 
 #[test]
