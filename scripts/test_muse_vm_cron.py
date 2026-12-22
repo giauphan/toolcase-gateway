@@ -91,8 +91,7 @@ class TestMuseVmCron(unittest.TestCase):
         self.assertEqual(ws_reason, "ok")
         self.assertEqual(ws_notary, "endorsement.v1.signed_cvm")
 
-        # Unendorsed delegation.* notary tokens must be stripped, and 401 on hatch/token is permanent auth death
-        # whereas ws_auth_http_403 (edge handshake 403 after 200 /api/session) must NOT poison cookie_expired=1.
+        # 401 on hatch/token is permanent auth death whereas ws_auth_http_403 must NOT poison cookie_expired=1.
         self.assertTrue(pool_filter.is_permanent_cookie_failure("hatch_token_http_401"))
         self.assertFalse(pool_filter.is_permanent_cookie_failure("ws_auth_http_403"))
 
@@ -207,6 +206,7 @@ class TestMuseVmCron(unittest.TestCase):
                 self.wfile.write(body)
 
             def log_message(self, *_args) -> None:
+                # Suppress noisy HTTPServer request logs during tests.
                 pass
 
         srv = HTTPServer(("127.0.0.1", 0), _Handler)
@@ -295,6 +295,7 @@ class TestMuseVmCron(unittest.TestCase):
                 self.wfile.write(body)
 
             def log_message(self, *_args) -> None:
+                # Suppress noisy HTTPServer request logs during tests.
                 pass
 
         srv = HTTPServer(("127.0.0.1", 0), _Handler)
@@ -368,6 +369,7 @@ class TestMuseVmCron(unittest.TestCase):
                 self.wfile.write(body)
 
             def log_message(self, *_args) -> None:
+                # Suppress noisy HTTPServer request logs during tests.
                 pass
 
         srv = HTTPServer(("127.0.0.1", 0), _UnauthHandler)

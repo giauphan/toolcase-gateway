@@ -5,6 +5,9 @@ use super::{
 use crate::config::Config;
 use std::io;
 
+const MUSE_BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36";
+const MUSE_SEC_CH_UA: &str = r#""Chromium";v="154", "Brave";v="154", "Not A(Brand";v="99""#;
+
 enum AuthCheckOutcome {
     Token(String),
     Unauthorized,
@@ -43,6 +46,45 @@ fn proxy_opt(config: &Config) -> Option<&str> {
     (!trimmed.is_empty()).then_some(trimmed)
 }
 
+fn post_muse_json(
+    base_url: &str,
+    endpoint_path: &str,
+    cookie: &str,
+    proxy_url: Option<&str>,
+    body: serde_json::Value,
+) -> Option<serde_json::Value> {
+    let Ok(agent) = crate::providers::museai::transport::ureq_agent_for_proxy_with_timeout(
+        base_url,
+        proxy_url,
+        std::time::Duration::from_secs(10),
+    ) else {
+        return None;
+    };
+    let mut request = agent
+        .post(&format!("{base_url}{endpoint_path}"))
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json")
+        .header("Origin", base_url)
+        .header("Referer", &format!("{base_url}/"))
+        .header("User-Agent", MUSE_BROWSER_UA)
+        .header("sec-ch-ua", MUSE_SEC_CH_UA)
+        .header("sec-ch-ua-mobile", "?0")
+        .header("sec-ch-ua-platform", r#""Windows""#)
+        .header("sec-fetch-dest", "empty")
+        .header("sec-fetch-mode", "cors")
+        .header("sec-fetch-site", "same-origin");
+    if !cookie.is_empty() {
+        request = request.header("Cookie", cookie);
+    }
+    match request.send_json(body) {
+        Ok(response) => response.into_body().read_json::<serde_json::Value>().ok(),
+        Err(err) => {
+            debug_log(&format!("Note: POST {endpoint_path} failed: {err}"));
+            None
+        }
+    }
+}
+
 fn wake_vm_if_needed(base_url: &str, active_vm_id: &str, cookie: &str, proxy_url: Option<&str>) {
     if !is_valid_vm_id(active_vm_id) {
         return;
@@ -52,58 +94,18 @@ fn wake_vm_if_needed(base_url: &str, active_vm_id: &str, cookie: &str, proxy_url
         "retry_count": 0,
         "connect_attempt_id": uuid::Uuid::new_v4().to_string()
     });
-    let Ok(agent) = crate::providers::museai::transport::ureq_agent_for_proxy_with_timeout(
-        base_url,
-        proxy_url,
-        std::time::Duration::from_secs(10),
-    ) else {
-        return;
-    };
-    let mut wake_req = agent
-        .post(&format!("{base_url}/api/hatch/vm/wake"))
-        .header("Content-Type", "application/json")
-        .header("Accept", "application/json")
-        .header("Origin", base_url)
-        .header("Referer", &format!("{base_url}/"))
-        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36")
-        .header("sec-ch-ua", r#""Chromium";v="154", "Brave";v="154", "Not A(Brand";v="99""#)
-        .header("sec-ch-ua-mobile", "?0")
-        .header("sec-ch-ua-platform", r#""Windows""#)
-        .header("sec-fetch-dest", "empty")
-        .header("sec-fetch-mode", "cors")
-        .header("sec-fetch-site", "same-origin");
-
-    if !cookie.is_empty() {
-        wake_req = wake_req.header("Cookie", cookie);
-    }
-
-    match wake_req.send_json(wake_body) {
-        Ok(response) => {
-            if response.status() == 200 {
-                let wake_status = response
-                    .into_body()
-                    .read_json::<serde_json::Value>()
-                    .ok()
-                    .and_then(|wake| {
-                        wake.get("status")
-                            .and_then(|value| value.as_str())
-                            .map(str::to_owned)
-                    });
-                match wake_status.as_deref() {
-                    Some("wake_requested" | "already_running" | "ready") => debug_log(
-                        "Note: Muse VM wake acknowledged; readiness still requires RUNNING session",
-                    ),
-                    Some("failed") => {
-                        debug_log("Note: Muse VM wake endpoint returned failed status");
-                    }
-                    _ => debug_log(
-                        "Note: Muse VM wake returned HTTP 200; readiness still requires RUNNING session",
-                    ),
-                }
+    if let Some(wake) = post_muse_json(base_url, "/api/hatch/vm/wake", cookie, proxy_url, wake_body)
+    {
+        match wake.get("status").and_then(|value| value.as_str()) {
+            Some("wake_requested" | "already_running" | "ready") => {
+                debug_log(
+                    "Note: Muse VM wake acknowledged; readiness still requires RUNNING session",
+                );
             }
-        }
-        Err(e) => {
-            debug_log(&format!("Note: Failed to wake VM. Error: {e}"));
+            Some("failed") => debug_log("Note: Muse VM wake endpoint returned failed status"),
+            _ => debug_log(
+                "Note: Muse VM wake returned HTTP 200; readiness still requires RUNNING session",
+            ),
         }
     }
 }
@@ -125,8 +127,8 @@ fn fetch_auth_check_token(
         .header("Accept", "application/json")
         .header("Origin", base_url)
         .header("Referer", &format!("{base_url}/"))
-        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36")
-        .header("sec-ch-ua", r#""Chromium";v="154", "Brave";v="154", "Not A(Brand";v="99""#)
+        .header("User-Agent", MUSE_BROWSER_UA)
+        .header("sec-ch-ua", MUSE_SEC_CH_UA)
         .header("sec-ch-ua-mobile", "?0")
         .header("sec-ch-ua-platform", r#""Windows""#)
         .header("sec-fetch-dest", "empty")
@@ -175,60 +177,30 @@ fn fetch_hatch_token(
     body: serde_json::Value,
     bootstrapped: &mut Config,
 ) {
-    let Ok(agent) = crate::providers::museai::transport::ureq_agent_for_proxy_with_timeout(
-        base_url,
-        proxy_url,
-        std::time::Duration::from_secs(10),
-    ) else {
+    let Some(session) = post_muse_json(base_url, "/api/hatch/token", cookie, proxy_url, body)
+    else {
         return;
     };
-    let mut request = agent
-        .post(&format!("{base_url}/api/hatch/token"))
-        .header("Content-Type", "application/json")
-        .header("Accept", "application/json")
-        .header("Origin", base_url)
-        .header("Referer", &format!("{base_url}/"))
-        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36")
-        .header("sec-ch-ua", r#""Chromium";v="154", "Brave";v="154", "Not A(Brand";v="99""#)
-        .header("sec-ch-ua-mobile", "?0")
-        .header("sec-ch-ua-platform", r#""Windows""#)
-        .header("sec-fetch-dest", "empty")
-        .header("sec-fetch-mode", "cors")
-        .header("sec-fetch-site", "same-origin");
-
-    if !cookie.is_empty() {
-        request = request.header("Cookie", cookie);
+    // VM-bound hatch edge JWTs (`muse-secret-edge-...`) always supersede browser OAuth
+    // `ABRA...` tokens returned by `/api/auth/check`, which `hatch.metaaivm.com` rejects
+    // with HTTP 403 Forbidden on WebSocket `/v1/noise` handshakes.
+    if let Some(token) = session
+        .get("token")
+        .or_else(|| session.get("access_token"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        bootstrapped.museai_access_token = token.to_owned();
     }
-
-    match request.send_json(body) {
-        Ok(response) => {
-            if let Ok(session) = response.into_body().read_json::<serde_json::Value>() {
-                // VM-bound hatch edge JWTs (`muse-secret-edge-...`) always supersede browser
-                // OAuth `ABRA...` tokens returned by `/api/auth/check`, which `hatch.metaaivm.com`
-                // rejects with HTTP 403 Forbidden on WebSocket `/v1/noise` handshakes.
-                if let Some(token) = session
-                    .get("token")
-                    .or_else(|| session.get("access_token"))
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    bootstrapped.museai_access_token = token.to_owned();
-                }
-                if let Some(notary) = session
-                    .get("notary_token")
-                    .or_else(|| session.get("notaryToken"))
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|n| is_usable_ws_notary_token(n))
-                {
-                    bootstrapped.museai_notary_token = notary.to_owned();
-                }
-            }
-        }
-        Err(e) => {
-            debug_log(&format!("Note: POST /api/hatch/token failed: {e}"));
-        }
+    if let Some(notary) = session
+        .get("notary_token")
+        .or_else(|| session.get("notaryToken"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|n| is_usable_ws_notary_token(n))
+    {
+        bootstrapped.museai_notary_token = notary.to_owned();
     }
 }
 
@@ -243,48 +215,23 @@ fn fetch_noise_notary_token(
         return;
     }
     let body = serde_json::json!({ "vmName": vm_id });
-    let Ok(agent) = crate::providers::museai::transport::ureq_agent_for_proxy_with_timeout(
+    let Some(payload) = post_muse_json(
         base_url,
+        "/api/hatch/noise-notary-token",
+        cookie,
         proxy_url,
-        std::time::Duration::from_secs(10),
+        body,
     ) else {
         return;
     };
-    let mut request = agent
-        .post(&format!("{base_url}/api/hatch/noise-notary-token"))
-        .header("Content-Type", "application/json")
-        .header("Accept", "application/json")
-        .header("Origin", base_url)
-        .header("Referer", &format!("{base_url}/"))
-        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36")
-        .header("sec-ch-ua", r#""Chromium";v="154", "Brave";v="154", "Not A(Brand";v="99""#)
-        .header("sec-ch-ua-mobile", "?0")
-        .header("sec-ch-ua-platform", r#""Windows""#)
-        .header("sec-fetch-dest", "empty")
-        .header("sec-fetch-mode", "cors")
-        .header("sec-fetch-site", "same-origin");
-    if !cookie.is_empty() {
-        request = request.header("Cookie", cookie);
-    }
-    match request.send_json(body) {
-        Ok(response) => {
-            if let Ok(payload) = response.into_body().read_json::<serde_json::Value>() {
-                if let Some(notary) = payload
-                    .get("notaryToken")
-                    .or_else(|| payload.get("notary_token"))
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|n| is_usable_ws_notary_token(n))
-                {
-                    bootstrapped.museai_notary_token = notary.to_owned();
-                }
-            }
-        }
-        Err(e) => {
-            debug_log(&format!(
-                "Note: POST /api/hatch/noise-notary-token failed: {e}"
-            ));
-        }
+    if let Some(notary) = payload
+        .get("notaryToken")
+        .or_else(|| payload.get("notary_token"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|n| is_usable_ws_notary_token(n))
+    {
+        bootstrapped.museai_notary_token = notary.to_owned();
     }
 }
 
@@ -327,7 +274,7 @@ fn fetch_session_metadata(
         .header("Accept", "application/json")
         .header("Origin", base_url)
         .header("Referer", &format!("{base_url}/"))
-        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36")
+        .header("User-Agent", MUSE_BROWSER_UA)
         .header("sec-fetch-dest", "empty")
         .header("sec-fetch-mode", "cors")
         .header("sec-fetch-site", "same-origin");

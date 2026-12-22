@@ -349,98 +349,66 @@ fn test_museai_bootstrap_falls_back_on_retryable_unavailable_when_vm_configured(
 
 #[test]
 fn test_museai_bootstrap_supersedes_abra_oauth_with_hatch_edge_jwt_and_remints_on_vm_migration() {
-    let mock_muse = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let port = mock_muse.local_addr().unwrap().port();
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let migrated_vm = "ee3da572-3e13-474d-9b10-2c8abf447cb3";
 
-    let server_thread = std::thread::spawn(move || {
-        // 1. Pre-wake old VM
-        let (mut c1, _) = mock_muse.accept().unwrap();
-        let r1 = toolcase_gateway::http::read_request(&mut c1).unwrap();
-        assert_eq!(r1.path, "/api/hatch/vm/wake");
-        let wake = r#"{"status":"already_running"}"#;
-        write!(
-            c1,
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{wake}",
-            wake.len()
-        )
-        .unwrap();
-        drop(c1);
-
-        // 2. /api/auth/check returns browser OAuth `ABRA...` token (rejected by hatch.metaaivm.com WS with 403)
-        let (mut c2, _) = mock_muse.accept().unwrap();
-        let r2 = toolcase_gateway::http::read_request(&mut c2).unwrap();
-        assert_eq!(r2.path, "/api/auth/check");
-        let auth = r#"{"ok":true,"access_token":"ABRAQWZAN_BROWSER_OAUTH_ONLY"}"#;
-        write!(
-            c2,
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{auth}",
-            auth.len()
-        )
-        .unwrap();
-        drop(c2);
-
-        // 3. Even when `notary_token` was already cached on Config, `ABRA...` triggers `/api/hatch/token`
-        let (mut c3, _) = mock_muse.accept().unwrap();
-        let r3 = toolcase_gateway::http::read_request(&mut c3).unwrap();
-        assert_eq!(r3.path, "/api/hatch/token");
-        let req_json3: serde_json::Value = serde_json::from_slice(&r3.body).unwrap();
-        assert_eq!(req_json3["vmName"], "stale-vm-old");
-        let hatch3 = r#"{"token":"muse-secret-edge-eyJold","notary_token":"endorsement.v1.old"}"#;
-        write!(
-            c3,
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{hatch3}",
-            hatch3.len()
-        )
-        .unwrap();
-        drop(c3);
-
-        // 4. `/api/session` reveals migrated VM (`ee3da572-3e13-474d-9b10-2c8abf447cb3`) with NO inline `notary_token`
-        let (mut c4, _) = mock_muse.accept().unwrap();
-        let r4 = toolcase_gateway::http::read_request(&mut c4).unwrap();
-        assert_eq!(r4.path, "/api/session");
-        let sess4 = r#"{"status":"assigned","vm_state":"RUNNING","vm_id":"ee3da572-3e13-474d-9b10-2c8abf447cb3","endpoint_url":"wss://ee3da572-3e13-474d-9b10-2c8abf447cb3.metaaivm.com/"}"#;
-        write!(
-            c4,
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sess4}",
-            sess4.len()
-        )
-        .unwrap();
-        drop(c4);
-
-        // 5. Normal (`force_refresh=false`) bootstrap automatically re-mints `/api/hatch/token` for the migrated VM
-        let (mut c5, _) = mock_muse.accept().unwrap();
-        let r5 = toolcase_gateway::http::read_request(&mut c5).unwrap();
-        assert_eq!(r5.path, "/api/hatch/token");
-        let req_json5: serde_json::Value = serde_json::from_slice(&r5.body).unwrap();
-        assert_eq!(req_json5["vmName"], "ee3da572-3e13-474d-9b10-2c8abf447cb3");
-        let hatch5 =
-            r#"{"token":"muse-secret-edge-eyJfresh","notary_token":"endorsement.v1.fresh"}"#;
-        write!(
-            c5,
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{hatch5}",
-            hatch5.len()
-        )
-        .unwrap();
+    let worker = std::thread::spawn(move || {
+        let steps: [(&str, Option<&str>, &str); 5] = [
+            (
+                "/api/hatch/vm/wake",
+                None,
+                r#"{"status":"already_running"}"#,
+            ),
+            (
+                "/api/auth/check",
+                None,
+                r#"{"ok":true,"access_token":"ABRAQWZAN_BROWSER_OAUTH_ONLY"}"#,
+            ),
+            (
+                "/api/hatch/token",
+                Some("stale-vm-old"),
+                r#"{"token":"muse-secret-edge-eyJold","notary_token":"endorsement.v1.old"}"#,
+            ),
+            (
+                "/api/session",
+                None,
+                r#"{"status":"assigned","vm_state":"RUNNING","vm_id":"ee3da572-3e13-474d-9b10-2c8abf447cb3","endpoint_url":"wss://ee3da572-3e13-474d-9b10-2c8abf447cb3.metaaivm.com/"}"#,
+            ),
+            (
+                "/api/hatch/token",
+                Some("ee3da572-3e13-474d-9b10-2c8abf447cb3"),
+                r#"{"token":"muse-secret-edge-eyJfresh","notary_token":"endorsement.v1.fresh"}"#,
+            ),
+        ];
+        for (expected_path, expected_vm_name, json_payload) in steps {
+            let (mut sock, _) = listener.accept().unwrap();
+            let incoming = toolcase_gateway::http::read_request(&mut sock).unwrap();
+            assert_eq!(incoming.path, expected_path);
+            if let Some(vm_name) = expected_vm_name {
+                let parsed: serde_json::Value = serde_json::from_slice(&incoming.body).unwrap();
+                assert_eq!(parsed["vmName"], vm_name);
+            }
+            let wire = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json_payload}",
+                json_payload.len()
+            );
+            sock.write_all(wire.as_bytes()).unwrap();
+        }
     });
 
-    let mut config = test_config();
-    config.museai_base_url = format!("http://127.0.0.1:{port}");
-    config.museai_cookie = "hatch_sess=live_cookie".into();
-    config.museai_vm_id = "stale-vm-old".into();
-    config.museai_ws_url = "wss://stale-vm-old.metaaivm.com/".into();
-    config.museai_notary_token = "endorsement.v1.cached_prior".into();
+    let mut cfg = test_config();
+    cfg.museai_base_url = format!("http://{addr}");
+    cfg.museai_cookie = "hatch_sess=live_cookie".into();
+    cfg.museai_vm_id = "stale-vm-old".into();
+    cfg.museai_ws_url = "wss://stale-vm-old.metaaivm.com/".into();
+    cfg.museai_notary_token = "endorsement.v1.cached_prior".into();
 
-    let bootstrapped = toolcase_gateway::museai::bootstrap_museai_config(&config).unwrap();
-    assert_eq!(
-        bootstrapped.museai_vm_id,
-        "ee3da572-3e13-474d-9b10-2c8abf447cb3"
-    );
-    assert_eq!(
-        bootstrapped.museai_access_token,
-        "muse-secret-edge-eyJfresh"
-    );
-    assert_eq!(bootstrapped.museai_notary_token, "endorsement.v1.fresh");
-    server_thread.join().unwrap();
+    let resolved = toolcase_gateway::museai::bootstrap_museai_config(&cfg).unwrap();
+    assert_eq!(resolved.museai_vm_id, migrated_vm);
+    assert_eq!(resolved.museai_access_token, "muse-secret-edge-eyJfresh");
+    assert_eq!(resolved.museai_notary_token, "endorsement.v1.fresh");
+    worker.join().unwrap();
 }
 
 #[test]
