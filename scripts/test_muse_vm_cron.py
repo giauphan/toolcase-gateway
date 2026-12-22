@@ -10,6 +10,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import muse_studio_pool_filter as pool_filter  # noqa: E402
 import muse_vm_checker  # noqa: E402
 import muse_vm_cron as cron  # noqa: E402
 
@@ -30,6 +31,70 @@ class TestMuseVmCron(unittest.TestCase):
         )
         self.assertFalse(ok_ban)
         self.assertIn("ban_or_verification_gate", reason_ban)
+
+    def test_fetch_hatch_ws_tokens_mints_vm_bound_edge_jwt_and_guards_ws_403_cookie_poisoning(self) -> None:
+        seen_requests: list[tuple[str, dict[str, str], dict | None]] = []
+
+        def fake_hatch_http(
+            url: str,
+            *,
+            headers: dict[str, str] | None = None,
+            json_body: dict | None = None,
+            **_kwargs,
+        ):
+            seen_requests.append((url, dict(headers or {}), json_body))
+            if url.endswith("/api/hatch/token"):
+                return (
+                    200,
+                    url,
+                    json.dumps(
+                        {
+                            "token": "muse-secret-edge-eyJlive",
+                            "notary_token": "endorsement.v1.signed_cvm",
+                        }
+                    ),
+                )
+            return (200, url, '{"access_token":"ABRA_SHOULD_NOT_BE_USED"}')
+
+        tok, notary, reason = muse_vm_checker._fetch_hatch_ws_tokens(
+            "https://muse.ai",
+            "ee3da572-3e13-474d-9b10-2c8abf447cb3",
+            "wss://ee3da572-3e13-474d-9b10-2c8abf447cb3.metaaivm.com/",
+            "hatch_sess=valid_cookie",
+            None,
+            fake_hatch_http,
+        )
+        self.assertEqual(reason, "ok")
+        self.assertEqual(tok, "muse-secret-edge-eyJlive")
+        self.assertEqual(notary, "endorsement.v1.signed_cvm")
+        self.assertEqual(len(seen_requests), 1)
+        req_url, req_headers, req_body = seen_requests[0]
+        self.assertEqual(req_url, "https://muse.ai/api/hatch/token")
+        self.assertEqual(req_headers.get("sec-fetch-site"), "same-origin")
+        self.assertEqual(
+            req_body,
+            {
+                "vmAddress": "wss://ee3da572-3e13-474d-9b10-2c8abf447cb3.metaaivm.com/",
+                "vmName": "ee3da572-3e13-474d-9b10-2c8abf447cb3",
+            },
+        )
+
+        ok_ws, ws_reason, ws_notary = muse_vm_checker._check_ws_noise_upgrade(
+            "https://muse.ai",
+            "ee3da572-3e13-474d-9b10-2c8abf447cb3",
+            "hatch_sess=valid_cookie",
+            None,
+            fake_hatch_http,
+            ws_url="wss://ee3da572-3e13-474d-9b10-2c8abf447cb3.metaaivm.com/",
+        )
+        self.assertTrue(ok_ws)
+        self.assertEqual(ws_reason, "ok")
+        self.assertEqual(ws_notary, "endorsement.v1.signed_cvm")
+
+        # Unendorsed delegation.* notary tokens must be stripped, and 401 on hatch/token is permanent auth death
+        # whereas ws_auth_http_403 (edge handshake 403 after 200 /api/session) must NOT poison cookie_expired=1.
+        self.assertTrue(pool_filter.is_permanent_cookie_failure("hatch_token_http_401"))
+        self.assertFalse(pool_filter.is_permanent_cookie_failure("ws_auth_http_403"))
 
     def test_verify_account_status_retrieves_vm_id_and_falls_back_on_proxy_407(self) -> None:
         calls: list[tuple[str, str | None]] = []
@@ -90,7 +155,6 @@ class TestMuseVmCron(unittest.TestCase):
         self.assertEqual(selected.account_id, "acc-2")
         self.assertEqual(selected.vm_id, "vm-2")
 
-        # Circular wrap: if acc-3 was primary and becomes inactive, switches to acc-2 (since acc-1 is inactive)
         results2 = [
             cron.AccountCheckResult(account_id="acc-1", label="a1", active=False, reason="ban"),
             cron.AccountCheckResult(account_id="acc-2", label="a2", active=True, vm_id="vm-2"),
@@ -101,7 +165,6 @@ class TestMuseVmCron(unittest.TestCase):
         assert selected2 is not None
         self.assertEqual(selected2.account_id, "acc-2")
 
-        # No switch when previous primary remains active
         selected3, switched3 = cron.select_primary_active_account(results, "acc-3")
         self.assertFalse(switched3)
         assert selected3 is not None
@@ -144,7 +207,6 @@ class TestMuseVmCron(unittest.TestCase):
                 self.wfile.write(body)
 
             def log_message(self, *_args) -> None:
-                # Suppress noisy HTTPServer request logs during tests.
                 pass
 
         srv = HTTPServer(("127.0.0.1", 0), _Handler)
@@ -233,7 +295,6 @@ class TestMuseVmCron(unittest.TestCase):
                 self.wfile.write(body)
 
             def log_message(self, *_args) -> None:
-                # Suppress noisy HTTPServer request logs during tests.
                 pass
 
         srv = HTTPServer(("127.0.0.1", 0), _Handler)
@@ -307,7 +368,6 @@ class TestMuseVmCron(unittest.TestCase):
                 self.wfile.write(body)
 
             def log_message(self, *_args) -> None:
-                # Suppress noisy HTTPServer request logs during tests.
                 pass
 
         srv = HTTPServer(("127.0.0.1", 0), _UnauthHandler)
@@ -382,7 +442,6 @@ class TestMuseVmCron(unittest.TestCase):
             seen_cmds.append(cmd)
             seen_inputs.append(input)
             marker_arg = cmd[-1]
-            # Extract generated marker token from `-w "\n<marker>:%{http_code}:%{url_effective}"`
             marker = marker_arg.strip().split(":")[0]
             return subprocess.CompletedProcess(
                 cmd,
@@ -418,10 +477,8 @@ class TestMuseVmCron(unittest.TestCase):
         import sqlite3
 
         with tempfile.TemporaryDirectory() as tmp:
-            # Missing DB returns empty list
             self.assertEqual(cron.load_us_proxies_from_db(Path(tmp) / "missing.db"), [])
 
-            # Filename with SQLite URI metacharacters (?, #) must still be treated as a plain path
             db_path = Path(tmp) / "gateway?mode=rw#frag.db"
             conn = sqlite3.connect(db_path)
             conn.execute(
