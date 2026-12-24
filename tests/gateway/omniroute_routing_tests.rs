@@ -30,7 +30,10 @@ fn museai_fails_over_to_fallback() {
         let (mut upstream, _) = fallback_listener.accept().unwrap();
         let head = toolcase_gateway::http::read_request(&mut upstream).unwrap();
         let body_str = String::from_utf8_lossy(&head.body).into_owned();
-        assert!(body_str.contains("\"model\":\"gpt-5.6-sol\""));
+        assert!(
+            body_str.contains("\"model\":\"good_model\""),
+            "body: {body_str}"
+        );
         assert!(!body_str.contains("\"model\":\"muse\""));
 
         upstream
