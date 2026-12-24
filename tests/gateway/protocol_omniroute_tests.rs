@@ -351,6 +351,80 @@ fn provider_prefixed_and_combo_models_pass_through_without_effort_suffix_corrupt
 }
 
 #[test]
+fn model_bearing_post_404_fails_over_to_configured_fallback_combo() {
+    let client_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let client_port = client_listener.local_addr().unwrap().port();
+    let upstream_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let upstream_port = upstream_listener.local_addr().unwrap().port();
+
+    let mut config = test_config();
+    config.target_host = "127.0.0.1".into();
+    config.target_port = upstream_port;
+    config.default_model = "model-medium-hight".into();
+    config.fallbacks = vec!["model-medium-hight".into()];
+    config.retry_base_delay_ms = 0;
+    config.max_retry_delay_ms = 0;
+
+    let store =
+        toolcase_gateway::config::ConfigStore::new(config, std::path::PathBuf::from(".env"));
+    let gateway = thread::spawn(move || {
+        let (client, _) = client_listener.accept().unwrap();
+        toolcase_gateway::routes::route_request(client, &store).unwrap();
+    });
+    let upstream = thread::spawn(move || {
+        // Attempt 1: nvidia/mistral-large-4-1t-a52b returns 404 model_not_found
+        let (mut first, _) = upstream_listener.accept().unwrap();
+        let req1 = toolcase_gateway::http::read_request(&mut first).unwrap();
+        assert_eq!(
+            json_string_value(std::str::from_utf8(&req1.body).unwrap(), "model"),
+            Some("nvidia/mistral-large-4-1t-a52b".into())
+        );
+        first
+            .write_all(
+                b"HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: 31\r\nConnection: close\r\n\r\n{\"error\":\"model_not_found_404\"}",
+            )
+            .unwrap();
+
+        // Attempt 2: fails over to configured combo model-medium-hight and succeeds 200 OK
+        let (mut second, _) = upstream_listener.accept().unwrap();
+        let req2 = toolcase_gateway::http::read_request(&mut second).unwrap();
+        assert_eq!(
+            json_string_value(std::str::from_utf8(&req2.body).unwrap(), "model"),
+            Some("model-medium-hight".into())
+        );
+        let ok_body = b"{\"id\":\"combo-ok\"}";
+        write!(
+            second,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            ok_body.len()
+        )
+        .unwrap();
+        second.write_all(ok_body).unwrap();
+    });
+
+    let mut client = TcpStream::connect(("127.0.0.1", client_port)).unwrap();
+    let request =
+        b"{\"model\":\"nvidia/mistral-large-4-1t-a52b\",\"messages\":[{\"role\":\"user\",\"content\":\"ocr\"}]}";
+    write!(
+        client,
+        "POST /omniroute/v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+        request.len(),
+        std::str::from_utf8(request).unwrap()
+    )
+    .unwrap();
+    client.flush().unwrap();
+
+    let response = read_response_head(&mut client).unwrap();
+    assert_eq!(response.status, 200);
+    let mut body = response.buffered_body;
+    client.read_to_end(&mut body).unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("combo-ok"));
+
+    gateway.join().unwrap();
+    upstream.join().unwrap();
+}
+
+#[test]
 #[ignore = "live upstream check; run only against a configured real Codex/Prism endpoint"]
 fn live_codex_model_repair_smoke() {
     // Enabled with:

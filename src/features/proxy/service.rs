@@ -13,6 +13,7 @@ struct UpstreamAttempt<'a> {
     model: &'a str,
     index: usize,
     last: bool,
+    has_explicit_model: bool,
     prefix: Option<&'a str>,
     path_override: Option<&'a str>,
 }
@@ -127,6 +128,7 @@ impl ProxyService {
             model,
             index,
             last,
+            has_explicit_model,
             prefix,
             path_override,
         } = attempt;
@@ -150,7 +152,8 @@ impl ProxyService {
         };
 
         *last_status = Some(head.status);
-        if crate::gateway::retry::is_safe_to_retry(head.status) {
+        let model_not_found_failover = head.status == 404 && has_explicit_model && !last;
+        if crate::gateway::retry::is_safe_to_retry(head.status) || model_not_found_failover {
             return handle_retryable_status(client, &head, model, index, last, config);
         }
 
@@ -251,10 +254,15 @@ impl ProxyService {
             rotation,
             &config.default_model,
         );
-        let requested_model = std::str::from_utf8(&request.body)
+        let parsed_body_model = std::str::from_utf8(&request.body)
             .ok()
-            .and_then(|body| json_string_value(body, "model"))
-            .unwrap_or_else(|| candidates.first().cloned().unwrap_or_default());
+            .and_then(|body| json_string_value(body, "model"));
+        let has_explicit_model = request.method.eq_ignore_ascii_case("post")
+            && parsed_body_model
+                .as_deref()
+                .is_some_and(|m| !m.trim().is_empty());
+        let requested_model =
+            parsed_body_model.unwrap_or_else(|| candidates.first().cloned().unwrap_or_default());
         let has_tools = std::str::from_utf8(&request.body)
             .map(|body| body.contains("\"tools\""))
             .unwrap_or(false);
@@ -313,6 +321,7 @@ impl ProxyService {
                 model,
                 index,
                 last,
+                has_explicit_model,
                 prefix,
                 path_override,
             };
