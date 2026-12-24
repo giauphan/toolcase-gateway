@@ -39,6 +39,41 @@ pub const KNOWN_MODELS: &[ModelCapabilities] = &[
         supports_reasoning: false,
     },
     ModelCapabilities {
+        model_id: "gpt-5.6-sol",
+        tier: ModelTier::Strong,
+        context_window: 272_000,
+        supports_tools: true,
+        supports_reasoning: true,
+    },
+    ModelCapabilities {
+        model_id: "gpt-5.6-terra",
+        tier: ModelTier::Strong,
+        context_window: 272_000,
+        supports_tools: true,
+        supports_reasoning: true,
+    },
+    ModelCapabilities {
+        model_id: "gpt-5.6-luna",
+        tier: ModelTier::Fast,
+        context_window: 272_000,
+        supports_tools: true,
+        supports_reasoning: true,
+    },
+    ModelCapabilities {
+        model_id: "gpt-6-sol",
+        tier: ModelTier::Strong,
+        context_window: 1_050_000,
+        supports_tools: true,
+        supports_reasoning: true,
+    },
+    ModelCapabilities {
+        model_id: "gpt-6-luna",
+        tier: ModelTier::Fast,
+        context_window: 1_050_000,
+        supports_tools: true,
+        supports_reasoning: true,
+    },
+    ModelCapabilities {
         model_id: "muse",
         tier: ModelTier::Strong,
         context_window: 128_000,
@@ -49,9 +84,14 @@ pub const KNOWN_MODELS: &[ModelCapabilities] = &[
 
 pub fn lookup_capabilities(model: &str) -> Option<&'static ModelCapabilities> {
     let clean = model.trim().to_ascii_lowercase();
+    let unscoped = clean
+        .split_once('/')
+        .map(|(_, m)| m)
+        .filter(|m| !m.is_empty())
+        .unwrap_or(clean.as_str());
     KNOWN_MODELS
         .iter()
-        .find(|m| m.model_id.eq_ignore_ascii_case(&clean) || clean.starts_with(m.model_id))
+        .find(|m| m.model_id.eq_ignore_ascii_case(unscoped) || unscoped.starts_with(m.model_id))
 }
 
 pub fn select_model_by_tier(tier: ModelTier, fallback: &str) -> String {
@@ -74,6 +114,10 @@ mod tests {
 
         let haiku = lookup_capabilities("claude-3-5-haiku").unwrap();
         assert_eq!(haiku.tier, ModelTier::Fast);
+
+        let luna = lookup_capabilities("cx/gpt-5.6-luna-low").unwrap();
+        assert_eq!(luna.model_id, "gpt-5.6-luna");
+        assert_eq!(luna.tier, ModelTier::Fast);
 
         assert!(lookup_capabilities("unknown-model").is_none());
     }

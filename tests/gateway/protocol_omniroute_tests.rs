@@ -290,6 +290,67 @@ fn unknown_model_no_longer_exhausts_fallbacks() {
 }
 
 #[test]
+fn provider_prefixed_and_combo_models_pass_through_without_effort_suffix_corruption() {
+    let client_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let client_port = client_listener.local_addr().unwrap().port();
+    let upstream_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let upstream_port = upstream_listener.local_addr().unwrap().port();
+
+    let mut config = test_config();
+    config.target_host = "127.0.0.1".into();
+    config.target_port = upstream_port;
+    // Match live OmniRoute combo setup (`default_model = "model-medium-hight"`,
+    // `fallbacks = ["model-medium-hight", "model-gpt"]`).
+    config.default_model = "model-medium-hight".into();
+    config.fallbacks = vec!["model-medium-hight".into(), "model-gpt".into()];
+    config.retry_base_delay_ms = 0;
+    config.max_retry_delay_ms = 0;
+
+    let store =
+        toolcase_gateway::config::ConfigStore::new(config, std::path::PathBuf::from(".env"));
+    let gateway = thread::spawn(move || {
+        let (client, _) = client_listener.accept().unwrap();
+        toolcase_gateway::routes::route_request(client, &store).unwrap();
+    });
+    let upstream = thread::spawn(move || {
+        let (mut socket, _) = upstream_listener.accept().unwrap();
+        let request = toolcase_gateway::http::read_request(&mut socket).unwrap();
+        let body = String::from_utf8(request.body).unwrap();
+        assert!(
+            body.contains("\"model\":\"cx/gpt-5.6-luna-low\""),
+            "expected cx/gpt-5.6-luna-low forwarded verbatim, got: {body}"
+        );
+        assert!(
+            !body.contains("model-medium-hight-low"),
+            "must never rewrite to model-medium-hight-low: {body}"
+        );
+        socket
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}",
+            )
+            .unwrap();
+    });
+
+    let mut client = TcpStream::connect(("127.0.0.1", client_port)).unwrap();
+    let request =
+        b"{\"model\":\"cx/gpt-5.6-luna-low\",\"messages\":[{\"role\":\"user\",\"content\":\"ping\"}]}";
+    write!(
+        client,
+        "POST /omniroute/v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+        request.len(),
+        std::str::from_utf8(request).unwrap()
+    )
+    .unwrap();
+    client.flush().unwrap();
+
+    let response = read_response_head(&mut client).unwrap();
+    assert_eq!(response.status, 200);
+
+    gateway.join().unwrap();
+    upstream.join().unwrap();
+}
+
+#[test]
 #[ignore = "live upstream check; run only against a configured real Codex/Prism endpoint"]
 fn live_codex_model_repair_smoke() {
     // Enabled with:
