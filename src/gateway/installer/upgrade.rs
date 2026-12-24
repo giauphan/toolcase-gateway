@@ -5,7 +5,10 @@
 
 use super::ingest::{copy_dir_all, extract_source_url, ingest_source_into_staging};
 use super::manifest::{discover_or_synthesize_manifest, finalize_module_entrypoint};
-use super::{InstallOptions, InstallSource};
+use super::{
+    is_managed_state_module_path, is_transient_installer_dir_name, InstallOptions, InstallSource,
+    StagingDirGuard,
+};
 use crate::gateway::modules::{ModuleError, PersonalManifest};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -28,10 +31,20 @@ pub fn upgrade_module(
         || !clean_id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        || is_transient_installer_dir_name(clean_id)
     {
         return Err(ModuleError::InvalidId(clean_id.to_string()));
     }
     options.id = Some(clean_id.to_string());
+
+    if let InstallSource::LocalDir(ref src_dir) = source {
+        if is_managed_state_module_path(src_dir, state_dir) {
+            return Err(ModuleError::InvalidManifest(format!(
+                "Cannot upgrade module '{clean_id}' from internal runtime state directory '{}'",
+                src_dir.display()
+            )));
+        }
+    }
 
     let modules_root = state_dir.join("modules");
     fs::create_dir_all(&modules_root)
@@ -45,11 +58,12 @@ pub fn upgrade_module(
         )));
     }
 
-    // Create temporary staging directory for the new code
+    // Create temporary staging directory guarded by RAII drop cleanup on any early return
     let staging_id = format!("stage_upg_{}", uuid::Uuid::new_v4());
     let staging_dir = modules_root.join(&staging_id);
     fs::create_dir_all(&staging_dir)
         .map_err(|e| ModuleError::InvalidManifest(format!("Failed to create staging dir: {e}")))?;
+    let mut staging_guard = StagingDirGuard::new(staging_dir.clone());
 
     let source_str = extract_source_url(&source);
 
@@ -57,13 +71,7 @@ pub fn upgrade_module(
     ingest_source_into_staging(&source, options.branch.as_deref(), &staging_dir)?;
 
     // Discover or synthesize the updated manifest
-    let mut manifest = match discover_or_synthesize_manifest(&staging_dir, &options) {
-        Ok(m) => m,
-        Err(e) => {
-            let _ = fs::remove_dir_all(&staging_dir);
-            return Err(e);
-        }
-    };
+    let mut manifest = discover_or_synthesize_manifest(&staging_dir, &options)?;
 
     manifest.id = clean_id.to_string();
     if let Some(src) = source_str {
@@ -73,54 +81,37 @@ pub fn upgrade_module(
     let empty_map = std::collections::HashMap::new();
     let mod_map = registered_modules.unwrap_or(&empty_map);
     let ns_trimmed = manifest.namespace.trim().trim_end_matches('/');
-    if let Err(e) = crate::modules::validation::validate_module_namespace(
+    crate::modules::validation::validate_module_namespace(
         ns_trimmed,
         &manifest.namespace,
         &manifest.id,
         mod_map,
-    ) {
-        let _ = fs::remove_dir_all(&staging_dir);
-        return Err(e);
-    }
+    )?;
     manifest.namespace = ns_trimmed.to_string();
 
     if let Some(ref grp) = manifest.group {
-        if let Err(e) = crate::modules::validation::validate_sub_providers(&grp.providers) {
-            let _ = fs::remove_dir_all(&staging_dir);
-            return Err(e);
-        }
+        crate::modules::validation::validate_sub_providers(&grp.providers)?;
     }
 
     // Compile Rust module in staging if Cargo.toml is present
-    if let Err(e) = super::builder::build_rust_module_if_present(&staging_dir, &manifest.id) {
-        let _ = fs::remove_dir_all(&staging_dir);
-        return Err(e);
-    }
+    super::builder::build_rust_module_if_present(&staging_dir, &manifest.id)?;
 
     // Validate entrypoint and protocol in staging prior to atomic swap without corrupting manifest entrypoint
     let mut staged_manifest = manifest.clone();
-    if let Err(e) = finalize_module_entrypoint(&mut staged_manifest, &staging_dir) {
-        let _ = fs::remove_dir_all(&staging_dir);
-        return Err(e);
-    }
-    if let Err(e) = crate::modules::validation::validate_module_protocol(
+    finalize_module_entrypoint(&mut staged_manifest, &staging_dir)?;
+    crate::modules::validation::validate_module_protocol(
         &staged_manifest.protocol,
         &staged_manifest.entrypoint,
-    ) {
-        let _ = fs::remove_dir_all(&staging_dir);
-        return Err(e);
-    }
+    )?;
 
     // Preserve existing config.json and custom configuration files
     if let Some(ref prev_dir) = existing_dir {
-        if let Err(e) = preserve_module_configuration(prev_dir, &staging_dir) {
-            let _ = fs::remove_dir_all(&staging_dir);
-            return Err(e);
-        }
+        preserve_module_configuration(prev_dir, &staging_dir)?;
     }
 
     // Atomic directory replacement with rollback
     perform_atomic_directory_swap(&staging_dir, &target_dir, &modules_root)?;
+    staging_guard.disarm();
 
     // Resolve finalized entrypoint path inside target_dir and set executable permissions
     finalize_module_entrypoint(&mut manifest, &target_dir)?;
@@ -404,13 +395,94 @@ mod tests {
         );
         assert!(res.is_err());
 
-        // Assert v1 module directory is still intact and preserved
+        // Assert v1 module directory is still intact and zero stage_upg_* leaked
         assert!(target_dir.is_dir());
         let config_str = fs::read_to_string(target_dir.join("config.json")).unwrap();
         assert!(config_str.contains("keep_me"));
+        let leaked = fs::read_dir(temp_state.join("modules"))
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with("stage_"));
+        assert!(!leaked, "failed upgrade must not leave stage_upg_* behind");
 
         let _ = fs::remove_dir_all(&v1_dir);
         let _ = fs::remove_dir_all(&bad_v2_dir);
+        let _ = fs::remove_dir_all(&temp_state);
+    }
+
+    #[test]
+    fn test_upgrade_module_rejects_self_or_staging_source_and_cleans_failed_ingest() {
+        let temp_state =
+            std::env::temp_dir().join(format!("gw_upg_guard_{}", uuid::Uuid::new_v4()));
+        let v1_dir = std::env::temp_dir().join(format!("v1_guard_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&v1_dir).unwrap();
+
+        fs::write(
+            v1_dir.join("module.json"),
+            serde_json::json!({
+                "id": "guard-mod",
+                "name": "Guard Mod",
+                "version": "1.75.7",
+                "namespace": "/custom/guard-mod",
+                "entrypoint": "run.sh",
+                "protocol": "stdio-stream"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(v1_dir.join("run.sh"), "#!/bin/sh\necho ok").unwrap();
+
+        install_module(
+            InstallSource::LocalDir(v1_dir.clone()),
+            InstallOptions::default(),
+            &temp_state,
+        )
+        .expect("install succeeds");
+
+        let modules_root = temp_state.join("modules");
+        let self_dir = modules_root.join("guard-mod");
+        let stale_stage = modules_root.join("stage_upg_legacy_v116");
+        fs::create_dir_all(&stale_stage).unwrap();
+
+        // Both self-copy and internal stage_upg_* sources must be rejected fail-closed
+        let self_err = upgrade_module(
+            "guard-mod",
+            InstallSource::LocalDir(self_dir.clone()),
+            InstallOptions::default(),
+            &temp_state,
+            None,
+        );
+        assert!(self_err.is_err());
+
+        let stage_err = upgrade_module(
+            "guard-mod",
+            InstallSource::LocalDir(stale_stage.clone()),
+            InstallOptions::default(),
+            &temp_state,
+            None,
+        );
+        assert!(stage_err.is_err());
+        let _ = fs::remove_dir_all(&stale_stage);
+
+        // Ingest failure (nonexistent outside directory) must clean up its own stage_upg_<uuid>
+        let missing_external =
+            std::env::temp_dir().join(format!("missing_upg_src_{}", uuid::Uuid::new_v4()));
+        let ingest_err = upgrade_module(
+            "guard-mod",
+            InstallSource::LocalDir(missing_external),
+            InstallOptions::default(),
+            &temp_state,
+            None,
+        );
+        assert!(ingest_err.is_err());
+        let leaked = fs::read_dir(&modules_root)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with("stage_"));
+        assert!(!leaked, "ingest error must clean up stage_upg_<uuid>");
+        assert!(self_dir.is_dir());
+
+        let _ = fs::remove_dir_all(&v1_dir);
         let _ = fs::remove_dir_all(&temp_state);
     }
 
