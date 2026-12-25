@@ -14,6 +14,24 @@ use std::net::TcpStream;
 use std::time::Duration;
 
 pub const DEFAULT_MODULE_TIMEOUT: Duration = Duration::from_secs(30);
+const MIN_MODULE_TIMEOUT_SECS: u64 = 30;
+const MAX_MODULE_TIMEOUT_SECS: u64 = 1_800;
+
+/// Resolves the personal module stdio timeout from `GW_PERSONAL_MODULE_TIMEOUT_SECS`
+/// (clamped to `30..=1800` seconds; defaults to `30s`).
+pub fn resolve_personal_module_timeout_with(
+    get_env: impl FnOnce(&str) -> Option<String>,
+) -> Duration {
+    get_env("GW_PERSONAL_MODULE_TIMEOUT_SECS")
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(DEFAULT_MODULE_TIMEOUT, |secs| {
+            Duration::from_secs(secs.clamp(MIN_MODULE_TIMEOUT_SECS, MAX_MODULE_TIMEOUT_SECS))
+        })
+}
+
+pub fn resolve_personal_module_timeout() -> Duration {
+    resolve_personal_module_timeout_with(|k| std::env::var(k).ok())
+}
 
 pub(crate) fn format_crash_message(rx_err: std::sync::mpsc::Receiver<String>) -> String {
     let err_detail = rx_err
@@ -47,7 +65,8 @@ pub(crate) fn wait_for_module_response(
     reader_handle: std::thread::JoinHandle<()>,
     err_reader_handle: std::thread::JoinHandle<()>,
 ) -> Result<String, (u16, String)> {
-    match rx.recv_timeout(DEFAULT_MODULE_TIMEOUT) {
+    let timeout = resolve_personal_module_timeout();
+    match rx.recv_timeout(timeout) {
         Ok(Ok(line)) => {
             let mut exited = matches!(child.try_wait(), Ok(Some(_)));
             if !exited {
@@ -92,7 +111,10 @@ pub(crate) fn wait_for_module_response(
             drop(err_reader_handle);
             Err((
                 504,
-                "Personal module execution timed out (30s limit)".to_string(),
+                format!(
+                    "Personal module execution timed out ({}s limit)",
+                    timeout.as_secs()
+                ),
             ))
         }
     }

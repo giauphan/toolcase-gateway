@@ -4,7 +4,7 @@
 //! and emit one JSON response line per request on `stdout`, eliminating repeated fork/exec
 //! and SQLite/rules cold-start overhead on hot modules.
 
-use super::stdio::{format_crash_message, spawn_module_child, DEFAULT_MODULE_TIMEOUT};
+use super::stdio::{format_crash_message, spawn_module_child};
 use crate::gateway::modules::PersonalManifest;
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -212,7 +212,7 @@ impl WarmWorker {
     }
 
     fn roundtrip(&mut self, line_bytes: Vec<u8>) -> Result<String, (bool, u16, String)> {
-        self.roundtrip_with_timeout(line_bytes, DEFAULT_MODULE_TIMEOUT)
+        self.roundtrip_with_timeout(line_bytes, super::stdio::resolve_personal_module_timeout())
     }
 
     fn roundtrip_with_timeout(
@@ -274,7 +274,10 @@ impl WarmWorker {
             Err(mpsc::RecvTimeoutError::Timeout) => Err((
                 false,
                 504,
-                "Personal module execution timed out (30s limit)".to_string(),
+                format!(
+                    "Personal module execution timed out ({}s limit)",
+                    timeout.as_secs()
+                ),
             )),
         }
     }
