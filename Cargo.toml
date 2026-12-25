@@ -1,6 +1,6 @@
 [package]
 name = "toolcase-gateway"
-version = "0.19.6"
+version = "0.19.7"
 edition = "2021"
 rust-version = "1.75"
 description = "Zero-dependency Rust HTTP reverse proxy for LLM APIs: tool-name case repair and model failover for OpenAI-compatible endpoints"

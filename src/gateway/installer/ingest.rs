@@ -15,6 +15,44 @@ use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 
 const MAX_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_GITHUB_IDENT_LEN: usize = 128;
+const GITHUB_TOKEN_ENV_KEYS: [&str; 3] = ["GW_GITHUB_TOKEN", "GITHUB_TOKEN", "GH_TOKEN"];
+
+/// Resolves an optional GitHub token for private repository install/upgrade flows.
+/// Never logs or persists the secret value.
+fn resolve_github_token_with(mut get_env: impl FnMut(&str) -> Option<String>) -> Option<String> {
+    for key in GITHUB_TOKEN_ENV_KEYS {
+        if let Some(val) = get_env(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() && !trimmed.chars().any(char::is_control) {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn resolve_github_token() -> Option<String> {
+    resolve_github_token_with(|k| std::env::var(k).ok())
+}
+
+/// Returns true only for GitHub-owned HTTPS archive hosts so tokens never leak to third parties.
+fn is_github_archive_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    let Some(rest) = lower.strip_prefix("https://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority.split(':').next().unwrap_or("");
+    matches!(host, "codeload.github.com" | "api.github.com")
+}
+
+/// Builds a safe `git -c http.https://github.com/.extraheader=...` value using `x-access-token`.
+fn github_basic_auth_extraheader(token: &str) -> String {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine as _;
+    let encoded = STANDARD.encode(format!("x-access-token:{token}").as_bytes());
+    format!("AUTHORIZATION: basic {encoded}")
+}
 
 fn is_safe_github_ident(value: &str) -> bool {
     if value.is_empty()
@@ -171,10 +209,11 @@ pub(super) fn ingest_github(
     };
 
     let mut last_err = String::new();
+    let gh_token = resolve_github_token();
 
     for b in branches_to_try {
         let zip_url = format!("https://codeload.github.com/{owner}/{repo}/zip/refs/heads/{b}");
-        match fetch_url_bytes(&zip_url) {
+        match fetch_url_bytes(&zip_url, gh_token.as_deref()) {
             Ok(bytes) => {
                 extract_zip(&bytes, target_dir)
                     .map_err(|e| ModuleError::InvalidManifest(e.to_string()))?;
@@ -194,7 +233,15 @@ pub(super) fn ingest_github(
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(std::process::Stdio::null());
     let clone_repo_url = format!("https://github.com/{owner}/{repo}.git");
-    let mut clone_args = vec!["clone", "--depth", "1"];
+    let extra_header = gh_token.as_deref().map(github_basic_auth_extraheader);
+    let mut clone_args = Vec::with_capacity(8);
+    if let Some(ref hdr) = extra_header {
+        // Pass credentials via git config header (never embed tokens in URL).
+        git_cmd
+            .arg("-c")
+            .arg(format!("http.https://github.com/.extraheader={hdr}"));
+    }
+    clone_args.extend(["clone", "--depth", "1"]);
     if let Some(b) = inferred_branch {
         clone_args.push("--branch");
         clone_args.push(b);
@@ -228,7 +275,7 @@ pub(super) fn ingest_github(
 }
 
 pub(super) fn ingest_zip_url(url: &str, target_dir: &Path) -> Result<(), ModuleError> {
-    let bytes = fetch_url_bytes(url)
+    let bytes = fetch_url_bytes(url, None)
         .map_err(|e| ModuleError::InvalidManifest(format!("Failed to fetch zip URL: {e}")))?;
     extract_zip(&bytes, target_dir).map_err(|e| ModuleError::InvalidManifest(e.to_string()))?;
     Ok(())
@@ -248,10 +295,11 @@ pub(super) fn ingest_zip_file(path: &Path, target_dir: &Path) -> Result<(), Modu
     Ok(())
 }
 
-fn fetch_url_bytes(url: &str) -> Result<Vec<u8>, String> {
+fn fetch_url_bytes(url: &str, github_bearer: Option<&str>) -> Result<Vec<u8>, String> {
     let validated_url = validate_https_zip_url(url)?;
     let config = ureq::Agent::config_builder()
         .max_redirects(0)
+        .http_status_as_error(false)
         .timeout_global(Some(Duration::from_secs(15)))
         .timeout_connect(Some(Duration::from_secs(5)))
         .build();
@@ -261,11 +309,31 @@ fn fetch_url_bytes(url: &str) -> Result<Vec<u8>, String> {
         SsrfGuardResolver::default(),
     );
 
-    let resp = agent
+    let mut req = agent
         .get(&validated_url)
-        .header("User-Agent", "toolcase-gateway/0.1.0")
-        .call()
-        .map_err(|e| format!("HTTP request error: {e}"))?;
+        .header("User-Agent", "toolcase-gateway");
+    let send_gh_auth = github_bearer.is_some() && is_github_archive_url(&validated_url);
+    if send_gh_auth {
+        if let Some(tok) = github_bearer {
+            req = req.header("Authorization", &format!("Bearer {tok}"));
+        }
+    }
+
+    let resp = req.call().map_err(|e| format!("HTTP request error: {e}"))?;
+    let status = resp.status().as_u16();
+    if !(200..300).contains(&status) {
+        if matches!(status, 401 | 403 | 404) && is_github_archive_url(&validated_url) {
+            let hint = if github_bearer.is_some() {
+                "check that GW_GITHUB_TOKEN / GITHUB_TOKEN / GH_TOKEN has Contents: Read-only access to the repo"
+            } else {
+                "for private repos, set GW_GITHUB_TOKEN (or GITHUB_TOKEN / GH_TOKEN) with Contents: Read-only access"
+            };
+            return Err(format!(
+                "HTTP {status} from GitHub archive endpoint ({hint})"
+            ));
+        }
+        return Err(format!("HTTP {status} fetching archive"));
+    }
 
     let mut bytes = Vec::new();
     let reader = resp.into_body().into_reader();
@@ -627,5 +695,48 @@ mod tests {
         assert!(err.to_string().contains("exceeds maximum permitted size"));
         let _ = fs::remove_file(&tmp);
         let _ = fs::remove_dir_all(&dst);
+    }
+
+    #[test]
+    fn test_resolve_github_token_priority_and_host_scoping() {
+        let none = resolve_github_token_with(|_| None);
+        assert!(none.is_none());
+
+        let blank_skip = resolve_github_token_with(|k| match k {
+            "GW_GITHUB_TOKEN" => Some("   ".into()),
+            "GITHUB_TOKEN" => Some("ghp_second".into()),
+            _ => Some("ghp_third".into()),
+        });
+        assert_eq!(blank_skip.as_deref(), Some("ghp_second"));
+
+        let first = resolve_github_token_with(|k| match k {
+            "GW_GITHUB_TOKEN" => Some("ghp_primary".into()),
+            "GITHUB_TOKEN" => Some("ghp_second".into()),
+            _ => None,
+        });
+        assert_eq!(first.as_deref(), Some("ghp_primary"));
+
+        let reject_ctl = resolve_github_token_with(|k| match k {
+            "GW_GITHUB_TOKEN" => Some("bad\r\ntoken".into()),
+            _ => None,
+        });
+        assert!(reject_ctl.is_none());
+
+        assert!(is_github_archive_url(
+            "https://codeload.github.com/org/repo/zip/refs/heads/main"
+        ));
+        assert!(is_github_archive_url(
+            "https://api.github.com/repos/org/repo/zipball/main"
+        ));
+        assert!(!is_github_archive_url(
+            "https://evil.example.com/archive.zip"
+        ));
+        assert!(!is_github_archive_url(
+            "https://codeload.github.com.evil.com/a.zip"
+        ));
+
+        let hdr = github_basic_auth_extraheader("ghp_secret");
+        assert!(hdr.starts_with("AUTHORIZATION: basic "));
+        assert!(!hdr.contains("ghp_secret"));
     }
 }
