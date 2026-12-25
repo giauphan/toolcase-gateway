@@ -212,7 +212,9 @@
       if (parsed.protocol === "https:" || parsed.protocol === "http:") {
         return parsed.href;
       }
-    } catch (_) {}
+    } catch (_err) {
+      // Malformed doc_url values intentionally fall through to fallbackPath.
+    }
     return fallbackPath;
   }
 

@@ -660,13 +660,14 @@ impl StorageRepository for SqliteStorage {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod perm_tests {
-    use super::*;
-    use std::os::unix::fs::PermissionsExt;
-
+    #[cfg(unix)]
     #[test]
     fn sqlite_open_enforces_0600_on_db_and_wal_sidecars() {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+
         let dir = std::env::temp_dir().join(format!("gw_sqlite_perm_{}", uuid::Uuid::new_v4()));
         let db_file = dir.join("gateway.db");
         let storage = SqliteStorage::open_with_key(
