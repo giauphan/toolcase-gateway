@@ -4,14 +4,154 @@ use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const IMAGE_LOCK_STRIPES: usize = 64;
+const INFLIGHT_IMAGE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+const MIN_IMAGE_TOUCH_DELTA_SECS: u64 = 5;
 
 pub fn image_job_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn active_inflight_image_jobs() -> &'static Mutex<HashSet<String>> {
+    static ACTIVE: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    ACTIVE.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// RAII guard keeping an enqueued/running image job registered in-process so polling and
+/// retention sweeps never mark a live worker render as `submission_unknown`.
+pub struct ActiveImageJobGuard {
+    job_id: Option<String>,
+}
+
+impl ActiveImageJobGuard {
+    pub fn disarm(&mut self) {
+        if let Some(jid) = self.job_id.take() {
+            active_inflight_image_jobs()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&jid);
+        }
+    }
+}
+
+impl Drop for ActiveImageJobGuard {
+    fn drop(&mut self) {
+        self.disarm();
+    }
+}
+
+pub fn register_active_image_job(job_id: &str) -> ActiveImageJobGuard {
+    let clean = job_id.trim();
+    if clean.is_empty() {
+        return ActiveImageJobGuard { job_id: None };
+    }
+    active_inflight_image_jobs()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(clean.to_string());
+    ActiveImageJobGuard {
+        job_id: Some(clean.to_string()),
+    }
+}
+
+pub fn is_image_job_active_in_process(job_id: &str) -> bool {
+    active_inflight_image_jobs()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(job_id.trim())
+}
+
+pub fn touch_inflight_image_job_activity(job_id: &str) {
+    let clean = job_id.trim();
+    if !is_valid_job_id(clean) {
+        return;
+    }
+    let _guard = lock_image_job_stripe(clean);
+    let Ok(mut record) = load_image_job_unlocked(clean) else {
+        return;
+    };
+    if !matches!(
+        record.status.as_str(),
+        "submitting"
+            | "queued"
+            | "processing"
+            | "running"
+            | "in_progress"
+            | "generating"
+            | "validating"
+    ) {
+        return;
+    }
+    let now = now_secs();
+    if now.saturating_sub(record.last_activity_at) < MIN_IMAGE_TOUCH_DELTA_SECS {
+        return;
+    }
+    record.last_activity_at = now;
+    let _ = save_image_job(&record);
+}
+
+pub struct ImageJobActivityHeartbeat {
+    signal: Arc<(Mutex<bool>, Condvar)>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for ImageJobActivityHeartbeat {
+    fn drop(&mut self) {
+        {
+            let mut stopped = self
+                .signal
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *stopped = true;
+            self.signal.1.notify_all();
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+pub fn start_image_job_activity_heartbeat(job_id: &str) -> ImageJobActivityHeartbeat {
+    let signal = Arc::new((Mutex::new(false), Condvar::new()));
+    let clean = job_id.trim().to_string();
+    if clean.is_empty() {
+        return ImageJobActivityHeartbeat {
+            signal,
+            handle: None,
+        };
+    }
+    let sig_clone = Arc::clone(&signal);
+    let handle = std::thread::Builder::new()
+        .name("muse-img-hb".to_string())
+        .spawn(move || {
+            let mut guard = sig_clone
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while !*guard {
+                let (next_guard, _) = sig_clone
+                    .1
+                    .wait_timeout(guard, INFLIGHT_IMAGE_HEARTBEAT_INTERVAL)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard = next_guard;
+                if *guard {
+                    break;
+                }
+                drop(guard);
+                touch_inflight_image_job_activity(&clean);
+                guard = sig_clone
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+        })
+        .ok();
+    ImageJobActivityHeartbeat { signal, handle }
 }
 
 fn image_stripe_index(job_id: &str) -> usize {
@@ -131,7 +271,13 @@ pub fn save_image_job(record: &ImageJobRecord) -> io::Result<()> {
 pub const STALE_IMAGE_SUBMITTING_SECS: u64 = 300;
 
 pub fn is_image_submitting_stale(record: &ImageJobRecord, now: u64) -> bool {
-    if record.status != "submitting" {
+    if !matches!(
+        record.status.as_str(),
+        "submitting" | "processing" | "generating" | "queued"
+    ) {
+        return false;
+    }
+    if is_image_job_active_in_process(&record.job_id) {
         return false;
     }
     let ref_time = if record.last_activity_at > 0 {
@@ -194,9 +340,12 @@ pub fn list_image_jobs() -> io::Result<Vec<ImageJobRecord>> {
 }
 
 pub fn evaluate_image_job_retention(record: &ImageJobRecord, now: u64, ttl_secs: u64) -> bool {
+    if is_image_job_active_in_process(&record.job_id) {
+        return false;
+    }
     match record.status.as_str() {
-        "queued" | "submitting" | "generating" | "validating" | "approval_pending"
-        | "approval_required" => return false,
+        "queued" | "submitting" | "processing" | "running" | "in_progress" | "generating"
+        | "validating" | "approval_pending" | "approval_required" => return false,
         _ => {}
     }
     let ref_time = if record.last_activity_at > 0 {
@@ -380,7 +529,7 @@ pub fn reserve_image_job(record: &ImageJobRecord) -> io::Result<Option<ImageJobR
         crate::providers::museai::media::normalize_submission_key(record.submission_key.as_deref())
     {
         let dir = ensure_image_state_dir()?;
-        let mut seen_stale = std::collections::HashSet::new();
+        let mut seen_stale = HashSet::new();
         let mut deferred_read_err: Option<io::Error> = None;
         while let Some(existing_id) = image_submission_index().lookup_or_seed_excluding(
             &dir,
@@ -507,7 +656,11 @@ pub fn try_claim_retryable_image_job(job_id: &str) -> io::Result<Option<ImageJob
         let _ = save_image_job(&record);
     }
     let is_abandoned = is_image_reservation_abandoned(job_id);
-    if record.status != "approval_required" && record.status != "failed" && !is_abandoned {
+    if !matches!(
+        record.status.as_str(),
+        "approval_required" | "failed" | "submission_unknown"
+    ) && !is_abandoned
+    {
         return Ok(Some(record));
     }
     record.status = "submitting".to_string();

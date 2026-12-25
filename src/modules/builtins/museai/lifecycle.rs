@@ -1,16 +1,177 @@
 //! Video job persistence, revision history, and lifecycle retention management.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const JOB_LOCK_STRIPES: usize = 64;
+const INFLIGHT_ACTIVITY_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+const MIN_ACTIVITY_TOUCH_DELTA_SECS: u64 = 5;
 
 pub fn job_update_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn active_inflight_video_jobs() -> &'static Mutex<HashSet<String>> {
+    static ACTIVE: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    ACTIVE.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// RAII registration guard keeping an enqueued/running video job marked active in this process
+/// so `GET /muse-ai/v1/videos/{id}` and retention sweeps never prematurely mark a live render stale.
+pub struct ActiveVideoJobGuard {
+    job_id: Option<String>,
+}
+
+impl ActiveVideoJobGuard {
+    pub fn disarm(&mut self) {
+        if let Some(jid) = self.job_id.take() {
+            active_inflight_video_jobs()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&jid);
+        }
+    }
+}
+
+impl Drop for ActiveVideoJobGuard {
+    fn drop(&mut self) {
+        self.disarm();
+    }
+}
+
+pub fn register_active_video_job(job_id: &str) -> ActiveVideoJobGuard {
+    let clean = job_id.trim();
+    if clean.is_empty() {
+        return ActiveVideoJobGuard { job_id: None };
+    }
+    active_inflight_video_jobs()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(clean.to_string());
+    ActiveVideoJobGuard {
+        job_id: Some(clean.to_string()),
+    }
+}
+
+pub fn is_video_job_active_in_process(job_id: &str) -> bool {
+    active_inflight_video_jobs()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(job_id.trim())
+}
+
+/// Resolves a multi-scene (`<parent>-s<N>`) or Video 2 continuation (`<parent>-v2cont-<N>`)
+/// clip identifier back to its parent video job ID when present.
+pub fn resolve_parent_video_job_id(job_or_clip_id: &str) -> &str {
+    let trimmed = job_or_clip_id.trim();
+    if let Some((parent, rest)) = trimmed.rsplit_once("-v2cont-") {
+        if !parent.is_empty() && !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+            return parent;
+        }
+    }
+    if let Some((parent, rest)) = trimmed.rsplit_once("-s") {
+        if !parent.is_empty() && !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+            return parent;
+        }
+    }
+    trimmed
+}
+
+/// Refreshes `last_activity_at` and `last_checked_at` on an in-flight video job record.
+pub fn touch_inflight_video_job_activity(job_or_clip_id: &str) {
+    let parent_id = resolve_parent_video_job_id(job_or_clip_id);
+    if !is_valid_job_id(parent_id) {
+        return;
+    }
+    let _guard = lock_video_job_stripe(parent_id);
+    let Ok(mut record) = load_video_job_unlocked(parent_id) else {
+        return;
+    };
+    if !matches!(
+        record.status.as_str(),
+        "submitting"
+            | "queued"
+            | "processing"
+            | "running"
+            | "in_progress"
+            | "generating"
+            | "validating"
+    ) {
+        return;
+    }
+    let now = now_secs();
+    if now.saturating_sub(record.last_activity_at) < MIN_ACTIVITY_TOUCH_DELTA_SECS {
+        return;
+    }
+    record.last_activity_at = now;
+    record.last_checked_at = Some(now);
+    let _ = save_video_job(&record);
+}
+
+/// Scoped 15-second background heartbeat refreshing `last_activity_at` while a worker executes.
+pub struct VideoJobActivityHeartbeat {
+    signal: Arc<(Mutex<bool>, Condvar)>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for VideoJobActivityHeartbeat {
+    fn drop(&mut self) {
+        {
+            let mut stopped = self
+                .signal
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *stopped = true;
+            self.signal.1.notify_all();
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+pub fn start_video_job_activity_heartbeat(job_id: &str) -> VideoJobActivityHeartbeat {
+    let signal = Arc::new((Mutex::new(false), Condvar::new()));
+    let clean = resolve_parent_video_job_id(job_id).to_string();
+    if clean.is_empty() {
+        return VideoJobActivityHeartbeat {
+            signal,
+            handle: None,
+        };
+    }
+    let sig_clone = Arc::clone(&signal);
+    let handle = std::thread::Builder::new()
+        .name("muse-vid-hb".to_string())
+        .spawn(move || {
+            let mut guard = sig_clone
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while !*guard {
+                let (next_guard, _) = sig_clone
+                    .1
+                    .wait_timeout(guard, INFLIGHT_ACTIVITY_HEARTBEAT_INTERVAL)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard = next_guard;
+                if *guard {
+                    break;
+                }
+                drop(guard);
+                touch_inflight_video_job_activity(&clean);
+                guard = sig_clone
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+        })
+        .ok();
+    VideoJobActivityHeartbeat { signal, handle }
 }
 
 fn job_stripe_index(job_id: &str) -> usize {
@@ -167,10 +328,18 @@ pub fn update_video_job(
 pub const STALE_SUBMITTING_SECS: u64 = 300;
 
 pub fn is_submitting_stale(record: &VideoJobRecord, now: u64) -> bool {
-    if record.status != "submitting" {
+    if !matches!(
+        record.status.as_str(),
+        "submitting" | "processing" | "generating" | "queued"
+    ) {
         return false;
     }
-    let ref_time = record.last_checked_at.unwrap_or(record.created_at);
+    if is_video_job_active_in_process(&record.job_id) {
+        return false;
+    }
+    let ref_time = record
+        .last_activity_at
+        .max(record.last_checked_at.unwrap_or(record.created_at));
     if ref_time == 0 {
         return false;
     }
@@ -254,7 +423,7 @@ pub fn reserve_video_job(record: &VideoJobRecord) -> io::Result<Option<VideoJobR
         crate::providers::museai::media::normalize_submission_key(record.submission_key.as_deref())
     {
         let dir = ensure_state_dir()?;
-        let mut seen_stale = std::collections::HashSet::new();
+        let mut seen_stale = HashSet::new();
         let mut deferred_read_err: Option<io::Error> = None;
         while let Some(existing_id) = video_submission_index().lookup_or_seed_excluding(
             &dir,
@@ -304,8 +473,6 @@ pub fn reserve_video_job(record: &VideoJobRecord) -> io::Result<Option<VideoJobR
                     if existing.status != "failed" {
                         return Ok(Some(existing));
                     }
-                    // Synchronize deletion with per-job striped updates and re-check status
-                    // so a concurrent transition out of "failed" is never overwritten or deleted.
                     let _stripe_guard = job_stripe_lock(&existing.job_id)
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -365,13 +532,12 @@ pub fn debug_log_lifecycle(msg: &str) {
 }
 
 pub fn evaluate_job_retention(record: &VideoJobRecord, now: u64, ttl_secs: u64) -> bool {
-    if record.pinned {
+    if record.pinned || is_video_job_active_in_process(&record.job_id) {
         return false;
     }
-    // Respect active/pending/in-flight states
     match record.status.as_str() {
-        "queued" | "submitting" | "generating" | "validating" | "approval_pending"
-        | "approval_required" => return false,
+        "queued" | "submitting" | "processing" | "running" | "in_progress" | "generating"
+        | "validating" | "approval_pending" | "approval_required" => return false,
         _ => {}
     }
     let age = now.saturating_sub(record.last_activity_at);
@@ -443,7 +609,8 @@ where
     let jobs = list_video_jobs()?;
     let now = now_secs();
     let mut cleaned = 0;
-    for job in jobs {
+    for mut job in jobs {
+        let _ = recover_stale_submitting_job(&mut job, now);
         if !evaluate_job_retention(&job, now, ttl_secs) {
             continue;
         }
@@ -455,10 +622,12 @@ where
             let Ok(data) = fs::read_to_string(&path) else {
                 continue;
             };
-            let Ok(current) = serde_json::from_str::<VideoJobRecord>(&data) else {
+            let Ok(mut current) = serde_json::from_str::<VideoJobRecord>(&data) else {
                 continue;
             };
-            if !evaluate_job_retention(&current, now_secs(), ttl_secs) {
+            let current_now = now_secs();
+            let _ = recover_stale_submitting_job(&mut current, current_now);
+            if !evaluate_job_retention(&current, current_now, ttl_secs) {
                 continue;
             }
             let media_path = crate::providers::museai::video::video_media_path(&current.job_id);

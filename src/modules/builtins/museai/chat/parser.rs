@@ -5,17 +5,10 @@ use crate::providers::museai::video::{extract_url_from_text, is_raw_video_artifa
 /// Fine-grained classification of Muse quota, rolling 7-day video limit, and region blocks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MuseLimitKind {
-    /// Rolling 7-day video generation limit (`HTTP 429` / `"weekly video generation limit"` / `"last 7 days"`).
-    /// Blocks video only; Chat and Image continue working.
     VideoRolling7DayCap,
-    /// Legacy or transitional 24-hour video generation limit. Blocks video only.
     VideoDaily24hCap,
-    /// Video-specific quota/cap without weekly/daily qualifier. Blocks video only.
     VideoScopedCap,
-    /// Permanent account country/region video generation restriction (`HTTP 403` / `"country/region"`).
-    /// Blocks video permanently on this account; Chat and Image continue working.
     VideoRegionUnsupported,
-    /// Account-wide weekly token or general credit/rate exhaustion (`HTTP 412` / token limit).
     GlobalTokenOrRateLimit,
 }
 
@@ -315,21 +308,48 @@ pub fn extract_video_url_from_stream(stream: &MuseChatStream) -> Option<String> 
 }
 
 pub fn explicit_video_refusal(text: &str) -> bool {
-    let text = text.to_ascii_lowercase();
+    let text = text.to_lowercase();
+    if text.contains("when it's ready")
+        || text.contains("when it’s ready")
+        || text.contains("as soon as it's ready")
+        || text.contains("as soon as it’s ready")
+        || text.contains("then attempt")
+        || text.contains("sẽ gửi link")
+        || text.contains("ngay khi xong")
+        || text.contains("khi hoàn tất")
+        || text.contains("đang tạo video")
+    {
+        return false;
+    }
     let mentions_video_action = text.contains("video generation")
+        || text.contains("video creation")
+        || text.contains("video tool")
         || text.contains("generate a video")
         || text.contains("generate video")
         || text.contains("generate videos")
         || text.contains("create a video")
         || text.contains("create video")
-        || text.contains("create videos");
+        || text.contains("create videos")
+        || text.contains("make a video")
+        || text.contains("make video")
+        || text.contains("make videos")
+        || text.contains("render a video")
+        || text.contains("render video");
     let mentions_inability = text.contains("unavailable")
         || text.contains("cannot")
         || text.contains("can't")
+        || text.contains("can’t")
         || text.contains("not available")
+        || text.contains("isn't available")
+        || text.contains("isn’t available")
+        || text.contains("not supported")
+        || text.contains("isn't supported")
+        || text.contains("isn’t supported")
         || text.contains("unable")
         || text.contains("don't have")
-        || text.contains("do not have");
+        || text.contains("don’t have")
+        || text.contains("do not have")
+        || text.contains("no access");
     mentions_video_action && mentions_inability
 }
 

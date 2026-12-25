@@ -90,6 +90,7 @@ fn video_template_tracks_processing_state_and_polls_job_lifecycle() {
     assert!(html.contains("/muse-ai/v1/videos/"));
     assert!(html.contains("Video is processing…"));
     assert!(html.contains("d.status===\"submitting\""));
+    assert!(html.contains("d.status===\"processing\""));
     assert!(html.contains("d.status===\"generating\""));
     assert!(html.contains("d.status===\"queued\""));
     assert!(html.contains("pollVideo(d.id || id,go)"));
@@ -291,7 +292,14 @@ fn test_local_video_create_route_submission_and_polling_flow() {
         test_config(),
     );
     assert_eq!(get_status, 200);
-    assert!(poll_1["status"] == "submitting" || poll_1["status"] == "artifact_reported");
+    assert!(
+        matches!(
+            poll_1["status"].as_str(),
+            Some("submitting" | "processing" | "artifact_reported")
+        ),
+        "unexpected poll_1 status: {}",
+        poll_1["status"]
+    );
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     let mut final_poll = poll_1;

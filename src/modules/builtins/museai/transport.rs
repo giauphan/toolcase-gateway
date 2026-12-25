@@ -299,6 +299,10 @@ impl MuseWebSocket {
         Self::connect_with_proxy(url, origin, cookie, None)
     }
 
+    pub fn set_deadline(&mut self, deadline: Instant) {
+        self.deadline = deadline;
+    }
+
     pub fn connect_with_proxy(
         url: &str,
         origin: &str,

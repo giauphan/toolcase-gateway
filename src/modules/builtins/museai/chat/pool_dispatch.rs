@@ -26,6 +26,7 @@ fn extract_muse_http_status(err: &io::Error) -> Option<u16> {
             msg.strip_prefix("Muse.ai session bootstrap failed: returned unexpected status HTTP ")
         })
         .or_else(|| msg.strip_prefix("Muse.ai session bootstrap returned unexpected status HTTP "))
+        .or_else(|| msg.strip_prefix("Muse WebSocket connection failed: HTTP error: "))
         .and_then(|rest| rest.split_whitespace().next())
         .and_then(|tok| tok.parse::<u16>().ok())
 }
@@ -38,10 +39,21 @@ fn is_auth_refreshable_error(err: &io::Error) -> bool {
         || matches!(extract_muse_http_status(err), Some(401 | 403))
 }
 
+/// Detects transient CVM cold-wake `HTTP 502/503` responses while a freshly woken Muse container
+/// finishes binding its internal `/chat/stream` daemon listener.
+pub fn is_cold_wake_gateway_error(err: &io::Error) -> bool {
+    matches!(extract_muse_http_status(err), Some(502 | 503))
+}
+
+fn is_session_or_cold_wake_retryable(err: &io::Error) -> bool {
+    is_auth_refreshable_error(err) || is_cold_wake_gateway_error(err)
+}
+
 pub(crate) const QUOTA_WEEKLY_COOLDOWN_SECS: u64 = 21_600;
 pub(crate) const QUOTA_DAILY_COOLDOWN_SECS: u64 = 10_800;
 pub(crate) const QUOTA_TRANSIENT_COOLDOWN_SECS: u64 = 1_800;
 const COLD_WAKE_AUTH_RETRY_BACKOFF_MS: u64 = 750;
+const COLD_WAKE_DAEMON_502_RETRY_BACKOFF_MS: u64 = 1_250;
 
 fn is_cvm_stream_or_handshake_reset_text(lower: &str) -> bool {
     lower.contains("muse chat reset")
@@ -435,12 +447,17 @@ pub fn request_museai_chat_completion_with_pool(
                 None,
             ) {
                 Ok(ok) => Ok(ok),
-                Err(err) if is_auth_refreshable_error(&err) => {
-                    if effective_cfg.museai_cookie.trim().is_empty() {
+                Err(err) if is_session_or_cold_wake_retryable(&err) => {
+                    let is_cold_502 = is_cold_wake_gateway_error(&err);
+                    if effective_cfg.museai_cookie.trim().is_empty() && !is_cold_502 {
                         return Err(err);
                     }
-                    maybe_pause_before_cold_wake_auth_retry(effective_cfg);
-                    let fresh_cfg = bootstrap_museai_config_with_options(effective_cfg, true)?;
+                    maybe_pause_before_session_or_wake_retry(effective_cfg, is_cold_502);
+                    let fresh_cfg = if effective_cfg.museai_cookie.trim().is_empty() {
+                        bootstrapped
+                    } else {
+                        bootstrap_museai_config_with_options(effective_cfg, true)?
+                    };
                     let _ = crate::providers::museai::skills::ensure_account_skills_bootstrapped(
                         "default",
                         &fresh_cfg.museai_vm_id,
@@ -504,14 +521,19 @@ pub fn request_museai_chat_completion_with_pool(
     )
 }
 
-fn maybe_pause_before_cold_wake_auth_retry(cfg: &Config) {
+fn maybe_pause_before_session_or_wake_retry(cfg: &Config, is_cold_wake_502: bool) {
     let base_check = if cfg.museai_base_url.trim().is_empty() {
         "https://muse.ai"
     } else {
         cfg.museai_base_url.trim()
     };
     if !crate::providers::museai::transport::is_loopback_url(base_check) {
-        std::thread::sleep(Duration::from_millis(COLD_WAKE_AUTH_RETRY_BACKOFF_MS));
+        let backoff_ms = if is_cold_wake_502 {
+            COLD_WAKE_DAEMON_502_RETRY_BACKOFF_MS
+        } else {
+            COLD_WAKE_AUTH_RETRY_BACKOFF_MS
+        };
+        std::thread::sleep(Duration::from_millis(backoff_ms));
     }
 }
 
@@ -552,14 +574,20 @@ fn run_leased_attempt(
             Some(acc_id),
         ) {
             Ok(ok) => Ok(ok),
-            Err(err) if is_auth_refreshable_error(&err) => {
+            Err(err) if is_session_or_cold_wake_retryable(&err) => {
+                let is_cold_502 = is_cold_wake_gateway_error(&err);
                 pool.invalidate_session_cache(acc_id);
-                if effective_cfg.museai_cookie.trim().is_empty() {
+                if effective_cfg.museai_cookie.trim().is_empty() && !is_cold_502 {
                     return Err(err);
                 }
-                maybe_pause_before_cold_wake_auth_retry(effective_cfg);
-                let (fresh_cfg, _) =
-                    bootstrap_museai_config_for_lease(effective_cfg, pool, lease, true)?;
+                maybe_pause_before_session_or_wake_retry(effective_cfg, is_cold_502);
+                let fresh_cfg = if effective_cfg.museai_cookie.trim().is_empty() {
+                    bootstrapped
+                } else {
+                    let (refreshed, _) =
+                        bootstrap_museai_config_for_lease(effective_cfg, pool, lease, true)?;
+                    refreshed
+                };
                 let _ = crate::providers::museai::skills::ensure_account_skills_bootstrapped(
                     acc_id,
                     &fresh_cfg.museai_vm_id,
@@ -628,6 +656,10 @@ mod tests {
                 "must mark transient cooldown on: {msg}"
             );
         }
+
+        let cold_502 = io::Error::other("Muse chat returned HTTP 502");
+        assert!(is_cold_wake_gateway_error(&cold_502));
+        assert!(is_session_or_cold_wake_retryable(&cold_502));
     }
 
     #[test]

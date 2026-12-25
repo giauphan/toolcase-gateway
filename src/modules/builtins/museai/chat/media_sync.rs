@@ -2,18 +2,22 @@
 
 use super::executor::{attach_scoped_approval_handler, classify_chat_stream_reset};
 use super::{
-    debug_log, extract_video_url_from_stream, is_muse_quota_or_rate_limit_text,
-    is_muse_video_region_unsupported_text, summarize_muse_assistant_reason, MuseChatStream,
+    debug_log, explicit_video_refusal, extract_video_url_from_stream, is_content_policy_refusal,
+    is_muse_quota_or_rate_limit_text, is_muse_video_region_unsupported_text,
+    summarize_muse_assistant_reason, MuseChatStream,
 };
 use crate::config::Config;
+use crate::providers::museai::media::ArtifactWait;
 use crate::providers::museai::noise::MuseNoiseSession;
 use crate::providers::museai::protocol::{Header, ServiceFrame, ServiceFrameKind, SERVICE_DAEMON};
 use crate::providers::museai::transport::MuseWebSocket;
 use std::io;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const MUSE_POST_COMPLETION_WAIT_SECS: u64 = 300;
 pub const MUSE_POST_COMPLETION_IMAGE_WAIT_SECS: u64 = 180;
+pub const MUSE_DEFERRED_FAST_IDLE_WAIT_SECS: u64 = 45;
+const MEDIA_TRANSFER_DEADLINE_SECS: u64 = 180;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaKind {
@@ -26,6 +30,68 @@ pub enum DeferredFrameOutcome {
     Continue,
     Found(String),
     Closed,
+}
+
+/// Detects assistant turn text confirming an asynchronous background media render or multi-step
+/// storyboard check is actively running and will deliver the artifact link in a follow-up turn.
+/// Supports both English and Vietnamese Unicode status announcements (`"Đang tạo video..."`,
+/// `"Mình sẽ gửi link video ngay khi xong"`).
+pub fn signals_async_media_in_progress(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    const ASYNC_CUES: &[&str] = &[
+        "started",
+        "creating",
+        "generating",
+        "rendering",
+        "submitted",
+        "working on",
+        "when it's ready",
+        "when it’s ready",
+        "as soon as it's ready",
+        "as soon as it’s ready",
+        "when ready",
+        "i'll send",
+        "i’ll send",
+        "will send",
+        "i'll check",
+        "i’ll check",
+        "attempt",
+        "animat",
+        "in progress",
+        "preparing",
+        "đang tạo",
+        "đang dựng",
+        "đang xử lý",
+        "đang render",
+        "đang làm",
+        "bắt đầu tạo",
+        "đã gửi yêu cầu",
+        "sẽ gửi link",
+        "gửi link video",
+        "gửi link ảnh",
+        "ngay khi xong",
+        "khi hoàn tất",
+        "khi video xong",
+        "khi sẵn sàng",
+        "chờ một chút",
+        "đợi một chút",
+    ];
+    ASYNC_CUES.iter().any(|cue| lower.contains(cue))
+}
+
+pub(super) fn touch_inflight_media_job_activity(job_id_hint: Option<&str>, wait: ArtifactWait) {
+    let Some(jid) = job_id_hint.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    match wait {
+        ArtifactWait::Video => {
+            crate::providers::museai::lifecycle::touch_inflight_video_job_activity(jid);
+        }
+        ArtifactWait::Image => {
+            crate::providers::museai::image::lifecycle::touch_inflight_image_job_activity(jid);
+        }
+        ArtifactWait::None => {}
+    }
 }
 
 /// Processes a single deferred post-completion `ServiceFrame` while waiting for a media artifact.
@@ -79,8 +145,21 @@ pub fn process_deferred_media_frame(
         };
         return Err(io::Error::new(io::ErrorKind::WouldBlock, detail));
     }
-    if ended || presentation_stream.completed {
+    let is_refused = is_content_policy_refusal(&presentation_stream.text)
+        || match kind {
+            MediaKind::Video => explicit_video_refusal(&presentation_stream.text),
+            MediaKind::Image => {
+                crate::providers::museai::image::explicit_image_refusal(&presentation_stream.text)
+            }
+        };
+    if presentation_stream.completed && is_refused {
         return Ok(DeferredFrameOutcome::Closed);
+    }
+    if ended {
+        return Ok(DeferredFrameOutcome::Closed);
+    }
+    if presentation_stream.completed {
+        presentation_stream.completed = false;
     }
     Ok(DeferredFrameOutcome::Continue)
 }
@@ -91,23 +170,52 @@ pub(super) fn await_media_artifact(
     config: &Config,
     thread_id: &str,
     kind: MediaKind,
+    initial_assistant_text: &str,
+    job_id_hint: Option<&str>,
 ) -> io::Result<Option<String>> {
-    let budget_secs = match kind {
+    let full_budget_secs = match kind {
         MediaKind::Video => MUSE_POST_COMPLETION_WAIT_SECS,
         MediaKind::Image => MUSE_POST_COMPLETION_IMAGE_WAIT_SECS,
     };
-    let deadline = std::time::Instant::now() + Duration::from_secs(budget_secs);
+    let wait_kind = match kind {
+        MediaKind::Video => ArtifactWait::Video,
+        MediaKind::Image => ArtifactWait::Image,
+    };
+    let mut async_cued = initial_assistant_text.trim().is_empty()
+        || signals_async_media_in_progress(initial_assistant_text);
+    let started = Instant::now();
+    let initial_secs = if async_cued {
+        full_budget_secs
+    } else {
+        MUSE_DEFERRED_FAST_IDLE_WAIT_SECS.min(full_budget_secs)
+    };
+    let mut deadline = started + Duration::from_secs(initial_secs);
+    socket.set_deadline(deadline);
+
     let mut presentation_stream = MuseChatStream {
         session_id: Some(thread_id.to_string()),
         ..Default::default()
     };
     attach_scoped_approval_handler(&mut presentation_stream, config, thread_id);
-    while std::time::Instant::now() < deadline {
+    while Instant::now() < deadline {
         match socket.read_encrypted_service_frame(session) {
             Ok(frame) => {
+                touch_inflight_media_job_activity(job_id_hint, wait_kind);
                 match process_deferred_media_frame(frame, &mut presentation_stream, kind)? {
-                    DeferredFrameOutcome::Continue => {}
-                    DeferredFrameOutcome::Found(extracted) => return Ok(Some(extracted)),
+                    DeferredFrameOutcome::Continue => {
+                        if !async_cued && signals_async_media_in_progress(&presentation_stream.text)
+                        {
+                            async_cued = true;
+                            deadline = started + Duration::from_secs(full_budget_secs);
+                            socket.set_deadline(deadline);
+                        }
+                    }
+                    DeferredFrameOutcome::Found(extracted) => {
+                        socket.set_deadline(
+                            Instant::now() + Duration::from_secs(MEDIA_TRANSFER_DEADLINE_SECS),
+                        );
+                        return Ok(Some(extracted));
+                    }
                     DeferredFrameOutcome::Closed => break,
                 }
             }
@@ -117,6 +225,7 @@ pub(super) fn await_media_artifact(
             }
         }
     }
+    socket.set_deadline(Instant::now() + Duration::from_secs(MEDIA_TRANSFER_DEADLINE_SECS));
     Ok(None)
 }
 
