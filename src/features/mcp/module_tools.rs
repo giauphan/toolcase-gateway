@@ -5,8 +5,8 @@ use crate::api::mcp::protocol::{McpResource, McpTool};
 use crate::config::ConfigStore;
 use crate::gateway::modules::{ModuleDescriptor, ModuleKind, ModuleStatus, PersonalManifest};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 
-/// Internal target representation matching an advertised MCP tool to its owning module.
 #[derive(Clone, Debug)]
 pub(crate) struct ModuleToolTarget {
     pub module_id: String,
@@ -22,6 +22,7 @@ pub fn list_module_tools(store: &ConfigStore) -> Vec<McpTool> {
     let Ok(guard) = reg.read() else {
         return Vec::new();
     };
+    let mut seen_names = HashSet::new();
     guard
         .list_modules()
         .into_iter()
@@ -31,10 +32,10 @@ pub fn list_module_tools(store: &ConfigStore) -> Vec<McpTool> {
                 .into_iter()
                 .map(|t| t.tool)
         })
+        .filter(|tool| seen_names.insert(tool.name.clone()))
         .collect()
 }
 
-/// Builds the MCP resource descriptor for a single enabled module.
 pub(crate) fn build_module_resource(module: &ModuleDescriptor) -> McpResource {
     McpResource {
         uri: format!("gateway://modules/{}", module.id),
@@ -47,7 +48,6 @@ pub(crate) fn build_module_resource(module: &ModuleDescriptor) -> McpResource {
     }
 }
 
-/// Discovers and aggregates MCP resources contributed by all currently enabled modules.
 pub fn list_module_resources(store: &ConfigStore) -> Vec<McpResource> {
     let reg = store.module_registry();
     let Ok(guard) = reg.read() else {
@@ -61,7 +61,6 @@ pub fn list_module_resources(store: &ConfigStore) -> Vec<McpResource> {
         .collect()
 }
 
-/// Synthesizes or converts tools declared on a module descriptor into advertised tool targets.
 pub(crate) fn synthesize_targets_for_module(module: &ModuleDescriptor) -> Vec<ModuleToolTarget> {
     let mut targets = Vec::new();
 
@@ -197,7 +196,6 @@ fn push_explicit_target(
     });
 }
 
-/// Executes a resolved `ModuleToolTarget` against `module`, validating enabled status and chat inputs.
 pub(crate) fn execute_resolved_module_target_checked(
     module: &ModuleDescriptor,
     target: &ModuleToolTarget,
@@ -276,7 +274,6 @@ pub(crate) fn execute_resolved_module_target_checked(
     }
 }
 
-/// Executes an MCP tool call targeting a platform module with typed parameter vs execution errors.
 pub(crate) fn call_module_tool_checked(
     name: &str,
     params: &Value,
@@ -288,11 +285,17 @@ pub(crate) fn call_module_tool_checked(
         .map_err(|e| McpToolError::Execution(e.to_string()))?;
 
     let mut found = None;
+    let mut disabled_match: Option<String> = None;
     for module in guard.list_modules() {
         for target in synthesize_targets_for_module(&module) {
             if target.tool.name == name {
-                found = Some((module, target));
-                break;
+                if module.status == ModuleStatus::Enabled {
+                    found = Some((module, target));
+                    break;
+                }
+                if disabled_match.is_none() {
+                    disabled_match = Some(module.id.clone());
+                }
             }
         }
         if found.is_some() {
@@ -300,20 +303,29 @@ pub(crate) fn call_module_tool_checked(
         }
     }
 
-    let (module, target) = found
-        .ok_or_else(|| McpToolError::Execution(format!("Unknown or unadvertised tool '{name}'")))?;
+    let (module, target) = match found {
+        Some(pair) => pair,
+        None => {
+            if let Some(disabled_id) = disabled_match {
+                return Err(McpToolError::Execution(format!(
+                    "Module '{disabled_id}' is currently disabled"
+                )));
+            }
+            return Err(McpToolError::Execution(format!(
+                "Unknown or unadvertised tool '{name}'"
+            )));
+        }
+    };
     let pm = guard.get_personal_manifest(&target.module_id).cloned();
     drop(guard);
 
     execute_resolved_module_target_checked(&module, &target, pm, params, store)
 }
 
-/// Executes an MCP tool call targeting a platform module.
 pub fn call_module_tool(name: &str, params: &Value, store: &ConfigStore) -> Result<Value, String> {
     call_module_tool_checked(name, params, store).map_err(|e| e.to_string())
 }
 
-/// Dispatches tool execution to an out-of-process personal module.
 fn execute_personal_tool(
     manifest: &PersonalManifest,
     sub_provider: Option<(&str, &str)>,
@@ -404,7 +416,6 @@ fn is_truthy_error(val: &Value) -> bool {
     }
 }
 
-/// Normalizes output from child processes into the standard MCP tool content response.
 pub(crate) fn normalize_module_output(raw_line: &str) -> Result<Value, String> {
     let parsed: Value = serde_json::from_str(raw_line)
         .map_err(|e| format!("Invalid JSON output from module: {e}"))?;
@@ -477,7 +488,6 @@ fn extract_chat_completion_text(val: &Value) -> Option<String> {
         .map(ToString::to_string)
 }
 
-/// Reads module-specific resources by URI (enforcing enabled status).
 pub fn read_module_resource(uri: &str, store: &ConfigStore) -> Result<Value, String> {
     if let Some(id) = uri.strip_prefix("gateway://modules/") {
         let clean_id = id.trim_matches('/');

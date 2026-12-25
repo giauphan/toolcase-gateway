@@ -18,9 +18,12 @@ const MAX_IDLE_WORKERS_PER_KEY: usize = 4;
 const WORKER_IDLE_TTL: Duration = Duration::from_secs(60);
 const REAPER_INTERVAL: Duration = Duration::from_secs(30);
 const MAX_STDERR_DIAG_BYTES: usize = 4096;
-const MAX_STDOUT_LINE_BYTES: usize = 96 * 1024 * 1024;
+pub(crate) const MAX_STDOUT_LINE_BYTES: usize = 96 * 1024 * 1024;
 
-fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<Option<String>> {
+pub(crate) fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> io::Result<Option<String>> {
     let mut buf = Vec::new();
     loop {
         let available = reader.fill_buf()?;
@@ -39,7 +42,7 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result
                 reader.consume(take);
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "persistent personal module response exceeded byte limit",
+                    "personal module response exceeded byte limit",
                 ));
             }
             buf.extend_from_slice(&available[..take]);
@@ -53,7 +56,7 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result
             reader.consume(len);
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "persistent personal module response exceeded byte limit",
+                "personal module response exceeded byte limit",
             ));
         }
         buf.extend_from_slice(available);
@@ -80,7 +83,7 @@ impl WorkerKey {
     }
 }
 
-fn spawn_draining_stderr_reader(
+pub(crate) fn spawn_draining_stderr_reader(
     stderr: Option<ChildStderr>,
 ) -> (mpsc::Receiver<String>, JoinHandle<()>) {
     let (tx_err, rx_err) = mpsc::channel();
@@ -202,7 +205,6 @@ impl WarmWorker {
         if self.last_used.elapsed() > WORKER_IDLE_TTL {
             return false;
         }
-        // Any buffered message while idle indicates unsolicited output or EOF/error.
         if !matches!(self.stdout_rx.try_recv(), Err(mpsc::TryRecvError::Empty)) {
             return false;
         }
@@ -229,10 +231,8 @@ impl WarmWorker {
             ));
         }
 
-        // Delivery may have started once queued; never auto-replay post-enqueue failures.
         match self.stdout_rx.recv_timeout(timeout) {
             Ok(Ok(line)) if !line.trim().is_empty() => {
-                // Retire worker if extra unsolicited output arrived after the response line.
                 self.last_used = Instant::now();
                 Ok(line)
             }
@@ -394,7 +394,11 @@ fn pop_warm_worker(key: &WorkerKey) -> (Option<WarmWorker>, u64) {
     (popped, gen)
 }
 
-fn push_warm_worker(key: WorkerKey, worker: WarmWorker) {
+fn push_warm_worker(key: WorkerKey, mut worker: WarmWorker) {
+    if !worker.is_alive() {
+        worker.shutdown_forced();
+        return;
+    }
     let mut retired = Vec::new();
     let now = Instant::now();
 
