@@ -2,7 +2,7 @@
 //! for `stdio-stream` personal modules serving large MP4/image assets without base64 IPC bloat.
 
 use crate::gateway::modules::PersonalManifest;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -12,8 +12,50 @@ const ALLOWED_MEDIA_EXTENSIONS: &[&str] = &[
     "ogg", "m4a",
 ];
 
-/// Strips any untrusted client `x-gateway-sendfile*` headers and advertises zero-copy
-/// sendfile capability to trusted local `stdio-stream` modules.
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+const UNIX_O_NOFOLLOW: i32 = 0o100000;
+#[cfg(all(
+    target_os = "linux",
+    not(any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "sparc64"
+    ))
+))]
+const UNIX_O_NOFOLLOW: i32 = 0o400000;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd"
+))]
+const UNIX_O_NOFOLLOW: i32 = 0x0100;
+#[cfg(all(
+    unix,
+    not(any(
+        all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")),
+        all(
+            target_os = "linux",
+            not(any(
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "sparc64"
+            ))
+        ),
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))
+))]
+const UNIX_O_NOFOLLOW: i32 = 0;
+
 pub(crate) fn prepare_stdio_request_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = headers
         .iter()
@@ -31,7 +73,6 @@ fn parse_sendfile_range(raw: &str) -> Option<(u64, u64)> {
     (start <= end).then_some((start, end))
 }
 
-/// Extracts optional `(raw_path, optional_byte_range)` from module response headers.
 pub(crate) fn extract_sendfile_directive(
     resp_val: &serde_json::Value,
 ) -> Option<(String, Option<(u64, u64)>)> {
@@ -73,8 +114,6 @@ fn candidate_media_roots(manifest: &PersonalManifest) -> Vec<PathBuf> {
     roots
 }
 
-/// Validates that `raw_path` resolves canonically to a regular media file strictly inside
-/// an allowed `media/` directory (preventing symlink or `..` traversal to configs/secrets).
 pub(crate) fn validate_allowed_sendfile_path(
     raw_path: &str,
     manifest: &PersonalManifest,
@@ -128,6 +167,42 @@ pub(crate) fn extract_declared_content_length(resp_val: &serde_json::Value) -> O
         })
 }
 
+fn open_regular_file_nofollow(path: &Path) -> io::Result<File> {
+    let lmeta = fs::symlink_metadata(path)?;
+    if lmeta.file_type().is_symlink() || !lmeta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "sendfile target must be a regular non-symlink file",
+        ));
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    if UNIX_O_NOFOLLOW != 0 {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(UNIX_O_NOFOLLOW);
+    }
+    let file = opts.open(path)?;
+    let fmeta = file.metadata()?;
+    if !fmeta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "sendfile target is not a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (lmeta.dev(), lmeta.ino()) != (fmeta.dev(), fmeta.ino()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "sendfile target inode changed concurrently during open",
+            ));
+        }
+    }
+    Ok(file)
+}
+
 /// Streams a validated local media file (full or byte range) directly to `client` in 64 KiB chunks.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn stream_sendfile_to_client(
@@ -140,15 +215,21 @@ pub(crate) fn stream_sendfile_to_client(
     path: &Path,
     range: Option<(u64, u64)>,
 ) -> io::Result<u16> {
-    let mut file = File::open(path)?;
+    let mut file = open_regular_file_nofollow(path)?;
     let file_len = file.metadata()?.len();
-    let (start, mut remaining) = match (status, range) {
-        (206, Some((s, e))) if s <= e && e < file_len => (s, e - s + 1),
-        _ => (0, declared_cl.unwrap_or(file_len).min(file_len)),
+    let (effective_status, effective_reason, start, mut remaining) = match (status, range) {
+        (206, Some((s, e))) if s <= e && e < file_len => (206, reason, s, e - s + 1),
+        (206, _) => (200, "OK", 0, declared_cl.unwrap_or(file_len).min(file_len)),
+        _ => (
+            status,
+            reason,
+            0,
+            declared_cl.unwrap_or(file_len).min(file_len),
+        ),
     };
 
     let header = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\n{extra_headers}Content-Length: {remaining}\r\nConnection: close\r\n\r\n"
+        "HTTP/1.1 {effective_status} {effective_reason}\r\nContent-Type: {content_type}\r\n{extra_headers}Content-Length: {remaining}\r\nConnection: close\r\n\r\n"
     );
     client.write_all(header.as_bytes())?;
 
@@ -175,5 +256,28 @@ pub(crate) fn stream_sendfile_to_client(
         remaining -= n as u64;
     }
     client.flush()?;
-    Ok(status)
+    Ok(effective_status)
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn open_regular_file_nofollow_rejects_symlinks_and_opens_regular_files() {
+        use super::open_regular_file_nofollow;
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!("gw_sendfile_test_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let real_file = dir.join("clip.mp4");
+        fs::write(&real_file, b"ftypmp42").expect("write regular file");
+        assert!(open_regular_file_nofollow(&real_file).is_ok());
+
+        let link_file = dir.join("link.mp4");
+        symlink(&real_file, &link_file).expect("create symlink");
+        assert!(open_regular_file_nofollow(&link_file).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

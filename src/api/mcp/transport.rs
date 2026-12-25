@@ -15,6 +15,8 @@ use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
 use std::net::TcpStream;
 
+const MAX_JSONRPC_BATCH_SIZE: usize = 64;
+
 /// Dispatches a JSON-RPC 2.0 request (single or batch) on the global MCP control plane.
 pub fn process_json_rpc(raw_line: &str, store: &ConfigStore) -> Option<String> {
     process_json_rpc_scoped(raw_line, store, &McpScope::Global)
@@ -42,6 +44,17 @@ pub fn process_json_rpc_scoped(
                 None,
                 INVALID_REQUEST,
                 "Invalid Request: empty JSON-RPC batch",
+                None,
+            );
+            return Some(serde_json::to_string(&resp).unwrap_or_default());
+        }
+        if batch.len() > MAX_JSONRPC_BATCH_SIZE {
+            let resp = JsonRpcResponse::error(
+                None,
+                INVALID_REQUEST,
+                &format!(
+                    "Invalid Request: JSON-RPC batch exceeds maximum size ({MAX_JSONRPC_BATCH_SIZE})"
+                ),
                 None,
             );
             return Some(serde_json::to_string(&resp).unwrap_or_default());
@@ -313,12 +326,10 @@ pub fn parse_stdio_mcp_scope(args: &[String]) -> Option<Result<McpScope, String>
     }
 }
 
-/// Runs the global MCP stdio transport loop reading newline-delimited JSON-RPC from stdin.
 pub fn run_stdio_transport(store: &ConfigStore) -> io::Result<()> {
     run_stdio_transport_scoped(store, &McpScope::Global)
 }
 
-/// Runs a scope-isolated MCP stdio transport loop reading newline-delimited JSON-RPC from stdin.
 pub fn run_stdio_transport_scoped(store: &ConfigStore, scope: &McpScope) -> io::Result<()> {
     if let Err(err) = crate::features::mcp::ensure_scope_available(scope, store) {
         return Err(io::Error::new(io::ErrorKind::NotFound, err.to_string()));
@@ -341,7 +352,6 @@ pub fn run_stdio_transport_scoped(store: &ConfigStore, scope: &McpScope) -> io::
     Ok(())
 }
 
-/// Handles inbound HTTP requests destined for global, core, or per-module MCP control planes.
 pub fn handle_http_mcp(
     client: &mut TcpStream,
     request: &Request,
@@ -628,5 +638,20 @@ mod tests {
         let val: Value = serde_json::from_str(&bad_resp).unwrap();
         assert_eq!(val["error"]["code"], INVALID_REQUEST);
         assert!(val["id"].is_null());
+    }
+
+    #[test]
+    fn test_mcp_rejects_oversized_jsonrpc_batch() {
+        let store = ConfigStore::new(
+            crate::config::Config::default(),
+            std::path::PathBuf::from("/tmp/mcp_test_oversized.env"),
+        );
+        let items: Vec<Value> = (0..=MAX_JSONRPC_BATCH_SIZE)
+            .map(|i| json!({"jsonrpc": "2.0", "id": i, "method": "ping"}))
+            .collect();
+        let raw = serde_json::to_string(&items).unwrap();
+        let resp = process_json_rpc(&raw, &store).unwrap();
+        let val: Value = serde_json::from_str(&resp).unwrap();
+        assert_eq!(val["error"]["code"], INVALID_REQUEST);
     }
 }

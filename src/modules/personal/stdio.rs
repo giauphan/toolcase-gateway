@@ -5,10 +5,11 @@ use super::sendfile::{
     extract_declared_content_length, extract_sendfile_directive, prepare_stdio_request_headers,
     stream_sendfile_to_client, validate_allowed_sendfile_path,
 };
+use super::worker_pool::{read_bounded_line, spawn_draining_stderr_reader, MAX_STDOUT_LINE_BYTES};
 use super::write_personal_error;
 use crate::gateway::modules::PersonalManifest;
 use crate::http::Request;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufReader, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
@@ -34,24 +35,7 @@ pub(crate) fn spawn_stderr_reader(
     std::sync::mpsc::Receiver<String>,
     std::thread::JoinHandle<()>,
 ) {
-    let (tx_err, rx_err) = std::sync::mpsc::channel();
-    let handle = std::thread::spawn(move || {
-        if let Some(mut err_stream) = stderr {
-            let mut buf = Vec::new();
-            let mut chunk = [0u8; 1024];
-            while let Ok(n) = std::io::Read::read(&mut err_stream, &mut chunk) {
-                if n == 0 {
-                    break;
-                }
-                buf.extend_from_slice(&chunk[..n]);
-                if buf.len() > 4096 {
-                    break;
-                }
-            }
-            let _ = tx_err.send(String::from_utf8_lossy(&buf).to_string());
-        }
-    });
-    (rx_err, handle)
+    spawn_draining_stderr_reader(stderr)
 }
 
 const INLINE_STDIN_THRESHOLD_BYTES: usize = 32 * 1024;
@@ -65,8 +49,6 @@ pub(crate) fn wait_for_module_response(
 ) -> Result<String, (u16, String)> {
     match rx.recv_timeout(DEFAULT_MODULE_TIMEOUT) {
         Ok(Ok(line)) => {
-            // Allow graceful exit on stdin EOF so module Drop handlers flush state cleanly;
-            // only fall back to SIGKILL if a child lingers after answering.
             let mut exited = matches!(child.try_wait(), Ok(Some(_)));
             if !exited {
                 std::thread::yield_now();
@@ -183,8 +165,8 @@ pub fn execute_stdio_payload(
     let (tx, rx) = std::sync::mpsc::channel();
     let reader_handle = std::thread::spawn(move || {
         let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
-        let res = reader.read_line(&mut line).map(|_| line);
+        let res = read_bounded_line(&mut reader, MAX_STDOUT_LINE_BYTES)
+            .map(|opt| opt.unwrap_or_default());
         let _ = tx.send(res);
     });
 
@@ -290,7 +272,7 @@ fn build_forwarded_extra_headers(resp_val: &serde_json::Value) -> String {
         if !is_forwarded_response_header(&k.to_ascii_lowercase()) {
             continue;
         }
-        if let Some(val) = v.as_str().filter(|s| !s.contains(['\r', '\n'])) {
+        if let Some(val) = v.as_str().filter(|s| !s.contains(['\r', '\n', '\0'])) {
             extra_headers.push_str(&format!("{k}: {val}\r\n"));
         }
     }
