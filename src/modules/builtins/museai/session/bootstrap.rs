@@ -1,5 +1,5 @@
 use super::{
-    apply_muse_session_metadata, debug_log, is_usable_ws_notary_token, is_valid_vm_id,
+    apply_muse_session_metadata, debug_log, is_usable_ws_notary_token_for_vm, is_valid_vm_id,
     validate_muse_session_readiness,
 };
 use crate::config::Config;
@@ -175,15 +175,13 @@ fn fetch_hatch_token(
     cookie: &str,
     proxy_url: Option<&str>,
     body: serde_json::Value,
+    expected_vm_id: Option<&str>,
     bootstrapped: &mut Config,
 ) {
     let Some(session) = post_muse_json(base_url, "/api/hatch/token", cookie, proxy_url, body)
     else {
         return;
     };
-    // VM-bound hatch edge JWTs (`muse-secret-edge-...`) always supersede browser OAuth
-    // `ABRA...` tokens returned by `/api/auth/check`, which `hatch.metaaivm.com` rejects
-    // with HTTP 403 Forbidden on WebSocket `/v1/noise` handshakes.
     if let Some(token) = session
         .get("token")
         .or_else(|| session.get("access_token"))
@@ -198,7 +196,7 @@ fn fetch_hatch_token(
         .or_else(|| session.get("notaryToken"))
         .and_then(|v| v.as_str())
         .map(str::trim)
-        .filter(|n| is_usable_ws_notary_token(n))
+        .filter(|n| is_usable_ws_notary_token_for_vm(n, expected_vm_id))
     {
         bootstrapped.museai_notary_token = notary.to_owned();
     }
@@ -210,8 +208,8 @@ fn fetch_noise_notary_token(
     proxy_url: Option<&str>,
     bootstrapped: &mut Config,
 ) {
-    let vm_id = bootstrapped.museai_vm_id.trim();
-    if !is_valid_vm_id(vm_id) {
+    let vm_id = bootstrapped.museai_vm_id.trim().to_string();
+    if !is_valid_vm_id(&vm_id) {
         return;
     }
     let body = serde_json::json!({ "vmName": vm_id });
@@ -229,7 +227,7 @@ fn fetch_noise_notary_token(
         .or_else(|| payload.get("notary_token"))
         .and_then(|v| v.as_str())
         .map(str::trim)
-        .filter(|n| is_usable_ws_notary_token(n))
+        .filter(|n| is_usable_ws_notary_token_for_vm(n, Some(vm_id.as_str())))
     {
         bootstrapped.museai_notary_token = notary.to_owned();
     }
@@ -426,9 +424,6 @@ fn bootstrap_museai_config_single(config: &Config, force_refresh: bool) -> io::R
         shared_vm
     };
 
-    // Sanitized HAR fast-path: browser HAR exports without `Cookie` headers still carry a
-    // valid short-lived `access_token` + `vm_id`. Skip cookie-authenticated REST endpoints
-    // until that token expires, then surface an actionable cookie-missing diagnostic.
     let has_cookie = !config.museai_cookie.trim().is_empty();
     let has_direct_token_and_vm =
         !config.museai_access_token.trim().is_empty() && is_valid_vm_id(&active_vm_id);
@@ -444,7 +439,10 @@ fn bootstrap_museai_config_single(config: &Config, force_refresh: bool) -> io::R
         if ready.museai_ws_url.trim().is_empty() {
             ready.museai_ws_url = "wss://hatch.metaaivm.com/v1/noise".to_string();
         }
-        if !is_usable_ws_notary_token(&ready.museai_notary_token) {
+        if !is_usable_ws_notary_token_for_vm(
+            &ready.museai_notary_token,
+            Some(ready.museai_vm_id.as_str()),
+        ) {
             ready.museai_notary_token.clear();
         }
         return Ok(ready);
@@ -454,8 +452,11 @@ fn bootstrap_museai_config_single(config: &Config, force_refresh: bool) -> io::R
         wake_vm_if_needed(base_url, &active_vm_id, &config.museai_cookie, proxy_url);
     }
 
+    let active_vm_opt = is_valid_vm_id(&active_vm_id).then_some(active_vm_id.as_str());
     let mut bootstrapped = config.clone();
-    if force_refresh || !is_usable_ws_notary_token(&bootstrapped.museai_notary_token) {
+    if force_refresh
+        || !is_usable_ws_notary_token_for_vm(&bootstrapped.museai_notary_token, active_vm_opt)
+    {
         bootstrapped.museai_notary_token.clear();
     }
     let prior_access_token = std::mem::take(&mut bootstrapped.museai_access_token);
@@ -482,6 +483,7 @@ fn bootstrap_museai_config_single(config: &Config, force_refresh: bool) -> io::R
             &config.museai_cookie,
             proxy_url,
             body,
+            active_vm_opt,
             &mut bootstrapped,
         );
     }
@@ -505,8 +507,6 @@ fn bootstrap_museai_config_single(config: &Config, force_refresh: bool) -> io::R
     }
     apply_muse_session_metadata(&mut bootstrapped, &session);
 
-    // Re-mint a VM-scoped hatch edge JWT (`muse-secret-edge-...`) whenever `/api/session`
-    // discovers or migrates to a different `vm_id`, or when only an `ABRA...` OAuth token is held.
     let needs_vm_scoped_remint = force_refresh
         || !active_vm_id.is_empty()
         || bootstrapped.museai_access_token.is_empty()
@@ -517,12 +517,14 @@ fn bootstrap_museai_config_single(config: &Config, force_refresh: bool) -> io::R
         && needs_vm_scoped_remint
     {
         let refreshed_addr = build_vm_address(&bootstrapped);
-        let body = build_hatch_token_body(&refreshed_addr, &bootstrapped.museai_vm_id, true);
+        let new_vm = bootstrapped.museai_vm_id.clone();
+        let body = build_hatch_token_body(&refreshed_addr, &new_vm, true);
         fetch_hatch_token(
             base_url,
             &config.museai_cookie,
             proxy_url,
             body,
+            Some(new_vm.as_str()),
             &mut bootstrapped,
         );
     }

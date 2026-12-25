@@ -9,8 +9,9 @@ mod stream;
 pub use crate::providers::museai::media::ArtifactWait;
 pub use executor::{classify_chat_stream_reset, request_museai_chat_completion};
 pub use media_sync::{
-    process_deferred_media_frame, DeferredFrameOutcome, MediaKind,
-    MUSE_POST_COMPLETION_IMAGE_WAIT_SECS, MUSE_POST_COMPLETION_WAIT_SECS,
+    process_deferred_media_frame, signals_async_media_in_progress, DeferredFrameOutcome, MediaKind,
+    MUSE_DEFERRED_FAST_IDLE_WAIT_SECS, MUSE_POST_COMPLETION_IMAGE_WAIT_SECS,
+    MUSE_POST_COMPLETION_WAIT_SECS,
 };
 pub use parser::{
     classify_muse_limit_text, explicit_video_refusal, extract_video_url_from_stream,
@@ -20,7 +21,7 @@ pub use parser::{
     summarize_muse_assistant_reason, MuseLimitKind,
 };
 pub use pool_dispatch::{
-    dispatch_across_pool_with_runner, is_retryable_account_error,
+    dispatch_across_pool_with_runner, is_cold_wake_gateway_error, is_retryable_account_error,
     request_museai_chat_completion_with_pool, should_mark_account_cooldown,
 };
 pub use prompt::{

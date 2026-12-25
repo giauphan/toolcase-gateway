@@ -1,5 +1,6 @@
 use super::media_sync::{
-    await_media_artifact, cache_vm_media, handle_thread_cleanup, MediaKind, ThreadCleanupContext,
+    await_media_artifact, cache_vm_media, handle_thread_cleanup, touch_inflight_media_job_activity,
+    MediaKind, ThreadCleanupContext,
 };
 use super::{
     build_muse_chat_request_with_items, debug_log, explicit_video_refusal,
@@ -10,10 +11,10 @@ use crate::config::Config;
 use crate::providers::museai::media::ArtifactWait;
 use crate::providers::museai::noise::{MuseNoiseSession, NOISE_PATTERN_XX};
 use crate::providers::museai::protocol::{Header, ServiceFrameKind, SERVICE_DAEMON};
-use crate::providers::museai::session::build_museai_ws_url;
+use crate::providers::museai::session::{build_museai_ws_url, effective_ws_notary_token};
 use crate::providers::museai::transport::MuseWebSocket;
 use std::io;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 pub fn request_museai_chat_completion(
@@ -68,8 +69,9 @@ fn init_noise_session(
     let mut session = MuseNoiseSession::new_initiator(NOISE_PATTERN_XX, None)
         .map_err(|e| io::Error::other(format!("Noise initiator error: {e}")))?;
 
+    let notary_for_handshake = effective_ws_notary_token(config);
     session
-        .perform_client_handshake(&mut socket, &config.museai_notary_token)
+        .perform_client_handshake(&mut socket, notary_for_handshake)
         .map_err(|e| {
             let msg = e.to_string();
             if msg.contains("401")
@@ -305,6 +307,8 @@ pub(super) fn execute_museai_chat_attempt(
     artifact_wait: ArtifactWait,
     account_id: Option<&str>,
 ) -> io::Result<String> {
+    touch_inflight_media_job_activity(job_id_hint, artifact_wait);
+
     let base_url = if config.museai_base_url.is_empty() {
         "https://muse.ai"
     } else {
@@ -413,6 +417,8 @@ pub(super) fn execute_museai_chat_attempt(
                 config,
                 &thread_id,
                 MediaKind::Video,
+                &full_assistant_text,
+                job_id_hint,
             )? {
                 video_url = Some(artifact);
             }
@@ -430,6 +436,8 @@ pub(super) fn execute_museai_chat_attempt(
                 config,
                 &thread_id,
                 MediaKind::Image,
+                &full_assistant_text,
+                job_id_hint,
             )? {
                 image_url = Some(artifact);
             }
@@ -437,6 +445,7 @@ pub(super) fn execute_museai_chat_attempt(
         _ => {}
     }
 
+    socket.set_deadline(Instant::now() + Duration::from_secs(180));
     let mut next_action_stream_id = active_stream_id.max(2) + 1;
 
     for (raw_url, is_image) in [(&video_url, false), (&image_url, true)] {

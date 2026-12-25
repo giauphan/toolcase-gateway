@@ -46,12 +46,17 @@ where
 {
     let req = parse_and_validate_video_request(request_body)?;
 
-    if req.existing_job.is_none() {
+    let _active_guard = if req.existing_job.is_none() {
         let init_record = create_init_job_record(&req);
         if let Some(existing) = super::super::lifecycle::reserve_video_job(&init_record)? {
             return video_job_response(existing);
         }
-    }
+        Some(super::super::lifecycle::register_active_video_job(
+            &req.allocated_job_id,
+        ))
+    } else {
+        None
+    };
 
     finish_video_request(req, config, request_completion)
 }
@@ -101,6 +106,8 @@ where
     if let Some(existing) = super::super::lifecycle::reserve_video_job(&init_record)? {
         return video_job_response(existing);
     }
+
+    let active_guard = super::super::lifecycle::register_active_video_job(&req.allocated_job_id);
 
     crate::runtime::logger::log_message(
         "INFO",
@@ -155,6 +162,7 @@ where
     let job_id_for_err = req.allocated_job_id.clone();
     let config_clone = config.clone();
     let enqueue_task = move || {
+        let _active_guard = active_guard;
         if let Err(exec_err) = finish_video_request(req, &config_clone, request_completion) {
             crate::runtime::logger::log_message(
                 "ERROR",
@@ -341,12 +349,24 @@ fn finish_video_request<F>(
 where
     F: Fn(&[u8], &Config, ArtifactWait) -> io::Result<String>,
 {
+    let _activity_hb =
+        super::super::lifecycle::start_video_job_activity_heartbeat(&req.allocated_job_id);
+
     if let Some(plan) = req.multi_scene.take() {
         return super::multi_scene::execute_multi_scene_request(
             req,
             plan,
             config,
             request_completion,
+        );
+    }
+
+    if req.existing_job.is_none() {
+        let _ = super::super::lifecycle::update_video_job(
+            &req.allocated_job_id,
+            "processing",
+            None,
+            None,
         );
     }
 
@@ -471,6 +491,7 @@ where
         let content_url = format!("/muse-ai/v1/videos/{}/content", req.allocated_job_id);
         let validated = has_video_media(&req.allocated_job_id);
         if validated {
+            super::super::lifecycle::touch_inflight_video_job_activity(&req.allocated_job_id);
             let local_path = super::media::video_media_path(&req.allocated_job_id);
             super::video2_fallback::maybe_extend_short_single_clip(
                 &req,

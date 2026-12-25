@@ -86,13 +86,21 @@ pub fn video_job_response(
         return Ok(resp);
     }
 
-    if existing.status == "submitting" {
+    if matches!(
+        existing.status.as_str(),
+        "submitting" | "processing" | "generating" | "queued"
+    ) {
         let now = super::super::lifecycle::now_secs();
         if super::super::lifecycle::is_submitting_stale(&existing, now) {
             let reloaded = {
                 let _guard = super::super::lifecycle::lock_video_job_stripe(&existing.job_id);
                 match super::super::lifecycle::load_video_job_unlocked(&existing.job_id) {
-                    Ok(mut latest) if latest.status == "submitting" => {
+                    Ok(mut latest)
+                        if matches!(
+                            latest.status.as_str(),
+                            "submitting" | "processing" | "generating" | "queued"
+                        ) =>
+                    {
                         let locked_now = super::super::lifecycle::now_secs();
                         if super::super::lifecycle::recover_stale_submitting_job(
                             &mut latest,
@@ -119,10 +127,12 @@ pub fn video_job_response(
                 ),
             ));
         }
-        return Err(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            format!("video generation in progress (status={})", existing.status),
-        ));
+        if existing.status == "submitting" {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!("video generation in progress (status={})", existing.status),
+            ));
+        }
     }
 
     if existing.status == "submission_unknown" {

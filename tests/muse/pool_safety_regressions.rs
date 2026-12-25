@@ -340,7 +340,7 @@ fn test_duplicate_image_retry_while_submitting_returns_existing_when_queue_full(
     // Fill the remaining single pending slot on the bounded queue.
     queue.enqueue(|| {}).unwrap();
 
-    // Retrying the same in-flight job while queue is full must return existing 'submitting' without failing it!
+    // Retrying the same in-flight job while queue is full must return existing in-flight 'processing' state without failing it!
     let retry = toolcase_gateway::museai::image::submit_image_with_completion_and_queue(
         &req_bytes,
         &cfg,
@@ -349,12 +349,12 @@ fn test_duplicate_image_retry_while_submitting_returns_existing_when_queue_full(
     )
     .unwrap();
     assert_eq!(retry["id"], job_id);
-    assert_eq!(retry["status"], "submitting");
+    assert_eq!(retry["status"], "processing");
     assert_eq!(
         toolcase_gateway::museai::image::load_image_job(&job_id)
             .unwrap()
             .status,
-        "submitting"
+        "processing"
     );
 
     drop(_release);

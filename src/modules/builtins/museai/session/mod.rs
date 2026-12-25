@@ -7,11 +7,21 @@ pub use bootstrap::{
 
 use crate::config::Config;
 use std::io;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const NOTARY_EXPIRY_SKEW_SECS: u64 = 15;
 
 pub(super) fn debug_log(msg: &str) {
     if std::env::var("MUSEAI_DEBUG").is_ok() {
         crate::runtime::logger::log_message("DEBUG", "museai_session", msg);
     }
+}
+
+pub(crate) fn current_notary_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 pub fn append_query_component(url: &mut String, key: &str, value: &str) {
@@ -76,11 +86,86 @@ pub(crate) fn is_valid_vm_id(id: &str) -> bool {
     !trimmed.is_empty() && trimmed != "." && trimmed != "vm-438"
 }
 
-/// Unendorsed CVM `delegation.*` notary tokens require browser IndexedDB ECDSA signing
-/// (`.endorse(token, "/v1/noise")`) and are rejected with HTTP 403 if forwarded raw.
-pub(crate) fn is_usable_ws_notary_token(token: &str) -> bool {
+/// Validates an endorsed CVM `endorsement.v1...` notary token against:
+/// 1. Unendorsed `delegation.*` tokens (require browser IndexedDB ECDSA `.endorse(token, "/v1/noise")`).
+/// 2. Embedded `restrictions` `timeout:<unix_secs>` expiration (with 15s clock-skew margin).
+/// 3. Embedded `restrictions` `hostname:<vm_id>.metaaivm.com` binding against `expected_vm_id`
+///    so a VM migration never forwards a stale notary token bound to the old CVM (`HTTP 403`).
+pub fn is_usable_ws_notary_token_at(
+    token: &str,
+    expected_vm_id: Option<&str>,
+    now_epoch: u64,
+) -> bool {
+    use base64::Engine as _;
+
     let trimmed = token.trim();
-    !trimmed.is_empty() && !trimmed.starts_with("delegation.")
+    if trimmed.is_empty() || trimmed.starts_with("delegation.") {
+        return false;
+    }
+    let Some(rest) = trimmed.strip_prefix("endorsement.v1.") else {
+        return true;
+    };
+    let Some(claims_b64) = rest.split('.').next() else {
+        return true;
+    };
+    let unpadded = claims_b64.trim_end_matches('=');
+    let Ok(decoded) = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(unpadded)
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(unpadded))
+    else {
+        return true;
+    };
+    let Ok(claims) = serde_json::from_slice::<serde_json::Value>(&decoded) else {
+        return true;
+    };
+    let Some(restrictions) = claims.get("restrictions").and_then(|v| v.as_array()) else {
+        return true;
+    };
+    let clean_vm = expected_vm_id
+        .map(str::trim)
+        .filter(|id| is_valid_vm_id(id));
+
+    for item in restrictions.iter().filter_map(|v| v.as_str()) {
+        if let Some(ts_str) = item.strip_prefix("timeout:") {
+            let Ok(exp_epoch) = ts_str.trim().parse::<u64>() else {
+                return false;
+            };
+            if now_epoch > 0 && exp_epoch <= now_epoch.saturating_add(NOTARY_EXPIRY_SKEW_SECS) {
+                return false;
+            }
+        } else if let Some(host_raw) = item.strip_prefix("hostname:") {
+            if let Some(vm) = clean_vm {
+                let host = host_raw.trim().to_ascii_lowercase();
+                if let Some(token_vm) = host.strip_suffix(".metaaivm.com") {
+                    if !token_vm.is_empty()
+                        && token_vm != "hatch"
+                        && !token_vm.eq_ignore_ascii_case(vm)
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+pub fn is_usable_ws_notary_token_for_vm(token: &str, expected_vm_id: Option<&str>) -> bool {
+    is_usable_ws_notary_token_at(token, expected_vm_id, current_notary_unix_secs())
+}
+
+pub fn is_usable_ws_notary_token(token: &str) -> bool {
+    is_usable_ws_notary_token_for_vm(token, None)
+}
+
+/// Returns the active notary token when usable for `config.museai_vm_id`, or `""` when expired or bound to a migrated VM.
+pub fn effective_ws_notary_token(config: &Config) -> &str {
+    let trimmed = config.museai_notary_token.trim();
+    if is_usable_ws_notary_token_for_vm(trimmed, Some(&config.museai_vm_id)) {
+        trimmed
+    } else {
+        ""
+    }
 }
 
 pub fn build_museai_ws_url(config: &Config, request_id: &str) -> io::Result<String> {
@@ -126,8 +211,6 @@ pub fn build_museai_ws_url(config: &Config, request_id: &str) -> io::Result<Stri
         url.push_str("/v1/noise");
     }
 
-    // Explicit or freshly bootstrapped Config fields always take precedence over
-    // stale captured query parameters embedded inside `museai_ws_url`.
     let vm_id = if is_valid_vm_id(&config.museai_vm_id) {
         config.museai_vm_id.trim().to_string()
     } else if let Some(v) = parsed_query.get("vm_id").filter(|v| is_valid_vm_id(v)) {
@@ -162,11 +245,12 @@ pub fn build_museai_ws_url(config: &Config, request_id: &str) -> io::Result<Stri
         ));
     }
 
-    let notary_token = if is_usable_ws_notary_token(&config.museai_notary_token) {
+    let vm_check = is_valid_vm_id(&vm_id).then_some(vm_id.as_str());
+    let notary_token = if is_usable_ws_notary_token_for_vm(&config.museai_notary_token, vm_check) {
         config.museai_notary_token.trim().to_string()
     } else if let Some(v) = parsed_query
         .get("notary_token")
-        .filter(|v| is_usable_ws_notary_token(v))
+        .filter(|v| is_usable_ws_notary_token_for_vm(v, vm_check))
     {
         v.trim().to_string()
     } else {
@@ -321,7 +405,8 @@ pub fn apply_muse_session_metadata(config: &mut Config, session: &serde_json::Va
             .to_owned();
     }
 
-    if !is_usable_ws_notary_token(&config.museai_notary_token) {
+    let vm_opt = is_valid_vm_id(&config.museai_vm_id).then_some(config.museai_vm_id.as_str());
+    if !is_usable_ws_notary_token_for_vm(&config.museai_notary_token, vm_opt) {
         config.museai_notary_token.clear();
     }
     if config.museai_notary_token.is_empty() {
@@ -330,7 +415,7 @@ pub fn apply_muse_session_metadata(config: &mut Config, session: &serde_json::Va
             .or_else(|| selected_vm.and_then(|vm| vm.get("notary_token")))
             .and_then(|value| value.as_str())
             .map(str::trim)
-            .filter(|n| is_usable_ws_notary_token(n))
+            .filter(|n| is_usable_ws_notary_token_for_vm(n, vm_opt))
         {
             config.museai_notary_token = notary.to_owned();
         }

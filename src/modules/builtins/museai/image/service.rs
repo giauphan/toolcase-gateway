@@ -11,8 +11,8 @@ use std::sync::Arc;
 
 use super::lifecycle::{
     is_image_reservation_abandoned, load_image_job, mark_image_reservation_abandoned,
-    reserve_image_job, try_claim_retryable_image_job, update_image_job,
-    update_image_job_with_thread, ImageJobRecord,
+    register_active_image_job, reserve_image_job, start_image_job_activity_heartbeat,
+    try_claim_retryable_image_job, update_image_job, update_image_job_with_thread, ImageJobRecord,
 };
 pub use super::request::{parse_and_validate_image_request, ValidatedImageRequest};
 use super::url::extract_image_url_from_text;
@@ -131,7 +131,8 @@ fn resume_existing_retryable_job(
     if let Some(current) = try_claim_retryable_image_job(&existing.job_id)? {
         validate_existing_image_params_match(req, &current)?;
         if (current.status == "completed" && !current.image_url.is_empty())
-            || (allow_existing_in_flight && current.status == "submitting")
+            || (allow_existing_in_flight
+                && matches!(current.status.as_str(), "submitting" | "processing"))
         {
             return Ok(Some(image_job_response(&current)));
         }
@@ -163,13 +164,15 @@ fn resolve_existing_image_job(
     if existing.status == "completed" && !existing.image_url.is_empty() {
         return Ok(Some(image_job_response(existing)));
     }
-    if existing.status == "approval_required"
-        || existing.status == "failed"
-        || (existing.status == "submitting" && is_image_reservation_abandoned(&existing.job_id))
+    if matches!(
+        existing.status.as_str(),
+        "approval_required" | "failed" | "submission_unknown"
+    ) || (matches!(existing.status.as_str(), "submitting" | "processing")
+        && is_image_reservation_abandoned(&existing.job_id))
     {
         return resume_existing_retryable_job(req, existing, allow_existing_in_flight);
     }
-    if allow_existing_in_flight && existing.status == "submitting" {
+    if allow_existing_in_flight && matches!(existing.status.as_str(), "submitting" | "processing") {
         return Ok(Some(image_job_response(existing)));
     }
     Err(io::Error::new(
@@ -223,6 +226,7 @@ where
         return Ok(cached);
     }
 
+    let _active_guard = register_active_image_job(&req.allocated_job_id);
     finish_image_request(req, config, request_completion)
 }
 
@@ -266,6 +270,8 @@ where
         return Ok(cached);
     }
 
+    let active_guard = register_active_image_job(&req.allocated_job_id);
+
     crate::runtime::logger::log_message(
         "INFO",
         "museai_image",
@@ -295,6 +301,7 @@ where
     let job_id_for_err = req.allocated_job_id.clone();
     let config_clone = config.clone();
     let enqueue_task = move || {
+        let _active_guard = active_guard;
         if let Err(exec_err) = finish_image_request(req, &config_clone, request_completion) {
             crate::runtime::logger::log_message(
                 "ERROR",
@@ -334,6 +341,9 @@ fn finish_image_request<F>(
 where
     F: Fn(&[u8], &Config, ArtifactWait) -> io::Result<String>,
 {
+    let _activity_hb = start_image_job_activity_heartbeat(&req.allocated_job_id);
+    let _ = update_image_job(&req.allocated_job_id, "processing", None, None);
+
     let completion = match request_completion(&req.request_json, config, ArtifactWait::Image) {
         Ok(c) => c,
         Err(e) => {
@@ -513,8 +523,6 @@ pub fn image_job_response(record: &ImageJobRecord) -> serde_json::Value {
         .filter(|s| !s.trim().is_empty())
         .map(crate::providers::museai::media::sanitize_api_error);
 
-    // Strict output contract: completed image jobs must return a valid image link;
-    // failed jobs must clear image links and return a sanitized error.
     if status == "completed"
         && !crate::providers::museai::media::is_valid_image_output_url(image_url)
     {
@@ -548,6 +556,7 @@ pub fn image_job_response(record: &ImageJobRecord) -> serde_json::Value {
         "id": record.job_id,
         "object": "image.generation",
         "created": record.created_at,
+        "last_activity_at": record.last_activity_at,
         "provider": "muse_chat",
         "resolved_provider": "muse_chat",
         "requested_model": record.requested_model,
