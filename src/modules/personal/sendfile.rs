@@ -259,14 +259,15 @@ pub(crate) fn stream_sendfile_to_client(
     Ok(effective_status)
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
-    use super::open_regular_file_nofollow;
-    use std::fs;
-    use std::os::unix::fs::symlink;
-
+    #[cfg(unix)]
     #[test]
     fn open_regular_file_nofollow_rejects_symlinks_and_opens_regular_files() {
+        use super::open_regular_file_nofollow;
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
         let dir = std::env::temp_dir().join(format!("gw_sendfile_test_{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).expect("create temp dir");
         let real_file = dir.join("clip.mp4");
