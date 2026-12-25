@@ -196,7 +196,26 @@
       .replaceAll("&", "&amp;")
       .replaceAll("<", "&lt;")
       .replaceAll(">", "&gt;")
-      .replaceAll('"', "&quot;");
+      .replaceAll('"', "&quot;")
+      .replaceAll("'", "&#39;");
+  }
+
+  function sanitizeDocUrl(rawUrl, fallbackPath) {
+    if (!rawUrl || typeof rawUrl !== "string") return fallbackPath;
+    const trimmed = rawUrl.trim();
+    if (!trimmed) return fallbackPath;
+    if (trimmed.startsWith("/") && !trimmed.startsWith("//") && !trimmed.includes("\\")) {
+      return trimmed;
+    }
+    try {
+      const parsed = new URL(trimmed, window.location.origin);
+      if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+        return parsed.href;
+      }
+    } catch (_err) {
+      // Malformed doc_url values intentionally fall through to fallbackPath.
+    }
+    return fallbackPath;
   }
 
   function showMessage(text, isErr) {
@@ -363,7 +382,8 @@
     }
     const viewDocLink = document.getElementById("view-doc-link");
     if (viewDocLink) {
-      viewDocLink.href = d.doc_url || ("/modules/" + moduleId + "/doc");
+      const defaultDocPath = "/modules/" + encodeURIComponent(moduleId) + "/doc";
+      viewDocLink.href = sanitizeDocUrl(d.doc_url, defaultDocPath);
     }
   }
 

@@ -4,9 +4,128 @@ use super::InstallSource;
 use crate::gateway::archive::extract_zip;
 use crate::gateway::modules::ModuleError;
 use std::fs;
+use std::io::Read;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+use ureq::config::Config;
+use ureq::http::Uri;
+use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
+use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 
 const MAX_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_GITHUB_IDENT_LEN: usize = 128;
+
+fn is_safe_github_ident(value: &str) -> bool {
+    if value.is_empty()
+        || value.len() > MAX_GITHUB_IDENT_LEN
+        || value.starts_with('-')
+        || value == "."
+        || value == ".."
+        || value.contains("..")
+    {
+        return false;
+    }
+    value
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn validate_https_zip_url(raw_url: &str) -> Result<String, String> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return Err("Archive URL must not be empty".into());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c == '\\') {
+        return Err("Archive URL contains forbidden control characters or backslashes".into());
+    }
+    let Some(rest) = trimmed
+        .get(..8)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("https://"))
+        .and_then(|_| trimmed.get(8..))
+    else {
+        return Err("Archive URL must use https://".into());
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() {
+        return Err("Archive URL is missing host".into());
+    }
+    if authority.contains('@') {
+        return Err("Archive URL must not contain userinfo (@)".into());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn is_forbidden_ipv4(v4: Ipv4Addr) -> bool {
+    let octets = v4.octets();
+    v4.is_loopback()
+        || v4.is_unspecified()
+        || octets[0] == 0
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_multicast()
+        || v4.is_broadcast()
+        || v4.is_documentation()
+        || (octets[0] == 100 && (64..=127).contains(&octets[1]))
+        || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
+        || (octets[0] == 198 && (18..=19).contains(&octets[1]))
+        || octets[0] >= 240
+}
+
+fn is_forbidden_ipv6(v6: Ipv6Addr) -> bool {
+    if let Some(v4) = v6.to_ipv4_mapped() {
+        return is_forbidden_ipv4(v4);
+    }
+    let segs = v6.segments();
+    let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+    let is_unique_local = (segs[0] & 0xfe00) == 0xfc00;
+    let is_documentation = segs[0] == 0x2001 && segs[1] == 0x0db8;
+    let is_nat64 = segs[0] == 0x0064
+        && segs[1] == 0xff9b
+        && (segs[2] == 0x0001 || (segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0));
+    let is_6to4 = segs[0] == 0x2002;
+    let is_teredo = segs[0] == 0x2001 && segs[1] == 0x0000;
+    let is_discard = segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0;
+
+    v6.is_loopback()
+        || v6.is_unspecified()
+        || v6.is_multicast()
+        || is_link_local
+        || is_unique_local
+        || is_documentation
+        || is_nat64
+        || is_6to4
+        || is_teredo
+        || is_discard
+}
+
+fn is_forbidden_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_forbidden_ipv4(v4),
+        IpAddr::V6(v6) => is_forbidden_ipv6(v6),
+    }
+}
+
+#[derive(Debug, Default)]
+struct SsrfGuardResolver {
+    inner: DefaultResolver,
+}
+
+impl Resolver for SsrfGuardResolver {
+    fn resolve(
+        &self,
+        uri: &Uri,
+        config: &Config,
+        timeout: NextTimeout,
+    ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        let resolved = self.inner.resolve(uri, config, timeout)?;
+        if resolved.iter().any(|addr| is_forbidden_ip(addr.ip())) {
+            return Err(ureq::Error::HostNotFound);
+        }
+        Ok(resolved)
+    }
+}
 
 pub(super) fn ingest_github(
     url: &str,
@@ -26,12 +145,24 @@ pub(super) fn ingest_github(
     }
     let owner = parts[0];
     let repo = parts[1].trim_end_matches(".git");
+    if !is_safe_github_ident(owner) || !is_safe_github_ident(repo) {
+        return Err(ModuleError::InvalidManifest(format!(
+            "Invalid GitHub owner or repository identifier in URL: {url}"
+        )));
+    }
 
     let inferred_branch = if branch.is_none() && parts.len() >= 4 && parts[2] == "tree" {
         Some(parts[3])
     } else {
         branch
     };
+    if let Some(b) = inferred_branch {
+        if !is_safe_github_ident(b) {
+            return Err(ModuleError::InvalidManifest(format!(
+                "Invalid GitHub branch identifier: '{b}'"
+            )));
+        }
+    }
 
     let branches_to_try = if let Some(b) = inferred_branch {
         vec![b.to_string()]
@@ -55,7 +186,9 @@ pub(super) fn ingest_github(
         }
     }
 
-    // If HTTP zip download failed, attempt git clone as fallback
+    let target_str = target_dir.to_str().ok_or_else(|| {
+        ModuleError::InvalidManifest("Staging directory path is not valid UTF-8".into())
+    })?;
     let mut git_cmd = std::process::Command::new("git");
     git_cmd
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -66,19 +199,17 @@ pub(super) fn ingest_github(
         clone_args.push("--branch");
         clone_args.push(b);
     }
+    clone_args.push("--");
     clone_args.push(&clone_repo_url);
-    clone_args.push(target_dir.to_str().unwrap_or(""));
+    clone_args.push(target_str);
     git_cmd.args(&clone_args);
-    if let Ok(output) =
-        super::builder::run_command_with_timeout(git_cmd, std::time::Duration::from_secs(60))
-    {
+    if let Ok(output) = super::builder::run_command_with_timeout(git_cmd, Duration::from_secs(60)) {
         if output.status.success() {
             let _ = fs::remove_dir_all(target_dir.join(".git"));
             return Ok(());
         }
     }
 
-    // Fall back to checking local sibling repository checkout if available (e.g. offline/airgap)
     if let Some(local_repo) = super::resolve_local_directory_path(repo)
         .or_else(|| super::resolve_local_directory_path(&format!("../{repo}")))
     {
@@ -104,6 +235,13 @@ pub(super) fn ingest_zip_url(url: &str, target_dir: &Path) -> Result<(), ModuleE
 }
 
 pub(super) fn ingest_zip_file(path: &Path, target_dir: &Path) -> Result<(), ModuleError> {
+    let meta = fs::metadata(path)
+        .map_err(|e| ModuleError::InvalidManifest(format!("Failed to stat zip file: {e}")))?;
+    if meta.len() > MAX_ARCHIVE_BYTES {
+        return Err(ModuleError::InvalidManifest(
+            "Local zip archive exceeds maximum permitted size (64MB)".into(),
+        ));
+    }
     let bytes = fs::read(path)
         .map_err(|e| ModuleError::InvalidManifest(format!("Failed to read zip file: {e}")))?;
     extract_zip(&bytes, target_dir).map_err(|e| ModuleError::InvalidManifest(e.to_string()))?;
@@ -111,21 +249,29 @@ pub(super) fn ingest_zip_file(path: &Path, target_dir: &Path) -> Result<(), Modu
 }
 
 fn fetch_url_bytes(url: &str) -> Result<Vec<u8>, String> {
-    let agent = ureq::Agent::config_builder()
-        .timeout_global(Some(std::time::Duration::from_secs(15)))
-        .build()
-        .new_agent();
+    let validated_url = validate_https_zip_url(url)?;
+    let config = ureq::Agent::config_builder()
+        .max_redirects(0)
+        .timeout_global(Some(Duration::from_secs(15)))
+        .timeout_connect(Some(Duration::from_secs(5)))
+        .build();
+    let agent = ureq::Agent::with_parts(
+        config,
+        DefaultConnector::default(),
+        SsrfGuardResolver::default(),
+    );
 
     let resp = agent
-        .get(url)
+        .get(&validated_url)
         .header("User-Agent", "toolcase-gateway/0.1.0")
         .call()
         .map_err(|e| format!("HTTP request error: {e}"))?;
 
     let mut bytes = Vec::new();
     let reader = resp.into_body().into_reader();
-    let mut limited = std::io::Read::take(reader, MAX_ARCHIVE_BYTES + 1);
-    std::io::Read::read_to_end(&mut limited, &mut bytes)
+    let mut limited = reader.take(MAX_ARCHIVE_BYTES + 1);
+    limited
+        .read_to_end(&mut bytes)
         .map_err(|e| format!("Failed to read response body: {e}"))?;
 
     if bytes.len() as u64 > MAX_ARCHIVE_BYTES {
@@ -176,6 +322,12 @@ pub fn copy_dir_all(src: &Path, dst: &Path) -> std::io::Result<()> {
         let entry = entry?;
         let ty = entry.file_type()?;
         let from = entry.path();
+        if ty.is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("Refusing to copy symlink: {}", from.display()),
+            ));
+        }
         let to = dst.join(entry.file_name());
         if ty.is_dir() {
             copy_dir_all(&from, &to)?;
@@ -330,7 +482,6 @@ fn hoist_github_subpath_if_needed(source: &InstallSource, staging_dir: &Path) {
     }
 }
 
-/// Ingests source files from any supported source into a staging directory and unwraps top-level folders.
 pub(super) fn ingest_source_into_staging(
     source: &InstallSource,
     branch: Option<&str>,
@@ -347,7 +498,6 @@ pub(super) fn ingest_source_into_staging(
     Ok(())
 }
 
-/// Extracts a human-readable source URL or path from an InstallSource descriptor.
 pub(super) fn extract_source_url(source: &InstallSource) -> Option<String> {
     match source {
         InstallSource::GitHubUrl(u) | InstallSource::ZipUrl(u) => Some(u.clone()),
@@ -389,5 +539,93 @@ mod tests {
         assert!(temp_dir.join("main.py").is_file());
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_validate_https_zip_url_rejects_unsafe_urls() {
+        assert!(validate_https_zip_url("http://example.com/a.zip").is_err());
+        assert!(validate_https_zip_url("file:///etc/passwd").is_err());
+        assert!(validate_https_zip_url("https://user:pass@example.com/a.zip").is_err());
+        assert!(validate_https_zip_url("https://example.com\\@evil.com/a.zip").is_err());
+        assert!(validate_https_zip_url("https://example.com/a.zip\r\nX-Inject: 1").is_err());
+        assert!(validate_https_zip_url("https:///a.zip").is_err());
+        assert!(validate_https_zip_url("").is_err());
+        assert!(validate_https_zip_url("https://example.com/archive.zip").is_ok());
+    }
+
+    #[test]
+    fn test_is_forbidden_ip_blocks_non_public_ranges() {
+        let blocked = [
+            "127.0.0.1",
+            "0.0.0.0",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "224.0.0.1",
+            "192.0.2.1",
+            "::1",
+            "::",
+            "fe80::1",
+            "fc00::1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "64:ff9b::127.0.0.1",
+            "2002:7f00:0001::",
+        ];
+        for ip_str in blocked {
+            let ip: IpAddr = ip_str.parse().unwrap();
+            assert!(is_forbidden_ip(ip), "expected {ip_str} to be forbidden");
+        }
+        assert!(!is_forbidden_ip("140.82.121.4".parse().unwrap()));
+        assert!(!is_forbidden_ip("2606:4700:4700::1111".parse().unwrap()));
+    }
+
+    #[test]
+    fn test_is_safe_github_ident_and_ingest_github_guards() {
+        assert!(is_safe_github_ident("giauphan"));
+        assert!(is_safe_github_ident("toolcase-gateway"));
+        assert!(is_safe_github_ident("release_v1.2.3"));
+        assert!(!is_safe_github_ident(""));
+        assert!(!is_safe_github_ident("--upload-pack=evil"));
+        assert!(!is_safe_github_ident("-bad"));
+        assert!(!is_safe_github_ident(".."));
+        assert!(!is_safe_github_ident("a..b"));
+        assert!(!is_safe_github_ident("bad/repo"));
+
+        let dst = std::env::temp_dir().join(format!("test_gh_guard_{}", uuid::Uuid::new_v4()));
+        assert!(ingest_github("https://github.com/-bad/repo", None, &dst).is_err());
+        assert!(ingest_github("https://github.com/org/repo", Some("--evil"), &dst).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_copy_dir_all_rejects_symlink() {
+        let base = std::env::temp_dir().join(format!("test_sym_{}", uuid::Uuid::new_v4()));
+        let src = base.join("src");
+        let dst = base.join("dst");
+        fs::create_dir_all(&src).unwrap();
+        let secret = base.join("secret.txt");
+        fs::write(&secret, "top-secret").unwrap();
+        std::os::unix::fs::symlink(&secret, src.join("leak.txt")).unwrap();
+
+        let err = copy_dir_all(&src, &dst).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_ingest_zip_file_rejects_oversized_archive() {
+        let tmp = std::env::temp_dir().join(format!("test_big_zip_{}.zip", uuid::Uuid::new_v4()));
+        let dst = std::env::temp_dir().join(format!("test_big_zip_dst_{}", uuid::Uuid::new_v4()));
+        let f = fs::File::create(&tmp).unwrap();
+        f.set_len(MAX_ARCHIVE_BYTES + 1).unwrap();
+        drop(f);
+
+        let err = ingest_zip_file(&tmp, &dst).unwrap_err();
+        assert!(err.to_string().contains("exceeds maximum permitted size"));
+        let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_dir_all(&dst);
     }
 }

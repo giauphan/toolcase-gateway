@@ -26,6 +26,31 @@ pub(crate) const PLAINTEXT_CLEANUP_MARKER: &str = "storage_plaintext_cleanup_pen
 /// Number of read-only WAL connections opened for file-backed SQLite databases.
 const WAL_READER_POOL_SIZE: usize = 4;
 
+#[cfg(unix)]
+fn enforce_sqlite_file_permissions(db_path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let path_str = db_path.to_string_lossy();
+    if path_str.is_empty() || path_str == ":memory:" {
+        return;
+    }
+    if let Some(parent) = db_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    }
+    for suffix in ["", "-wal", "-shm"] {
+        let candidate = if suffix.is_empty() {
+            db_path.to_path_buf()
+        } else {
+            PathBuf::from(format!("{}{suffix}", db_path.display()))
+        };
+        if candidate.exists() {
+            let _ = fs::set_permissions(&candidate, fs::Permissions::from_mode(0o600));
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn enforce_sqlite_file_permissions(_db_path: &Path) {}
+
 /// Embedded SQLite storage implementation.
 pub struct SqliteStorage {
     pub(crate) conn: Mutex<Connection>,
@@ -81,6 +106,7 @@ impl SqliteStorage {
              PRAGMA cache_size = -16000;
              PRAGMA temp_store = MEMORY;",
         )?;
+        enforce_sqlite_file_permissions(&db_path);
 
         let mut storage = Self {
             conn: Mutex::new(conn),
@@ -94,6 +120,7 @@ impl SqliteStorage {
         storage.migrate_legacy_json_files(state_dir)?;
         storage.encrypt_plaintext_credentials()?;
         storage.init_wal_readers();
+        enforce_sqlite_file_permissions(&storage.db_path);
 
         Ok(storage)
     }
@@ -244,6 +271,7 @@ impl SqliteStorage {
                 "DELETE FROM settings WHERE key = ?1",
                 params![PLAINTEXT_CLEANUP_MARKER],
             )?;
+            enforce_sqlite_file_permissions(&self.db_path);
         }
         Ok(migrated)
     }
@@ -629,5 +657,40 @@ impl StorageRepository for SqliteStorage {
         } else {
             Some(self.db_path.clone())
         }
+    }
+}
+
+#[cfg(test)]
+mod perm_tests {
+    #[cfg(unix)]
+    #[test]
+    fn sqlite_open_enforces_0600_on_db_and_wal_sidecars() {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("gw_sqlite_perm_{}", uuid::Uuid::new_v4()));
+        let db_file = dir.join("gateway.db");
+        let storage = SqliteStorage::open_with_key(
+            DatabaseEngine::Sqlite(db_file.clone()),
+            &dir,
+            "test-master-key".to_string(),
+        )
+        .expect("open sqlite storage");
+        storage.set_setting("k", "v").expect("write setting");
+        enforce_sqlite_file_permissions(&db_file);
+
+        let mode = fs::metadata(&db_file)
+            .expect("db meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+        let wal = PathBuf::from(format!("{}-wal", db_file.display()));
+        if wal.exists() {
+            let wal_mode = fs::metadata(&wal).expect("wal meta").permissions().mode() & 0o777;
+            assert_eq!(wal_mode, 0o600);
+        }
+        drop(storage);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
