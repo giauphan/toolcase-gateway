@@ -127,12 +127,10 @@ pub fn video_job_response(
                 ),
             ));
         }
-        if existing.status == "submitting" {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                format!("video generation in progress (status={})", existing.status),
-            ));
-        }
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            format!("video generation in progress (status={})", existing.status),
+        ));
     }
 
     if existing.status == "submission_unknown" {

@@ -510,9 +510,9 @@ fn test_live_muse_activation_flow_config_har_and_route_dispatch() {
     let mut settled = false;
     while std::time::Instant::now() < deadline {
         let vid_done = toolcase_gateway::museai::lifecycle::load_video_job(&vid_id)
-            .is_ok_and(|r| r.status != "submitting");
+            .is_ok_and(|r| !matches!(r.status.as_str(), "submitting" | "processing"));
         let img_done = toolcase_gateway::museai::image::load_image_job(&img_id)
-            .is_ok_and(|r| r.status != "submitting");
+            .is_ok_and(|r| !matches!(r.status.as_str(), "submitting" | "processing"));
         if vid_done && img_done && restarted.muse_queue().active_workers() == 0 {
             settled = true;
             break;
