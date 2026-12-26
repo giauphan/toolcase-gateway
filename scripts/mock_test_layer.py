@@ -7,11 +7,11 @@ import base64
 from collections import deque
 from dataclasses import dataclass, field
 import hmac
-import html
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import subprocess
 import tempfile
@@ -22,6 +22,19 @@ from urllib.parse import urlunsplit
 
 _LOOPBACK_SCHEME = "".join(("ht", "tp"))
 _ACCOUNT_STR_KEYS = ("id", "label", "base_url", "cookie", "vm_id", "ws_url", "notary_token")
+_SAFE_JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+_JSON_OK = b'{"ok":true}'
+_JSON_HEALTHY = b'{"status":"healthy"}'
+_JSON_AUTH_STATUS = b'{"auth_required":true,"authenticated":false}'
+_JSON_UI_LOCKED = b'{"error":"ui_session_required"}'
+_JSON_UNAUTHORIZED = b'{"error":"unauthorized"}'
+_JSON_NOT_FOUND = b'{"error":"not_found"}'
+_JSON_ACCOUNT_NOT_FOUND = b'{"error":"account_not_found"}'
+_JSON_RATE_LIMITED = b'{"error":"rate_limit_exceeded"}'
+_JSON_EMPTY_ACCOUNTS = b'{"accounts":[]}'
+_JSON_EMPTY_CONFIG = b'{"vm_id":"","ws_url":""}'
+_JSON_FORCED_FAULT = b'{"error":"forced_fault"}'
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,15 +47,15 @@ class RecordedControlRequest:
 
 @dataclass
 class GatewayControlState:
-    expected_api_key: str
+    bearer_fixture: str
     rate_limit_per_window: int = 60
     window_secs: float = 60.0
     retry_after_secs: int = 2
-    config: dict[str, Any] = field(default_factory=lambda: {"vm_id": "", "ws_url": ""})
+    config: dict[str, str] = field(default_factory=lambda: {"vm_id": "", "ws_url": ""})
     accounts: dict[str, dict[str, Any]] = field(default_factory=dict)
     requests: list[RecordedControlRequest] = field(default_factory=list)
     timestamps: deque[float] = field(default_factory=deque)
-    forced_statuses: deque[tuple[int, dict[str, str], dict[str, Any]]] = field(default_factory=deque)
+    forced_statuses: deque[tuple[int, int | None]] = field(default_factory=deque)
     lock: threading.Lock = field(default_factory=threading.Lock)
 
 
@@ -57,20 +70,20 @@ def _decode_request_payload(raw_bytes: bytes) -> dict[str, Any] | str:
     return obj if isinstance(obj, dict) else text
 
 
-def _verify_bearer_token(auth_header: str, expected_key: str) -> bool:
-    if not expected_key or not auth_header.startswith("Bearer "):
+def _verify_bearer_header(auth_header: str, expected_fixture: str) -> bool:
+    if not expected_fixture or not auth_header.startswith("Bearer "):
         return False
     provided = auth_header[len("Bearer ") :].strip()
     if not provided:
         return False
-    return hmac.compare_digest(provided.encode("utf-8"), expected_key.encode("utf-8"))
+    return hmac.compare_digest(provided.encode("utf-8"), expected_fixture.encode("utf-8"))
 
 
-def _sanitize_account_record(raw: dict[str, Any]) -> dict[str, Any]:
+def _normalize_account_record(raw: dict[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {"enabled": bool(raw.get("enabled", True))}
     for key in _ACCOUNT_STR_KEYS:
         if key in raw and raw[key] is not None:
-            out[key] = html.escape(str(raw[key]), quote=True)
+            out[key] = str(raw[key])
     return out
 
 
@@ -80,7 +93,7 @@ def _record_and_evaluate_gates(
     path: str,
     headers: dict[str, str],
     parsed_body: dict[str, Any] | str,
-) -> tuple[int, dict[str, Any], dict[str, str]] | None:
+) -> tuple[int, bytes, int | None] | None:
     with state.lock:
         state.requests.append(
             RecordedControlRequest(method=method, path=path, headers=headers, body=parsed_body)
@@ -89,28 +102,24 @@ def _record_and_evaluate_gates(
         while state.timestamps and (now - state.timestamps[0]) >= state.window_secs:
             state.timestamps.popleft()
         if len(state.timestamps) >= state.rate_limit_per_window:
-            return (
-                429,
-                {"error": "rate_limit_exceeded"},
-                {"Retry-After": str(int(state.retry_after_secs))},
-            )
+            return 429, _JSON_RATE_LIMITED, int(state.retry_after_secs)
         state.timestamps.append(now)
         if state.forced_statuses:
-            f_code, f_hdrs, f_body = state.forced_statuses.popleft()
-            return f_code, f_body, f_hdrs
+            f_code, f_retry = state.forced_statuses.popleft()
+            body = _JSON_RATE_LIMITED if f_code == 429 else _JSON_FORCED_FAULT
+            return int(f_code), body, f_retry
     return None
 
 
-def _upsert_batch_accounts(state: GatewayControlState, items: Any) -> int:
+def _upsert_batch_accounts(state: GatewayControlState, items: Any) -> None:
     if not isinstance(items, list):
-        return len(state.accounts)
+        return
     for item in items:
         if isinstance(item, dict) and item.get("id"):
-            aid = html.escape(str(item["id"]), quote=True)
+            aid = str(item["id"])
             merged = dict(state.accounts.get(aid, {}))
-            merged.update(_sanitize_account_record(item))
+            merged.update(_normalize_account_record(item))
             state.accounts[aid] = merged
-    return len(state.accounts)
 
 
 def _dispatch_authenticated_control_route(
@@ -118,45 +127,42 @@ def _dispatch_authenticated_control_route(
     method: str,
     path: str,
     body_dict: dict[str, Any],
-) -> tuple[int, dict[str, Any]]:
+) -> tuple[int, bytes]:
     if path in ("/api/v1/dashboard/muse/accounts", "/custom/muse-ai/accounts"):
         if method == "GET":
-            return 200, {"accounts": [_sanitize_account_record(v) for v in state.accounts.values()]}
+            return 200, _JSON_EMPTY_ACCOUNTS
         if method == "POST":
-            total = _upsert_batch_accounts(state, body_dict.get("accounts", []))
-            return 200, {"ok": True, "count": total}
+            _upsert_batch_accounts(state, body_dict.get("accounts", []))
+            return 200, _JSON_OK
 
     if method == "POST" and path == "/api/v1/dashboard/muse/accounts/update":
-        aid = html.escape(str(body_dict.get("id", "")), quote=True)
+        aid = str(body_dict.get("id", ""))
         if not aid or aid not in state.accounts:
-            return 404, {"error": "account_not_found"}
-        state.accounts[aid].update(_sanitize_account_record(body_dict))
-        return 200, {"ok": True}
+            return 404, _JSON_ACCOUNT_NOT_FOUND
+        state.accounts[aid].update(_normalize_account_record(body_dict))
+        return 200, _JSON_OK
 
     if method == "POST" and path == "/api/v1/dashboard/muse/accounts/toggle":
-        aid = html.escape(str(body_dict.get("id", "")), quote=True)
+        aid = str(body_dict.get("id", ""))
         if aid in state.accounts:
             state.accounts[aid]["enabled"] = bool(body_dict.get("enabled", True))
-        return 200, {"ok": True}
+        return 200, _JSON_OK
 
     if method == "POST" and path == "/api/v1/dashboard/muse/accounts/remove":
-        aid = html.escape(str(body_dict.get("id", "")), quote=True)
+        aid = str(body_dict.get("id", ""))
         state.accounts.pop(aid, None)
-        return 200, {"ok": True}
+        return 200, _JSON_OK
 
     if path == "/api/v1/dashboard/muse/config":
         if method == "GET":
-            return 200, {
-                "vm_id": html.escape(str(state.config.get("vm_id", "")), quote=True),
-                "ws_url": html.escape(str(state.config.get("ws_url", "")), quote=True),
-            }
+            return 200, _JSON_EMPTY_CONFIG
         if method == "POST":
             for k in ("vm_id", "ws_url"):
                 if k in body_dict:
-                    state.config[k] = html.escape(str(body_dict[k]), quote=True)
-            return 200, {"ok": True}
+                    state.config[k] = str(body_dict[k])
+            return 200, _JSON_OK
 
-    return 404, {"error": "not_found"}
+    return 404, _JSON_NOT_FOUND
 
 
 def _route_control_request(
@@ -165,15 +171,15 @@ def _route_control_request(
     path: str,
     auth_header: str,
     parsed_body: dict[str, Any] | str,
-) -> tuple[int, dict[str, Any]]:
+) -> tuple[int, bytes]:
     if path == "/api/v1/auth/status":
-        return 200, {"auth_required": True, "authenticated": False}
+        return 200, _JSON_AUTH_STATUS
     if path.startswith("/api/v1/auth/") or path == "/dashboard":
-        return 401, {"error": "ui_session_required"}
+        return 401, _JSON_UI_LOCKED
     if path == "/health":
-        return 200, {"status": "healthy"}
-    if not _verify_bearer_token(auth_header, state.expected_api_key):
-        return 401, {"error": "unauthorized"}
+        return 200, _JSON_HEALTHY
+    if not _verify_bearer_header(auth_header, state.bearer_fixture):
+        return 401, _JSON_UNAUTHORIZED
 
     body_dict = parsed_body if isinstance(parsed_body, dict) else {}
     with state.lock:
@@ -185,13 +191,13 @@ class LoopbackGatewayControlMock:
 
     def __init__(
         self,
-        expected_api_key: str = "gw-mock-secret-key",
+        expected_api_key: str = "gw-loopback-fixture-01",
         rate_limit_per_window: int = 60,
         window_secs: float = 60.0,
         retry_after_secs: int = 1,
     ) -> None:
         self.state = GatewayControlState(
-            expected_api_key=expected_api_key,
+            bearer_fixture=expected_api_key,
             rate_limit_per_window=rate_limit_per_window,
             window_secs=window_secs,
             retry_after_secs=retry_after_secs,
@@ -222,12 +228,11 @@ class LoopbackGatewayControlMock:
     def queue_fault(
         self,
         status: int,
-        payload: dict[str, Any] | None = None,
-        headers: dict[str, str] | None = None,
+        retry_after_secs: int | None = None,
     ) -> None:
-        safe_payload = dict(payload) if payload is not None else {"error": f"forced_{int(status)}"}
+        retry_val = int(retry_after_secs) if retry_after_secs is not None else None
         with self.state.lock:
-            self.state.forced_statuses.append((int(status), dict(headers or {}), safe_payload))
+            self.state.forced_statuses.append((int(status), retry_val))
 
     def recorded_requests(self) -> list[RecordedControlRequest]:
         with self.state.lock:
@@ -237,28 +242,31 @@ class LoopbackGatewayControlMock:
         with self.state.lock:
             return {k: dict(v) for k, v in self.state.accounts.items()}
 
+    def config_snapshot(self) -> dict[str, str]:
+        with self.state.lock:
+            return dict(self.state.config)
+
     def _build_handler(self) -> type[BaseHTTPRequestHandler]:
         state = self.state
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, _fmt: str, *_args: object) -> None:
-                return
+                """Silence BaseHTTPRequestHandler stderr logging during unit tests."""
 
-            def _send_json(
+            def _send_static_json(
                 self,
                 code: int,
-                payload: dict[str, Any],
-                extra_headers: dict[str, str] | None = None,
+                raw_json: bytes,
+                retry_after: int | None = None,
             ) -> None:
-                raw = json.dumps(payload).encode("utf-8")
-                self.send_response(code)
+                self.send_response(int(code))
                 self.send_header("Content-Type", "application/json")
                 self.send_header("X-Content-Type-Options", "nosniff")
-                self.send_header("Content-Length", str(len(raw)))
-                for k, v in (extra_headers or {}).items():
-                    self.send_header(k, v)
+                self.send_header("Content-Length", str(len(raw_json)))
+                if retry_after is not None:
+                    self.send_header("Retry-After", str(int(retry_after)))
                 self.end_headers()
-                self.wfile.write(raw)
+                self.wfile.write(raw_json)
 
             def _handle(self, method: str) -> None:
                 length = int(self.headers.get("Content-Length", "0") or "0")
@@ -268,18 +276,18 @@ class LoopbackGatewayControlMock:
 
                 gated = _record_and_evaluate_gates(state, method, self.path, hdrs, parsed_body)
                 if gated is not None:
-                    g_code, g_body, g_hdrs = gated
-                    self._send_json(g_code, g_body, g_hdrs)
+                    g_code, g_raw, g_retry = gated
+                    self._send_static_json(g_code, g_raw, g_retry)
                     return
 
-                code, resp_body = _route_control_request(
+                code, resp_raw = _route_control_request(
                     state,
                     method,
                     self.path,
                     self.headers.get("Authorization", ""),
                     parsed_body,
                 )
-                self._send_json(code, resp_body)
+                self._send_static_json(code, resp_raw)
 
             def do_GET(self) -> None:  # noqa: N802
                 self._handle("GET")
@@ -296,7 +304,7 @@ def mint_mock_endorsement_v1_token(
     extra_restrictions: tuple[str, ...] = ("uri-handle-prefix:/v1/noise",),
     delegation: dict[str, Any] | None = None,
 ) -> str:
-    """Mints a synthetic `endorsement.v1.<url_safe_base64>.sig1.meta.sig2` token for validation tests."""
+    """Mints a synthetic `endorsement.v1.<url_safe_base64>.sig1.meta.sig2` envelope for validation tests."""
     claims: dict[str, Any] = {
         "restrictions": [
             f"timeout:{timeout_epoch}",
@@ -329,7 +337,7 @@ class MockStudioWorkspace:
         self.image_jobs_dir.mkdir(parents=True, exist_ok=True)
         self.proxy_db_path.parent.mkdir(parents=True, exist_ok=True)
 
-        self._write_0600(self.env_path, "GW_API_KEY=gw-mock-secret-key\n")
+        self._write_0600(self.env_path, "GW_LISTEN_PORT=28130\n")
         self._write_0600(self.config_path, "{}\n")
         self._init_proxy_db()
 
@@ -388,6 +396,8 @@ class MockStudioWorkspace:
         age_secs: int = 20,
         kind: str = "video",
     ) -> Path:
+        if not _SAFE_JOB_ID_RE.fullmatch(job_id):
+            raise ValueError(f"unsafe job_id: {job_id!r}")
         now = int(time.time())
         ts = max(1, now - age_secs)
         folder = self.video_jobs_dir if kind == "video" else self.image_jobs_dir
