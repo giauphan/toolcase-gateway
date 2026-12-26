@@ -28,17 +28,15 @@ use toolcase_gateway::museai::video::multi_scene::{
 
 fn build_isolated_gateway_store(
     ui_auth_enabled: bool,
-    global_key: &str,
-    module_keys: Vec<(&str, &str)>,
+    bearer_fixture: &str,
+    scoped_entries: Vec<(&str, &str)>,
 ) -> (std::path::PathBuf, ConfigStore) {
     let dir = std::env::temp_dir().join(format!("gw_mock_layer_store_{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).expect("create temp store dir");
     let env_file = dir.join(".env");
-    let cfg_file = dir.join("gateway.json");
-    std::fs::write(&env_file, format!("GW_API_KEY={global_key}\n")).expect("write .env");
-    std::fs::write(&cfg_file, "{}\n").expect("write gateway.json");
+    let cfg_file = dir.join("gateway_config.json");
 
-    let pw_hash = derive_env_password_hash("", "mock-layer-admin-pass").expect("pw hash");
+    let pw_hash = derive_env_password_hash("", "ui-admin-pass-123").expect("pw hash");
     let cfg = Config {
         ui_auth_enabled,
         ui_auth_username: "admin".to_string(),
@@ -46,8 +44,8 @@ fn build_isolated_gateway_store(
         ..Config::default()
     };
     let guard = Arc::new(
-        ApiKeyGuard::from_keys(vec![global_key.to_string()]).with_module_keys(
-            module_keys
+        ApiKeyGuard::from_keys(vec![bearer_fixture.to_string()]).with_module_keys(
+            scoped_entries
                 .into_iter()
                 .map(|(m, k)| (m.to_string(), k.to_string()))
                 .collect(),
@@ -216,13 +214,13 @@ fn mock_layer_cvm_noise_propagates_service_reset_errors_cleanly() {
 
 #[test]
 fn mock_layer_http_upstream_blocks_ssrf_redirect_and_truncation_overflow() {
-    let secret_internal = LoopbackHttpMockServer::start(vec![MockHttpReply::raw_bytes(
+    let isolated_target = LoopbackHttpMockServer::start(vec![MockHttpReply::raw_bytes(
         200,
         "OK",
         "video/mp4",
         synthetic_mp4_ftyp_bytes(512),
     )]);
-    let secret_url = secret_internal.url("/internal-secret.mp4");
+    let target_url = isolated_target.url("/internal-probe.mp4");
 
     let valid_mp4 = synthetic_mp4_ftyp_bytes(1024);
     let oversized_mp4 = synthetic_mp4_ftyp_bytes(2049);
@@ -232,7 +230,7 @@ fn mock_layer_http_upstream_blocks_ssrf_redirect_and_truncation_overflow() {
         MockHttpReply::raw_bytes(200, "OK", "video/mp4", valid_mp4.clone()),
         MockHttpReply::raw_bytes(200, "OK", "video/mp4", oversized_mp4),
         MockHttpReply::raw_bytes(200, "OK", "video/mp4", spoofed_html),
-        MockHttpReply::redirect_302(&secret_url),
+        MockHttpReply::redirect_302(&target_url),
     ]);
 
     let got_ok = download_remote_clip_bytes_capped(&cdn.url("/clip-ok.mp4"), None, 64, 2048)
@@ -253,7 +251,7 @@ fn mock_layer_http_upstream_blocks_ssrf_redirect_and_truncation_overflow() {
     let got_redir = download_remote_clip_bytes_capped(&cdn.url("/clip-redir.mp4"), None, 64, 2048);
     assert!(got_redir.is_none());
     assert!(
-        secret_internal.recorded_requests().is_empty(),
+        isolated_target.recorded_requests().is_empty(),
         "SSRF redirect target must receive 0 requests"
     );
     assert_eq!(cdn.recorded_requests().len(), 4);
@@ -326,10 +324,10 @@ fn mock_layer_http_upstream_records_502_cold_wake_and_429_retry_after_headers() 
 fn mock_layer_stdio_module_enforces_header_sanitization_mcp_scope_and_sendfile_guards() {
     let (store_dir, store) = build_isolated_gateway_store(
         true,
-        "gw-master-bearer-key",
+        "gw-loopback-fixture-a",
         vec![
-            ("alpha-mod", "tok-alpha-only"),
-            ("beta-mod", "tok-beta-only"),
+            ("alpha-mod", "scoped-alpha-only"),
+            ("beta-mod", "scoped-beta-only"),
         ],
     );
 
@@ -346,7 +344,7 @@ fn mock_layer_stdio_module_enforces_header_sanitization_mcp_scope_and_sendfile_g
         "GET",
         "/custom/alpha-mod/echo-headers",
         &[
-            ("Authorization", "Bearer gw-master-bearer-key"),
+            ("Authorization", "Bearer gw-loopback-fixture-a"),
             ("X-Gateway-Sendfile", "/etc/passwd"),
             ("X-Gateway-Sendfile-Range", "0-99"),
         ],
@@ -363,7 +361,7 @@ fn mock_layer_stdio_module_enforces_header_sanitization_mcp_scope_and_sendfile_g
     let mcp_ok = gw.request(
         "POST",
         "/custom/alpha-mod/mcp",
-        &[("Authorization", "Bearer tok-alpha-only")],
+        &[("Authorization", "Bearer scoped-alpha-only")],
         Some(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})),
     );
     assert_eq!(mcp_ok.status, 200);
@@ -375,19 +373,19 @@ fn mock_layer_stdio_module_enforces_header_sanitization_mcp_scope_and_sendfile_g
     let mcp_cross = gw.request(
         "POST",
         "/custom/beta-mod/mcp",
-        &[("Authorization", "Bearer tok-alpha-only")],
+        &[("Authorization", "Bearer scoped-alpha-only")],
         Some(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})),
     );
     assert!(
         matches!(mcp_cross.status, 401 | 403),
-        "cross-module MCP token must be rejected, got {}",
+        "cross-module MCP bearer must be rejected, got {}",
         mcp_cross.status
     );
 
     let dash_cross = gw.request(
         "GET",
         "/api/v1/dashboard/muse/accounts",
-        &[("Authorization", "Bearer tok-alpha-only")],
+        &[("Authorization", "Bearer scoped-alpha-only")],
         None,
     );
     assert_eq!(dash_cross.status, 401);
@@ -395,7 +393,7 @@ fn mock_layer_stdio_module_enforces_header_sanitization_mcp_scope_and_sendfile_g
     let media_full = gw.request(
         "GET",
         "/custom/alpha-mod/media/valid",
-        &[("Authorization", "Bearer gw-master-bearer-key")],
+        &[("Authorization", "Bearer gw-loopback-fixture-a")],
         None,
     );
     assert_eq!(media_full.status, 200);
@@ -404,7 +402,7 @@ fn mock_layer_stdio_module_enforces_header_sanitization_mcp_scope_and_sendfile_g
     let media_range = gw.request(
         "GET",
         "/custom/alpha-mod/media/range",
-        &[("Authorization", "Bearer gw-master-bearer-key")],
+        &[("Authorization", "Bearer gw-loopback-fixture-a")],
         None,
     );
     assert_eq!(media_range.status, 206);
@@ -417,7 +415,7 @@ fn mock_layer_stdio_module_enforces_header_sanitization_mcp_scope_and_sendfile_g
         let blocked = gw.request(
             "GET",
             forbidden_route,
-            &[("Authorization", "Bearer gw-master-bearer-key")],
+            &[("Authorization", "Bearer gw-loopback-fixture-a")],
             None,
         );
         assert!(
@@ -426,8 +424,8 @@ fn mock_layer_stdio_module_enforces_header_sanitization_mcp_scope_and_sendfile_g
             blocked.status
         );
         assert!(
-            !blocked.text().contains("SECRET_DATA"),
-            "{forbidden_route} must never leak secret bytes"
+            !blocked.text().contains("OUTSIDE_PROBE"),
+            "{forbidden_route} must never leak outside probe bytes"
         );
     }
 
@@ -436,7 +434,8 @@ fn mock_layer_stdio_module_enforces_header_sanitization_mcp_scope_and_sendfile_g
 
 #[test]
 fn mock_layer_crashed_stdio_module_surfaces_502_and_bearer_admin_lock_holds() {
-    let (store_dir, store) = build_isolated_gateway_store(true, "gw-cron-sync-key", Vec::new());
+    let (store_dir, store) =
+        build_isolated_gateway_store(true, "gw-loopback-fixture-b", Vec::new());
     let crashed = MockStdioModuleFixture::create(
         "crash-mod",
         MockStdioModuleMode::CrashWithStderr("simulated fatal worker panic".to_string()),
@@ -448,7 +447,7 @@ fn mock_layer_crashed_stdio_module_surfaces_502_and_bearer_admin_lock_holds() {
     let crash_resp = gw.request(
         "GET",
         "/custom/crash-mod/health",
-        &[("Authorization", "Bearer gw-cron-sync-key")],
+        &[("Authorization", "Bearer gw-loopback-fixture-b")],
         None,
     );
     assert_eq!(crash_resp.status, 502);
@@ -457,7 +456,7 @@ fn mock_layer_crashed_stdio_module_surfaces_502_and_bearer_admin_lock_holds() {
     let muse_accs = gw.request(
         "GET",
         "/api/v1/dashboard/muse/accounts",
-        &[("Authorization", "Bearer gw-cron-sync-key")],
+        &[("Authorization", "Bearer gw-loopback-fixture-b")],
         None,
     );
     assert_eq!(muse_accs.status, 200);
@@ -465,7 +464,7 @@ fn mock_layer_crashed_stdio_module_surfaces_502_and_bearer_admin_lock_holds() {
     let auth_set = gw.request(
         "POST",
         "/api/v1/auth/settings",
-        &[("Authorization", "Bearer gw-cron-sync-key")],
+        &[("Authorization", "Bearer gw-loopback-fixture-b")],
         Some(&json!({"auth_enabled": false})),
     );
     assert_eq!(auth_set.status, 401);

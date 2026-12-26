@@ -9,6 +9,9 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+const MAX_MOCK_HEADER_BYTES: usize = 65_536;
+const MAX_MOCK_BODY_BYTES: usize = 1024 * 1024;
+
 #[derive(Debug, Clone)]
 pub struct MockHttpReply {
     pub status: u16,
@@ -190,7 +193,7 @@ fn parse_inbound_http_request(stream: &mut TcpStream) -> Option<RecordedHttpRequ
         if let Some(pos) = find_header_end(&buf) {
             break pos;
         }
-        if buf.len() > 65536 {
+        if buf.len() > MAX_MOCK_HEADER_BYTES {
             return None;
         }
     };
@@ -209,22 +212,26 @@ fn parse_inbound_http_request(stream: &mut TcpStream) -> Option<RecordedHttpRequ
             let key = k.trim().to_string();
             let val = v.trim().to_string();
             if key.eq_ignore_ascii_case("content-length") {
-                content_len = val.parse::<usize>().unwrap_or(0);
+                content_len = val.parse::<usize>().unwrap_or(0).min(MAX_MOCK_BODY_BYTES);
             }
             headers.push((key, val));
         }
     }
 
     let body_start = header_end + 4;
-    let mut body = buf[body_start..].to_vec();
+    let initial = &buf[body_start..];
+    let capped_initial = &initial[..initial.len().min(content_len)];
+    let mut body = Vec::with_capacity(content_len);
+    body.extend_from_slice(capped_initial);
     while body.len() < content_len {
-        let n = stream.read(&mut chunk).ok()?;
+        let remaining = content_len - body.len();
+        let read_cap = remaining.min(chunk.len());
+        let n = stream.read(&mut chunk[..read_cap]).ok()?;
         if n == 0 {
             break;
         }
         body.extend_from_slice(&chunk[..n]);
     }
-    body.truncate(content_len);
 
     Some(RecordedHttpRequest {
         method,

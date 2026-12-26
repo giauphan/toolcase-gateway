@@ -38,14 +38,14 @@ impl MockStdioModuleFixture {
         let sample_mp4_path = media_dir.join("sample.mp4");
         fs::write(&sample_mp4_path, &sample_mp4_bytes).expect("write sample.mp4");
 
-        let outside_secret_mp4 = root_dir.join("outside_secret.mp4");
-        fs::write(&outside_secret_mp4, b"\x00\x00\x00\x18ftypmp42SECRET_DATA")
-            .expect("write outside secret");
+        let outside_probe_mp4 = root_dir.join("outside_probe.mp4");
+        fs::write(&outside_probe_mp4, b"\x00\x00\x00\x18ftypmp42OUTSIDE_PROBE")
+            .expect("write outside probe");
 
         #[cfg(unix)]
         {
             let symlink_path = media_dir.join("escape_link.mp4");
-            let _ = std::os::unix::fs::symlink(&outside_secret_mp4, &symlink_path);
+            let _ = std::os::unix::fs::symlink(&outside_probe_mp4, &symlink_path);
         }
 
         let entrypoint = mod_dir.join("run_mock.py");
@@ -56,7 +56,7 @@ impl MockStdioModuleFixture {
                 &namespace,
                 &sample_mp4_path,
                 &media_dir.join("escape_link.mp4"),
-                &outside_secret_mp4,
+                &outside_probe_mp4,
             ),
             MockStdioModuleMode::CrashWithStderr(msg) => format!(
                 "#!/usr/bin/env python3\nimport sys\nsys.stderr.write({:?} + '\\n')\nsys.stderr.flush()\nsys.exit(1)\n",
@@ -185,7 +185,7 @@ for raw in sys.stdin:
             rpc_res = {{"content": [{{"type": "text", "text": json.dumps({{"module": MOD_ID, "headers": headers}})}}]}}
         resp = {{"id": req_id, "status": 200, "headers": {{"content-type": "application/json"}}, "body": {{"jsonrpc": "2.0", "id": rpc_id, "result": rpc_res}}}}
     else:
-        resp = {{"id": req_id, "status": 404, "headers": {{"content-type": "application/json"}}, "body": {{"error": "not_found", "path": rel_path}}}}
+        resp = {{"id": req_id, "status": 404, "headers": {{"content-type": "application/json"}}, "body": {{"error": "not_found"}}}}
 
     sys.stdout.write(json.dumps(resp) + "\n")
     sys.stdout.flush()
