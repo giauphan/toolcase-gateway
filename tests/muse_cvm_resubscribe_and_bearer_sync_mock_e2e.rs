@@ -512,7 +512,7 @@ fn loopback_gateway_bearer_api_key_syncs_dashboard_muse_pool_while_locking_pages
     let store_cl = store.clone();
 
     let server = thread::spawn(move || {
-        for _ in 0..9 {
+        for _ in 0..11 {
             let (client, _) = listener.accept().expect("accept");
             let _ = toolcase_gateway::route_request(client, &store_cl);
             *served_cl.lock().expect("lock") += 1;
@@ -608,7 +608,7 @@ fn loopback_gateway_bearer_api_key_syncs_dashboard_muse_pool_while_locking_pages
     );
     assert_eq!(c_tog, 200);
 
-    // 9. Verify live RAM pool reflects updates without any restart!
+    // 9. Verify live RAM pool reflects updates without any restart (isolated by ID against shared `.gw_state/gateway.db`)!
     let (c_list, list_body) = raw_http_call(
         addr,
         "GET",
@@ -618,10 +618,41 @@ fn loopback_gateway_bearer_api_key_syncs_dashboard_muse_pool_while_locking_pages
     );
     assert_eq!(c_list, 200);
     let parsed: Value = serde_json::from_str(&list_body).expect("json body");
-    assert_eq!(parsed["total_accounts"], 1);
-    assert_eq!(parsed["accounts"][0]["id"], "muse-acc-163");
-    assert_eq!(parsed["accounts"][0]["vm_id"], "vm-163-live");
-    assert_eq!(parsed["accounts"][0]["enabled"], false);
+    let acc = parsed["accounts"]
+        .as_array()
+        .expect("accounts array")
+        .iter()
+        .find(|a| a["id"] == "muse-acc-163")
+        .expect("muse-acc-163 present");
+    assert_eq!(acc["vm_id"], "vm-163-live");
+    assert_eq!(acc["enabled"], false);
+
+    // 10. Valid global GW_API_KEY removes account cleanly from RAM & DB -> 200
+    let (c_rem, _) = raw_http_call(
+        addr,
+        "POST",
+        "/api/v1/dashboard/muse/accounts/remove",
+        Some("Bearer gw-live-cron-bearer-secret"),
+        Some(&json!({"id": "muse-acc-163"})),
+    );
+    assert_eq!(c_rem, 200);
+
+    // 11. Confirm `"muse-acc-163"` is absent after removal
+    let (c_list2, list_body2) = raw_http_call(
+        addr,
+        "GET",
+        "/api/v1/dashboard/muse/accounts",
+        Some("Bearer gw-live-cron-bearer-secret"),
+        None,
+    );
+    assert_eq!(c_list2, 200);
+    let parsed2: Value = serde_json::from_str(&list_body2).expect("json body 2");
+    let still_present = parsed2["accounts"]
+        .as_array()
+        .expect("accounts array 2")
+        .iter()
+        .any(|a| a["id"] == "muse-acc-163");
+    assert!(!still_present, "muse-acc-163 must be removed");
 
     server.join().expect("join gateway mock");
     let _ = std::fs::remove_dir_all(dir);
