@@ -67,8 +67,10 @@ impl MockStdioModuleFixture {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&entrypoint, fs::Permissions::from_mode(0o755))
-                .expect("chmod +x entrypoint");
+            fs::set_permissions(&root_dir, fs::Permissions::from_mode(0o700))
+                .expect("chmod 0700 root_dir");
+            fs::set_permissions(&entrypoint, fs::Permissions::from_mode(0o700))
+                .expect("chmod 0700 entrypoint");
         }
 
         let manifest = PersonalManifest {
