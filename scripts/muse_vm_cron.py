@@ -3,7 +3,7 @@
 evicts SOLD/ordered shop.db accounts & blank 0B accounts, replenishes only
 funded old 1B/2B accounts locked under 9999-12-29T23:59:59, flags permanently
 dead saved cookies in muse_state.db, and syncs active/inactive states with
-Toolcase Gateway.
+Toolcase Gateway without interrupting active in-flight video/image renders.
 """
 
 from __future__ import annotations
@@ -30,6 +30,7 @@ if str(_SCRIPT_DIR) not in sys.path:
 from muse_gateway_sync import (  # noqa: E402
     GatewayApiClient,
     clear_stale_gateway_db_muse_accounts as _clear_stale_gateway_db_muse_accounts,
+    count_inflight_media_jobs as _count_inflight_media_jobs,
     maybe_notify_low_studio_pool,
     sync_gateway_config_disk as _sync_gateway_config_disk,
     sync_gateway_pool as _sync_gateway_pool,
@@ -362,14 +363,30 @@ def _select_active_primary(
     return select_primary_active_account(selectable, prev_primary_id)
 
 
-def _maybe_run_switch_cmd(on_switch_cmd: str, api_synced: bool, should_reload: bool) -> None:
+def _maybe_run_switch_cmd(
+    on_switch_cmd: str,
+    api_synced: bool,
+    should_reload: bool,
+    *,
+    state_dir: Path | None = None,
+) -> bool:
     if api_synced or not on_switch_cmd.strip() or not should_reload:
-        return
+        return False
+    if state_dir is not None:
+        inflight = _count_inflight_media_jobs(state_dir)
+        if inflight > 0:
+            print(
+                f"[info] deferring on-switch-cmd reload while {inflight} media job(s) are in-flight",
+                file=sys.stderr,
+            )
+            return False
     try:
         subprocess.run(shlex.split(on_switch_cmd), check=False, timeout=30)
         time.sleep(1.5)
+        return True
     except Exception as exc:
         print(f"[warn] on-switch-cmd failed: {exc}", file=sys.stderr)
+        return False
 
 
 def _replenish_if_below_target(
@@ -440,7 +457,12 @@ def _persist_live_cycle_updates(
             _clear_stale_gateway_db_muse_accounts(paths.gateway_db_path, valid_ids=valid_ids)
 
     _update_primary_env(paths.env_path, accounts, primary)
-    _maybe_run_switch_cmd(on_switch_cmd, api_synced, switched or disk_changed)
+    _maybe_run_switch_cmd(
+        on_switch_cmd,
+        api_synced,
+        switched or disk_changed,
+        state_dir=paths.state_dir,
+    )
     _sync_standalone_muse_pool(env, accounts, evicted_ids=evicted_ids)
     next_alert_ts = _run_prod_housekeeping(paths.gateway_dir, paths.state_dir, results, last_low_pool_alert_ts)
     _write_cron_state_file(

@@ -383,7 +383,7 @@ pub(super) fn execute_museai_chat_attempt(
     )?;
 
     let stream = MuseChatStream::with_expected_turn(existing_thread_id, Some(prompt.to_string()));
-    let (thread_id, mut full_assistant_text, active_stream_id) = drive_chat_stream(
+    let (thread_id, mut full_assistant_text, mut active_stream_id) = drive_chat_stream(
         &mut socket,
         &mut session,
         stream,
@@ -415,6 +415,8 @@ pub(super) fn execute_museai_chat_attempt(
                 &mut socket,
                 &mut session,
                 config,
+                &headers,
+                &mut active_stream_id,
                 &thread_id,
                 MediaKind::Video,
                 &full_assistant_text,
@@ -434,6 +436,8 @@ pub(super) fn execute_museai_chat_attempt(
                 &mut socket,
                 &mut session,
                 config,
+                &headers,
+                &mut active_stream_id,
                 &thread_id,
                 MediaKind::Image,
                 &full_assistant_text,

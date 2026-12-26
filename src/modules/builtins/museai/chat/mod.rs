@@ -9,9 +9,10 @@ mod stream;
 pub use crate::providers::museai::media::ArtifactWait;
 pub use executor::{classify_chat_stream_reset, request_museai_chat_completion};
 pub use media_sync::{
-    process_deferred_media_frame, signals_async_media_in_progress, DeferredFrameOutcome, MediaKind,
-    MUSE_DEFERRED_FAST_IDLE_WAIT_SECS, MUSE_POST_COMPLETION_IMAGE_WAIT_SECS,
-    MUSE_POST_COMPLETION_WAIT_SECS,
+    await_media_artifact, await_media_artifact_with_options, process_deferred_media_frame,
+    signals_async_media_in_progress, DeferredFrameOutcome, DeferredWaitOptions, MediaKind,
+    MAX_DEFERRED_RESUBSCRIBES, MUSE_DEFERRED_FAST_IDLE_WAIT_SECS,
+    MUSE_POST_COMPLETION_IMAGE_WAIT_SECS, MUSE_POST_COMPLETION_WAIT_SECS,
 };
 pub use parser::{
     classify_muse_limit_text, explicit_video_refusal, extract_video_url_from_stream,
