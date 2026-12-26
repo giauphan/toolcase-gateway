@@ -28,6 +28,7 @@ from muse_vm_checker import AccountCheckResult  # noqa: E402
 _MIME_JSON = "application/json"
 _SAFE_ACCOUNT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _INFLIGHT_JOB_STATUSES = frozenset({"queued", "submitting", "processing", "running", "stitching"})
+_BATCH_UPSERT_THRESHOLD = 40
 
 
 def write_text_atomic_0600(path: Path, content: str) -> None:
@@ -81,18 +82,35 @@ class GatewayApiClient:
             hdrs["Authorization"] = f"Bearer {self.api_key}"
         return hdrs
 
+    def _open_json_with_429_retry(self, method: str, path: str, data: bytes | None = None) -> dict[str, Any]:
+        for attempt in range(2):
+            req = urllib.request.Request(
+                f"{self.base_url}{path}",
+                data=data,
+                headers=self._headers(content_type=data is not None),
+                method=method,
+            )
+            try:
+                with self.opener.open(req, timeout=15.0) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as err:
+                if err.code == 429 and attempt == 0:
+                    raw_wait = str(err.headers.get("Retry-After") or "1.0").strip()
+                    try:
+                        wait_secs = min(5.0, max(0.2, float(raw_wait)))
+                    except ValueError:
+                        wait_secs = 1.0
+                    time.sleep(wait_secs)
+                    continue
+                raise
+        return {}
+
     def login(self) -> None:
         if self.password:
             self.post_json("/api/v1/auth/login", {"username": self.username, "password": self.password})
 
     def get_json(self, path: str) -> dict[str, Any]:
-        req = urllib.request.Request(
-            f"{self.base_url}{path}",
-            headers=self._headers(),
-            method="GET",
-        )
-        with self.opener.open(req, timeout=15.0) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+        return self._open_json_with_429_retry("GET", path)
 
     def auth_required(self) -> bool:
         try:
@@ -103,14 +121,7 @@ class GatewayApiClient:
 
     def post_json(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         body = json.dumps(payload).encode("utf-8")
-        req = urllib.request.Request(
-            f"{self.base_url}{path}",
-            data=body,
-            headers=self._headers(content_type=True),
-            method="POST",
-        )
-        with self.opener.open(req, timeout=15.0) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+        return self._open_json_with_429_retry("POST", path, data=body)
 
 
 def _build_upsert_account_payload(
@@ -131,6 +142,10 @@ def _build_upsert_account_payload(
         merged["notary_token"] = res.notary_token
     merged["enabled"] = enabled
     return merged
+
+
+def _has_upsert_credentials(payload: dict[str, Any]) -> bool:
+    return bool(str(payload.get("cookie") or "").strip() or str(payload.get("access_token") or "").strip())
 
 
 def _sync_single_account_via_api(
@@ -157,7 +172,6 @@ def _sync_single_account_via_api(
         except urllib.error.HTTPError as err:
             if err.code != 404:
                 raise
-            # Newly replenished Studio account not yet in in-memory pool -> upsert cleanly.
             client.post_json(
                 "/api/v1/dashboard/muse/accounts",
                 {"accounts": [_build_upsert_account_payload(acc, res, enabled=True)]},
@@ -176,6 +190,41 @@ def _sync_single_account_via_api(
         next_auto_disabled.add(res.account_id)
 
 
+def _sync_large_pool_via_batch_api(
+    client: GatewayApiClient,
+    accounts: list[dict[str, Any]],
+    results: list[AccountCheckResult],
+    auto_disabled_ids: set[str],
+    next_auto_disabled: set[str],
+) -> None:
+    batch_upserts: list[dict[str, Any]] = []
+    fallback_pairs: list[tuple[dict[str, Any], AccountCheckResult]] = []
+    for acc, res in zip(accounts, results):
+        is_enabled_in_cfg = acc.get("enabled", True) is not False
+        if res.active:
+            if not is_enabled_in_cfg and res.account_id not in auto_disabled_ids:
+                continue
+            if res.account_id in auto_disabled_ids:
+                next_auto_disabled.discard(res.account_id)
+            merged = _build_upsert_account_payload(acc, res, enabled=True)
+            if _has_upsert_credentials(merged):
+                batch_upserts.append(merged)
+            else:
+                fallback_pairs.append((acc, res))
+        elif is_enabled_in_cfg or res.account_id in auto_disabled_ids:
+            next_auto_disabled.add(res.account_id)
+            if is_enabled_in_cfg:
+                merged = _build_upsert_account_payload(acc, res, enabled=False)
+                if _has_upsert_credentials(merged):
+                    batch_upserts.append(merged)
+                else:
+                    fallback_pairs.append((acc, res))
+    if batch_upserts:
+        client.post_json("/api/v1/dashboard/muse/accounts", {"accounts": batch_upserts})
+    for acc, res in fallback_pairs:
+        _sync_single_account_via_api(client, acc, res, auto_disabled_ids, next_auto_disabled)
+
+
 def sync_gateway_pool(
     gateway_url: str,
     env: dict[str, str],
@@ -184,6 +233,7 @@ def sync_gateway_pool(
     auto_disabled_ids: set[str],
     evicted_ids: list[str] | None = None,
 ) -> tuple[bool, set[str]]:
+    """Sync Studio accounts into Gateway RAM & SQLite (batch POST for >40 accounts to avoid 60-RPM 429 rate limits)."""
     next_auto_disabled = set(auto_disabled_ids)
     try:
         username = (env.get("GW_UI_USERNAME") or os.environ.get("GW_UI_USERNAME") or "admin").strip()
@@ -199,8 +249,11 @@ def sync_gateway_pool(
                 client.post_json("/api/v1/dashboard/muse/accounts/remove", {"id": eid})
             except Exception:
                 pass
-        for acc, res in zip(accounts, results):
-            _sync_single_account_via_api(client, acc, res, auto_disabled_ids, next_auto_disabled)
+        if len(accounts) > _BATCH_UPSERT_THRESHOLD:
+            _sync_large_pool_via_batch_api(client, accounts, results, auto_disabled_ids, next_auto_disabled)
+        else:
+            for acc, res in zip(accounts, results):
+                _sync_single_account_via_api(client, acc, res, auto_disabled_ids, next_auto_disabled)
         return True, next_auto_disabled
     except Exception as exc:
         print(f"[warn] gateway API sync failed (falling back to disk config/.env sync): {exc}", file=sys.stderr)

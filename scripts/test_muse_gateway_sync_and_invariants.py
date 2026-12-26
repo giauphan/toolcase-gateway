@@ -136,11 +136,11 @@ class MuseGatewaySyncAndInvariantsTests(unittest.TestCase):
             self.assertEqual(saved["museai_notary_token"], "endorsement.v1.new_ts_15m_later")
             self.assertEqual(saved["museai_accounts"][0]["notary_token"], "endorsement.v1.new_ts_15m_later")
 
-    def test_sync_gateway_pool_authenticates_with_gw_api_key_bearer_and_upserts_404_replenished_account(
+    def test_sync_gateway_pool_batches_85_accounts_in_single_post_avoiding_60rpm_429_and_supports_keyless_fallback(
         self,
     ) -> None:
         calls: list[tuple[str, str, str, dict[str, object]]] = []
-        known_ids = {"acc-existing", "acc-dead"}
+        upserted_by_id: dict[str, dict[str, object]] = {}
 
         class _BearerDashboardMock(BaseHTTPRequestHandler):
             def do_POST(self) -> None:  # noqa: N802
@@ -152,14 +152,14 @@ class MuseGatewaySyncAndInvariantsTests(unittest.TestCase):
                     self.send_response(401)
                     self.end_headers()
                     return
-                if self.path == "/api/v1/dashboard/muse/accounts/update" and payload.get("id") not in known_ids:
-                    self.send_response(404)
+                if len(calls) > 10:
+                    self.send_response(429)
+                    self.send_header("Retry-After", "0.2")
                     self.end_headers()
-                    self.wfile.write(b'{"error":{"message":"Muse account not found"}}')
                     return
                 if self.path == "/api/v1/dashboard/muse/accounts":
                     for item in payload.get("accounts", []):
-                        known_ids.add(item["id"])
+                        upserted_by_id[item["id"]] = item
                 out = b'{"ok":true}'
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -176,14 +176,18 @@ class MuseGatewaySyncAndInvariantsTests(unittest.TestCase):
         try:
             port = srv.server_address[1]
             accounts = [
-                {"id": "acc-existing", "label": "e@genrostore.com", "cookie": "c_ex", "enabled": True},
-                {"id": "acc-replenished", "label": "r@genrostore.com", "cookie": "c_new", "enabled": True},
-                {"id": "acc-dead", "label": "d@genrostore.com", "cookie": "c_dead", "enabled": True},
+                {"id": f"acc-{i}", "label": f"u{i}@genrostore.com", "cookie": f"c_{i}", "enabled": True}
+                for i in range(84)
+            ] + [
+                {"id": "acc-dead", "label": "dead@genrostore.com", "cookie": "c_dead", "enabled": True},
+                {"id": "acc-keyless", "label": "keyless@genrostore.com", "enabled": True},
             ]
             results = [
-                AccountCheckResult("acc-existing", "e@genrostore.com", True, "vm-ex", "wss://vm-ex.metaaivm.com/"),
-                AccountCheckResult("acc-replenished", "r@genrostore.com", True, "vm-new", "wss://vm-new.metaaivm.com/"),
-                AccountCheckResult("acc-dead", "d@genrostore.com", False, "", "", reason="cookie_expired"),
+                AccountCheckResult(f"acc-{i}", f"u{i}@genrostore.com", True, f"vm-{i}", f"wss://vm-{i}.metaaivm.com/")
+                for i in range(84)
+            ] + [
+                AccountCheckResult("acc-dead", "dead@genrostore.com", False, "", "", reason="cookie_expired"),
+                AccountCheckResult("acc-keyless", "keyless@genrostore.com", True, "vm-kl", "wss://vm-kl.metaaivm.com/"),
             ]
             ok, next_auto = mgs.sync_gateway_pool(
                 f"http://127.0.0.1:{port}",
@@ -195,11 +199,14 @@ class MuseGatewaySyncAndInvariantsTests(unittest.TestCase):
             )
             self.assertTrue(ok)
             self.assertEqual(next_auto, {"acc-dead"})
-            self.assertIn("acc-replenished", known_ids)
+            self.assertEqual(len(upserted_by_id), 85)
+            self.assertTrue(upserted_by_id["acc-0"]["enabled"])
+            self.assertFalse(upserted_by_id["acc-dead"]["enabled"])
+            self.assertLessEqual(len(calls), 4, "85 credentialed accounts must sync in 1 batch POST, not 85 requests")
             paths = [p for _, p, _, _ in calls]
             self.assertIn("/api/v1/dashboard/muse/accounts/remove", paths)
             self.assertIn("/api/v1/dashboard/muse/accounts", paths)
-            self.assertIn("/api/v1/dashboard/muse/accounts/toggle", paths)
+            self.assertIn("/api/v1/dashboard/muse/accounts/update", paths)
             self.assertTrue(all(auth == "Bearer gw-cron-secret-999" for _, _, auth, _ in calls))
         finally:
             srv.shutdown()
@@ -215,7 +222,6 @@ class MuseGatewaySyncAndInvariantsTests(unittest.TestCase):
             idir.mkdir(parents=True)
             now = time.time()
 
-            # Completed, failed, submission_unknown, and stale (>900s) records must NOT block.
             (vdir / "video-done.json").write_text(
                 json.dumps({"status": "completed", "created_at": now - 10, "last_activity_at": now - 5}),
                 encoding="utf-8",
@@ -226,7 +232,6 @@ class MuseGatewaySyncAndInvariantsTests(unittest.TestCase):
             )
             self.assertEqual(mgs.count_inflight_media_jobs(state_dir, now_epoch=now), 0)
 
-            # Active rendering job (`processing`, 14s old — matching msj_d597acaf3f75!) MUST block `on_switch_cmd`!
             active_file = vdir / "video-12a1cfac.json"
             active_file.write_text(
                 json.dumps({"status": "processing", "created_at": now - 14, "last_activity_at": now - 2}),
@@ -244,7 +249,6 @@ class MuseGatewaySyncAndInvariantsTests(unittest.TestCase):
             self.assertFalse(ran)
             self.assertFalse(marker.exists(), "on-switch-cmd MUST NEVER run while a video job is in-flight")
 
-            # Once the job finishes (`completed`), reload is permitted when needed.
             active_file.write_text(
                 json.dumps({"status": "completed", "created_at": now - 14, "last_activity_at": now}),
                 encoding="utf-8",
