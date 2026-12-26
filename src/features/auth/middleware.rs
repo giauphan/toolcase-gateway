@@ -221,8 +221,19 @@ fn resolve_client_ip_key(peer_ip: &str, config: &Config, headers: &[(String, Str
     peer_ip.to_string()
 }
 
+fn allows_global_api_key_on_ui_route(route_kind: UiRouteKind, clean_path: &str) -> bool {
+    route_kind == UiRouteKind::ProtectedApi
+        && !matches!(
+            clean_path,
+            "/api/v1/auth/change-password" | "/api/v1/auth/settings"
+        )
+}
+
 /// Enforces authentication middleware across all UI pages, UI APIs, and module UI routes.
 /// Non-UI API, proxy, provider, and MCP routes pass through untouched (`Ok(None)`).
+/// Programmatic `ProtectedApi` endpoints (excluding UI password/auth settings) also accept a
+/// verified global `GW_API_KEY` (`Authorization: Bearer` / `X-API-Key`) so automated pool sync
+/// daemons can update in-memory pool state without restarting the gateway process.
 pub fn enforce_ui_auth(
     client: &mut TcpStream,
     request: &Request,
@@ -241,6 +252,14 @@ pub fn enforce_ui_auth(
     }
 
     if find_valid_session(&store.ui_auth(), &request.headers).is_some() {
+        return Ok(None);
+    }
+
+    if allows_global_api_key_on_ui_route(route_kind, clean_path)
+        && store
+            .api_key_guard()
+            .has_valid_api_key_header(&request.headers)
+    {
         return Ok(None);
     }
 
@@ -284,10 +303,11 @@ pub fn enforce_ui_auth(
 #[cfg(test)]
 mod tests {
     use super::{
-        extract_session_token, extract_session_tokens, format_clear_cookie_for_config,
-        format_session_cookie_for_config, resolve_client_ip_key,
+        allows_global_api_key_on_ui_route, extract_session_token, extract_session_tokens,
+        format_clear_cookie_for_config, format_session_cookie_for_config, resolve_client_ip_key,
     };
     use crate::config::Config;
+    use crate::features::auth::policy::UiRouteKind;
 
     #[test]
     fn extracts_session_cookie_ignoring_other_cookies_and_preserves_multi_cookies() {
@@ -300,6 +320,26 @@ mod tests {
             extract_session_tokens(&headers),
             vec!["stale_tok", "valid_tok"]
         );
+    }
+
+    #[test]
+    fn global_api_key_policy_allows_dashboard_apis_but_blocks_html_pages_and_password_routes() {
+        assert!(allows_global_api_key_on_ui_route(
+            UiRouteKind::ProtectedApi,
+            "/api/v1/dashboard/muse/accounts/update"
+        ));
+        assert!(!allows_global_api_key_on_ui_route(
+            UiRouteKind::ProtectedPage,
+            "/dashboard"
+        ));
+        assert!(!allows_global_api_key_on_ui_route(
+            UiRouteKind::ProtectedApi,
+            "/api/v1/auth/change-password"
+        ));
+        assert!(!allows_global_api_key_on_ui_route(
+            UiRouteKind::ProtectedApi,
+            "/api/v1/auth/settings"
+        ));
     }
 
     #[test]

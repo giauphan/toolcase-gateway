@@ -1,4 +1,4 @@
-"""Gateway dashboard API, disk config, standalone module pool, and SQLite sync helpers for Muse VM cron."""
+"""Gateway dashboard API, disk config, standalone module pool, in-flight job guard, and SQLite sync helpers."""
 
 from __future__ import annotations
 
@@ -13,7 +13,9 @@ import re
 import sqlite3
 import sys
 import tempfile
+import time
 from typing import Any, Callable
+import urllib.error
 import urllib.request
 
 _SCRIPT_DIR = Path(__file__).resolve().parent
@@ -25,6 +27,7 @@ from muse_vm_checker import AccountCheckResult  # noqa: E402
 
 _MIME_JSON = "application/json"
 _SAFE_ACCOUNT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_INFLIGHT_JOB_STATUSES = frozenset({"queued", "submitting", "processing", "running", "stitching"})
 
 
 def write_text_atomic_0600(path: Path, content: str) -> None:
@@ -45,18 +48,38 @@ def write_text_atomic_0600(path: Path, content: str) -> None:
                 pass
 
 
-class GatewayApiClient:
-    """Minimal authenticated client for Toolcase Gateway dashboard endpoints."""
+def _resolve_gateway_api_key(env: dict[str, str]) -> str:
+    return next(
+        (
+            str(env.get(k) or "").strip().strip('"').strip("'")
+            for k in ("GW_API_KEY", "GATEWAY_API_KEY", "API_KEY")
+            if str(env.get(k) or "").strip()
+        ),
+        "",
+    )
 
-    def __init__(self, base_url: str, username: str, password: str) -> None:
+
+class GatewayApiClient:
+    """Minimal authenticated client for Toolcase Gateway dashboard endpoints (session cookie or Bearer GW_API_KEY)."""
+
+    def __init__(self, base_url: str, username: str, password: str, api_key: str = "") -> None:
         self.base_url = base_url.rstrip("/")
         self.username = username
         self.password = password
+        self.api_key = api_key.strip()
         self.jar = http.cookiejar.CookieJar()
         self.opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({}),
             urllib.request.HTTPCookieProcessor(self.jar),
         )
+
+    def _headers(self, *, content_type: bool = False) -> dict[str, str]:
+        hdrs: dict[str, str] = {"Accept": _MIME_JSON}
+        if content_type:
+            hdrs["Content-Type"] = _MIME_JSON
+        if self.api_key:
+            hdrs["Authorization"] = f"Bearer {self.api_key}"
+        return hdrs
 
     def login(self) -> None:
         if self.password:
@@ -65,7 +88,7 @@ class GatewayApiClient:
     def get_json(self, path: str) -> dict[str, Any]:
         req = urllib.request.Request(
             f"{self.base_url}{path}",
-            headers={"Accept": _MIME_JSON},
+            headers=self._headers(),
             method="GET",
         )
         with self.opener.open(req, timeout=15.0) as resp:
@@ -83,11 +106,31 @@ class GatewayApiClient:
         req = urllib.request.Request(
             f"{self.base_url}{path}",
             data=body,
-            headers={"Content-Type": _MIME_JSON},
+            headers=self._headers(content_type=True),
             method="POST",
         )
         with self.opener.open(req, timeout=15.0) as resp:
             return json.loads(resp.read().decode("utf-8"))
+
+
+def _build_upsert_account_payload(
+    acc: dict[str, Any],
+    res: AccountCheckResult,
+    *,
+    enabled: bool,
+) -> dict[str, Any]:
+    merged = dict(acc)
+    merged["id"] = res.account_id
+    merged["label"] = res.label or str(acc.get("label") or res.account_id)
+    merged["base_url"] = str(acc.get("base_url") or "https://muse.ai")
+    merged["vm_id"] = res.vm_id or str(acc.get("vm_id") or "")
+    merged["ws_url"] = res.ws_url or str(acc.get("ws_url") or "")
+    if res.cookie:
+        merged["cookie"] = res.cookie
+    if res.notary_token:
+        merged["notary_token"] = res.notary_token
+    merged["enabled"] = enabled
+    return merged
 
 
 def _sync_single_account_via_api(
@@ -109,14 +152,27 @@ def _sync_single_account_via_api(
             upd["cookie"] = res.cookie
         if res.notary_token:
             upd["notary_token"] = res.notary_token
-        client.post_json("/api/v1/dashboard/muse/accounts/update", upd)
+        try:
+            client.post_json("/api/v1/dashboard/muse/accounts/update", upd)
+        except urllib.error.HTTPError as err:
+            if err.code != 404:
+                raise
+            # Newly replenished Studio account not yet in in-memory pool -> upsert cleanly.
+            client.post_json(
+                "/api/v1/dashboard/muse/accounts",
+                {"accounts": [_build_upsert_account_payload(acc, res, enabled=True)]},
+            )
         return
     if is_enabled_in_cfg or res.account_id in auto_disabled_ids:
         if is_enabled_in_cfg:
-            client.post_json(
-                "/api/v1/dashboard/muse/accounts/toggle",
-                {"id": res.account_id, "enabled": False},
-            )
+            try:
+                client.post_json(
+                    "/api/v1/dashboard/muse/accounts/toggle",
+                    {"id": res.account_id, "enabled": False},
+                )
+            except urllib.error.HTTPError as err:
+                if err.code != 404:
+                    raise
         next_auto_disabled.add(res.account_id)
 
 
@@ -132,10 +188,12 @@ def sync_gateway_pool(
     try:
         username = (env.get("GW_UI_USERNAME") or os.environ.get("GW_UI_USERNAME") or "admin").strip()
         password = (env.get("GW_UI_PASSWORD") or os.environ.get("GW_UI_PASSWORD") or "").strip()
-        client = GatewayApiClient(gateway_url, username, password)
-        if not password and client.auth_required():
+        api_key = _resolve_gateway_api_key(env)
+        client = GatewayApiClient(gateway_url, username, password, api_key=api_key)
+        if not password and not api_key and client.auth_required():
             return False, next_auto_disabled
-        client.login()
+        if password:
+            client.login()
         for eid in evicted_ids or []:
             try:
                 client.post_json("/api/v1/dashboard/muse/accounts/remove", {"id": eid})
@@ -154,53 +212,65 @@ def _apply_disk_result_to_account(
     res: AccountCheckResult,
     auto_disabled_ids: set[str],
     next_auto_disabled: set[str],
-) -> bool:
-    changed = False
+) -> tuple[bool, bool]:
+    """Returns `(file_changed, structural_changed)`. Volatile `notary_token` refreshes update disk without forcing a restart."""
+    file_changed = False
+    structural_changed = False
     is_enabled_in_cfg = acc.get("enabled", True) is not False
     if res.active:
         if not is_enabled_in_cfg and res.account_id not in auto_disabled_ids:
-            return False
+            return False, False
         if res.account_id in auto_disabled_ids:
             acc["enabled"] = True
             next_auto_disabled.discard(res.account_id)
-            changed = True
+            file_changed = True
+            structural_changed = True
         for field, new_val in (
             ("vm_id", res.vm_id),
             ("ws_url", res.ws_url),
             ("cookie", res.cookie),
-            ("notary_token", res.notary_token),
         ):
             if new_val and acc.get(field) != new_val:
                 acc[field] = new_val
-                changed = True
-        return changed
+                file_changed = True
+                structural_changed = True
+        if res.notary_token and acc.get("notary_token") != res.notary_token:
+            acc["notary_token"] = res.notary_token
+            file_changed = True
+        return file_changed, structural_changed
     if is_enabled_in_cfg:
         acc["enabled"] = False
-        changed = True
+        file_changed = True
+        structural_changed = True
     if is_enabled_in_cfg or res.account_id in auto_disabled_ids:
         next_auto_disabled.add(res.account_id)
-    return changed
+    return file_changed, structural_changed
 
 
 def _update_top_level_primary_cfg(
     cfg_data: dict[str, Any],
     accounts: list[dict[str, Any]],
     primary: AccountCheckResult | None,
-) -> bool:
+) -> tuple[bool, bool]:
     if primary is None:
-        return False
-    changed = False
+        return False, False
+    file_changed = False
+    structural_changed = False
     src_acc = next((a for a in accounts if str(a.get("id")) == primary.account_id), {})
     for top_key, val in (
         ("museai_vm_id", primary.vm_id),
         ("museai_ws_url", primary.ws_url or str(src_acc.get("ws_url") or "")),
         ("museai_cookie", primary.cookie or str(src_acc.get("cookie") or "")),
-        ("museai_notary_token", primary.notary_token or str(src_acc.get("notary_token") or "")),
     ):
         if val and cfg_data.get(top_key) != val:
             cfg_data[top_key] = val
-            changed = True
-    return changed
+            file_changed = True
+            structural_changed = True
+    notary_val = primary.notary_token or str(src_acc.get("notary_token") or "")
+    if notary_val and cfg_data.get("museai_notary_token") != notary_val:
+        cfg_data["museai_notary_token"] = notary_val
+        file_changed = True
+    return file_changed, structural_changed
 
 
 def sync_gateway_config_disk(
@@ -212,18 +282,65 @@ def sync_gateway_config_disk(
     primary: AccountCheckResult | None,
     force_write: bool = False,
 ) -> tuple[bool, set[str]]:
-    """Fallback disk sync when gateway HTTP auth credentials are unavailable in .env."""
+    """Fallback disk sync when gateway HTTP auth credentials are unavailable.
+    Persists volatile `notary_token` updates atomically (`0600`) while returning `structural_changed=True`
+    only when account enablement, `vm_id`, `ws_url`, `cookie`, or membership changed.
+    """
     next_auto_disabled = set(auto_disabled_ids)
-    changed = force_write
+    file_changed = force_write
+    structural_changed = force_write
     cfg_data["museai_accounts"] = accounts
     for acc, res in zip(accounts, results):
-        if _apply_disk_result_to_account(acc, res, auto_disabled_ids, next_auto_disabled):
-            changed = True
-    if _update_top_level_primary_cfg(cfg_data, accounts, primary):
-        changed = True
-    if changed:
+        f_chg, s_chg = _apply_disk_result_to_account(acc, res, auto_disabled_ids, next_auto_disabled)
+        file_changed = file_changed or f_chg
+        structural_changed = structural_changed or s_chg
+    top_f, top_s = _update_top_level_primary_cfg(cfg_data, accounts, primary)
+    file_changed = file_changed or top_f
+    structural_changed = structural_changed or top_s
+    if file_changed:
         write_text_atomic_0600(cfg_path, json.dumps(cfg_data, indent=2) + "\n")
-    return changed, next_auto_disabled
+    return structural_changed, next_auto_disabled
+
+
+def count_inflight_media_jobs(
+    state_dir: Path,
+    *,
+    max_age_secs: int = 900,
+    now_epoch: float | None = None,
+) -> int:
+    """Count active `video_jobs` and `image_jobs` records in non-terminal states so cron never kills active renders."""
+    now_ts = float(now_epoch if now_epoch is not None else time.time())
+    cutoff = now_ts - max(30, int(max_age_secs))
+    inflight = 0
+    for subdir_name in ("video_jobs", "image_jobs"):
+        job_dir = state_dir / subdir_name
+        if not job_dir.is_dir():
+            continue
+        try:
+            entries = list(job_dir.glob("*.json"))
+        except OSError:
+            continue
+        for entry in entries:
+            try:
+                raw = json.loads(entry.read_text(encoding="utf-8"))
+            except (OSError, ValueError, TypeError):
+                continue
+            if not isinstance(raw, dict):
+                continue
+            status = str(raw.get("status") or "").strip().lower()
+            if status not in _INFLIGHT_JOB_STATUSES:
+                continue
+            created_at = float(raw.get("created_at") or 0.0)
+            last_activity = float(raw.get("last_activity_at") or 0.0)
+            ref_ts = max(created_at, last_activity)
+            if ref_ts <= 0.0:
+                try:
+                    ref_ts = entry.stat().st_mtime
+                except OSError:
+                    ref_ts = 0.0
+            if ref_ts >= cutoff:
+                inflight += 1
+    return inflight
 
 
 def _resolve_api_bearer_headers(env: dict[str, str]) -> dict[str, str]:

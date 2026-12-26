@@ -1,4 +1,5 @@
-//! Deferred media artifact polling, VM media caching, and session cleanup over CVM Noise streams.
+//! Deferred media artifact polling, CVM `/chat/subscribe` re-subscription across ~60s SSE
+//! bounds, VM media caching, and session cleanup over CVM Noise streams.
 
 use super::executor::{attach_scoped_approval_handler, classify_chat_stream_reset};
 use super::{
@@ -17,6 +18,8 @@ use std::time::{Duration, Instant};
 pub const MUSE_POST_COMPLETION_WAIT_SECS: u64 = 300;
 pub const MUSE_POST_COMPLETION_IMAGE_WAIT_SECS: u64 = 180;
 pub const MUSE_DEFERRED_FAST_IDLE_WAIT_SECS: u64 = 45;
+pub const MAX_DEFERRED_RESUBSCRIBES: usize = 12;
+const DEFAULT_RESUBSCRIBE_DELAY_MS: u64 = 250;
 const MEDIA_TRANSFER_DEADLINE_SECS: u64 = 180;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,10 +35,34 @@ pub enum DeferredFrameOutcome {
     Closed,
 }
 
+/// Configurable timing and re-subscription bounds for `await_media_artifact_with_options`.
+#[derive(Debug, Clone, Copy)]
+pub struct DeferredWaitOptions {
+    pub full_budget: Duration,
+    pub fast_idle_budget: Duration,
+    pub resubscribe_delay: Duration,
+    pub max_resubscribes: usize,
+}
+
+impl DeferredWaitOptions {
+    pub fn for_kind(kind: MediaKind) -> Self {
+        let full_secs = match kind {
+            MediaKind::Video => MUSE_POST_COMPLETION_WAIT_SECS,
+            MediaKind::Image => MUSE_POST_COMPLETION_IMAGE_WAIT_SECS,
+        };
+        Self {
+            full_budget: Duration::from_secs(full_secs),
+            fast_idle_budget: Duration::from_secs(MUSE_DEFERRED_FAST_IDLE_WAIT_SECS.min(full_secs)),
+            resubscribe_delay: Duration::from_millis(DEFAULT_RESUBSCRIBE_DELAY_MS),
+            max_resubscribes: MAX_DEFERRED_RESUBSCRIBES,
+        }
+    }
+}
+
 /// Detects assistant turn text confirming an asynchronous background media render or multi-step
 /// storyboard check is actively running and will deliver the artifact link in a follow-up turn.
-/// Supports both English and Vietnamese Unicode status announcements (`"Đang tạo video..."`,
-/// `"Mình sẽ gửi link video ngay khi xong"`).
+/// Supports both English and Vietnamese Unicode status announcements (`"Making your 12-second..."`,
+/// `"Đang tạo video..."`, `"Mình sẽ gửi link video ngay khi xong"`).
 pub fn signals_async_media_in_progress(text: &str) -> bool {
     let lower = text.to_lowercase();
     const ASYNC_CUES: &[&str] = &[
@@ -43,6 +70,12 @@ pub fn signals_async_media_in_progress(text: &str) -> bool {
         "creating",
         "generating",
         "rendering",
+        "making",
+        "building",
+        "producing",
+        "putting together",
+        "crafting",
+        "designing",
         "submitted",
         "working on",
         "when it's ready",
@@ -55,6 +88,11 @@ pub fn signals_async_media_in_progress(text: &str) -> bool {
         "will send",
         "i'll check",
         "i’ll check",
+        "i'll try",
+        "i’ll try",
+        "let me create",
+        "let me make",
+        "let me generate",
         "attempt",
         "animat",
         "in progress",
@@ -64,6 +102,11 @@ pub fn signals_async_media_in_progress(text: &str) -> bool {
         "đang xử lý",
         "đang render",
         "đang làm",
+        "đang ghép",
+        "đang quay",
+        "đang xuất",
+        "mình đang",
+        "tôi đang",
         "bắt đầu tạo",
         "đã gửi yêu cầu",
         "sẽ gửi link",
@@ -92,6 +135,14 @@ pub(super) fn touch_inflight_media_job_activity(job_id_hint: Option<&str>, wait:
         }
         ArtifactWait::None => {}
     }
+}
+
+fn is_deferred_media_refused(text: &str, kind: MediaKind) -> bool {
+    is_content_policy_refusal(text)
+        || match kind {
+            MediaKind::Video => explicit_video_refusal(text),
+            MediaKind::Image => crate::providers::museai::image::explicit_image_refusal(text),
+        }
 }
 
 /// Processes a single deferred post-completion `ServiceFrame` while waiting for a media artifact.
@@ -145,14 +196,7 @@ pub fn process_deferred_media_frame(
         };
         return Err(io::Error::new(io::ErrorKind::WouldBlock, detail));
     }
-    let is_refused = is_content_policy_refusal(&presentation_stream.text)
-        || match kind {
-            MediaKind::Video => explicit_video_refusal(&presentation_stream.text),
-            MediaKind::Image => {
-                crate::providers::museai::image::explicit_image_refusal(&presentation_stream.text)
-            }
-        };
-    if presentation_stream.completed && is_refused {
+    if presentation_stream.completed && is_deferred_media_refused(&presentation_stream.text, kind) {
         return Ok(DeferredFrameOutcome::Closed);
     }
     if ended {
@@ -164,19 +208,82 @@ pub fn process_deferred_media_frame(
     Ok(DeferredFrameOutcome::Continue)
 }
 
-pub(super) fn await_media_artifact(
+fn build_deferred_stream(config: &Config, thread_id: &str) -> MuseChatStream {
+    let mut stream = MuseChatStream {
+        session_id: Some(thread_id.to_string()),
+        ..Default::default()
+    };
+    attach_scoped_approval_handler(&mut stream, config, thread_id);
+    stream
+}
+
+fn send_deferred_resubscribe(
+    socket: &mut MuseWebSocket,
+    session: &mut MuseNoiseSession,
+    headers: &[Header],
+    thread_id: &str,
+    active_stream_id: &mut u64,
+) -> io::Result<()> {
+    let subscription = serde_json::json!({
+        "session_id": thread_id,
+        "after_stream_seq": 0,
+        "after_chat_event_seq": 0,
+        "capabilities": ["chat_cancel", "delta_stream"]
+    });
+    *active_stream_id += 1;
+    socket.send_encrypted_service_request(
+        session,
+        SERVICE_DAEMON,
+        *active_stream_id,
+        "POST",
+        "/chat/subscribe",
+        headers,
+        subscription.to_string().as_bytes(),
+    )
+}
+
+/// Waits for a deferred media artifact URL over an encrypted Noise XX WebSocket session,
+/// automatically re-opening `POST /chat/subscribe` on `active_stream_id + 1` whenever the CVM
+/// closes an intermediate ~60s SSE stream (`end_body = true`) before the render completes.
+#[allow(clippy::too_many_arguments)]
+pub fn await_media_artifact(
     socket: &mut MuseWebSocket,
     session: &mut MuseNoiseSession,
     config: &Config,
+    headers: &[Header],
+    active_stream_id: &mut u64,
     thread_id: &str,
     kind: MediaKind,
     initial_assistant_text: &str,
     job_id_hint: Option<&str>,
 ) -> io::Result<Option<String>> {
-    let full_budget_secs = match kind {
-        MediaKind::Video => MUSE_POST_COMPLETION_WAIT_SECS,
-        MediaKind::Image => MUSE_POST_COMPLETION_IMAGE_WAIT_SECS,
-    };
+    await_media_artifact_with_options(
+        socket,
+        session,
+        config,
+        headers,
+        active_stream_id,
+        thread_id,
+        kind,
+        initial_assistant_text,
+        job_id_hint,
+        DeferredWaitOptions::for_kind(kind),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn await_media_artifact_with_options(
+    socket: &mut MuseWebSocket,
+    session: &mut MuseNoiseSession,
+    config: &Config,
+    headers: &[Header],
+    active_stream_id: &mut u64,
+    thread_id: &str,
+    kind: MediaKind,
+    initial_assistant_text: &str,
+    job_id_hint: Option<&str>,
+    opts: DeferredWaitOptions,
+) -> io::Result<Option<String>> {
     let wait_kind = match kind {
         MediaKind::Video => ArtifactWait::Video,
         MediaKind::Image => ArtifactWait::Image,
@@ -184,29 +291,29 @@ pub(super) fn await_media_artifact(
     let mut async_cued = initial_assistant_text.trim().is_empty()
         || signals_async_media_in_progress(initial_assistant_text);
     let started = Instant::now();
-    let initial_secs = if async_cued {
-        full_budget_secs
+    let initial_budget = if async_cued {
+        opts.full_budget
     } else {
-        MUSE_DEFERRED_FAST_IDLE_WAIT_SECS.min(full_budget_secs)
+        opts.fast_idle_budget.min(opts.full_budget)
     };
-    let mut deadline = started + Duration::from_secs(initial_secs);
+    let mut deadline = started + initial_budget;
     socket.set_deadline(deadline);
 
-    let mut presentation_stream = MuseChatStream {
-        session_id: Some(thread_id.to_string()),
-        ..Default::default()
-    };
-    attach_scoped_approval_handler(&mut presentation_stream, config, thread_id);
+    let mut resubscribes = 0usize;
+    let mut presentation_stream = build_deferred_stream(config, thread_id);
     while Instant::now() < deadline {
         match socket.read_encrypted_service_frame(session) {
             Ok(frame) => {
+                if frame.stream_id < *active_stream_id {
+                    continue;
+                }
                 touch_inflight_media_job_activity(job_id_hint, wait_kind);
                 match process_deferred_media_frame(frame, &mut presentation_stream, kind)? {
                     DeferredFrameOutcome::Continue => {
                         if !async_cued && signals_async_media_in_progress(&presentation_stream.text)
                         {
                             async_cued = true;
-                            deadline = started + Duration::from_secs(full_budget_secs);
+                            deadline = started + opts.full_budget;
                             socket.set_deadline(deadline);
                         }
                     }
@@ -216,7 +323,37 @@ pub(super) fn await_media_artifact(
                         );
                         return Ok(Some(extracted));
                     }
-                    DeferredFrameOutcome::Closed => break,
+                    DeferredFrameOutcome::Closed => {
+                        if is_deferred_media_refused(&presentation_stream.text, kind) {
+                            break;
+                        }
+                        if thread_id.trim().is_empty()
+                            || resubscribes >= opts.max_resubscribes
+                            || Instant::now() + opts.resubscribe_delay >= deadline
+                        {
+                            break;
+                        }
+                        if !opts.resubscribe_delay.is_zero() {
+                            std::thread::sleep(opts.resubscribe_delay);
+                        }
+                        resubscribes += 1;
+                        touch_inflight_media_job_activity(job_id_hint, wait_kind);
+                        presentation_stream = build_deferred_stream(config, thread_id);
+                        if let Err(err) = send_deferred_resubscribe(
+                            socket,
+                            session,
+                            headers,
+                            thread_id,
+                            active_stream_id,
+                        ) {
+                            debug_log(&format!("Deferred /chat/subscribe reopen failed: {err}"));
+                            break;
+                        }
+                        debug_log(&format!(
+                            "Re-subscribed /chat/subscribe on stream_id={} (attempt {}/{})",
+                            *active_stream_id, resubscribes, opts.max_resubscribes
+                        ));
+                    }
                 }
             }
             Err(e) => {
