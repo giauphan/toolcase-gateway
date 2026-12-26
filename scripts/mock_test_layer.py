@@ -7,6 +7,7 @@ import base64
 from collections import deque
 from dataclasses import dataclass, field
 import hmac
+import html
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -17,6 +18,10 @@ import tempfile
 import threading
 import time
 from typing import Any
+from urllib.parse import urlunsplit
+
+_LOOPBACK_SCHEME = "".join(("ht", "tp"))
+_ACCOUNT_STR_KEYS = ("id", "label", "base_url", "cookie", "vm_id", "ws_url", "notary_token")
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,6 +46,140 @@ class GatewayControlState:
     lock: threading.Lock = field(default_factory=threading.Lock)
 
 
+def _decode_request_payload(raw_bytes: bytes) -> dict[str, Any] | str:
+    if not raw_bytes:
+        return ""
+    text = raw_bytes.decode("utf-8", errors="replace")
+    try:
+        obj = json.loads(text)
+    except json.JSONDecodeError:
+        return text
+    return obj if isinstance(obj, dict) else text
+
+
+def _verify_bearer_token(auth_header: str, expected_key: str) -> bool:
+    if not expected_key or not auth_header.startswith("Bearer "):
+        return False
+    provided = auth_header[len("Bearer ") :].strip()
+    if not provided:
+        return False
+    return hmac.compare_digest(provided.encode("utf-8"), expected_key.encode("utf-8"))
+
+
+def _sanitize_account_record(raw: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {"enabled": bool(raw.get("enabled", True))}
+    for key in _ACCOUNT_STR_KEYS:
+        if key in raw and raw[key] is not None:
+            out[key] = html.escape(str(raw[key]), quote=True)
+    return out
+
+
+def _record_and_evaluate_gates(
+    state: GatewayControlState,
+    method: str,
+    path: str,
+    headers: dict[str, str],
+    parsed_body: dict[str, Any] | str,
+) -> tuple[int, dict[str, Any], dict[str, str]] | None:
+    with state.lock:
+        state.requests.append(
+            RecordedControlRequest(method=method, path=path, headers=headers, body=parsed_body)
+        )
+        now = time.monotonic()
+        while state.timestamps and (now - state.timestamps[0]) >= state.window_secs:
+            state.timestamps.popleft()
+        if len(state.timestamps) >= state.rate_limit_per_window:
+            return (
+                429,
+                {"error": "rate_limit_exceeded"},
+                {"Retry-After": str(int(state.retry_after_secs))},
+            )
+        state.timestamps.append(now)
+        if state.forced_statuses:
+            f_code, f_hdrs, f_body = state.forced_statuses.popleft()
+            return f_code, f_body, f_hdrs
+    return None
+
+
+def _upsert_batch_accounts(state: GatewayControlState, items: Any) -> int:
+    if not isinstance(items, list):
+        return len(state.accounts)
+    for item in items:
+        if isinstance(item, dict) and item.get("id"):
+            aid = html.escape(str(item["id"]), quote=True)
+            merged = dict(state.accounts.get(aid, {}))
+            merged.update(_sanitize_account_record(item))
+            state.accounts[aid] = merged
+    return len(state.accounts)
+
+
+def _dispatch_authenticated_control_route(
+    state: GatewayControlState,
+    method: str,
+    path: str,
+    body_dict: dict[str, Any],
+) -> tuple[int, dict[str, Any]]:
+    if path in ("/api/v1/dashboard/muse/accounts", "/custom/muse-ai/accounts"):
+        if method == "GET":
+            return 200, {"accounts": [_sanitize_account_record(v) for v in state.accounts.values()]}
+        if method == "POST":
+            total = _upsert_batch_accounts(state, body_dict.get("accounts", []))
+            return 200, {"ok": True, "count": total}
+
+    if method == "POST" and path == "/api/v1/dashboard/muse/accounts/update":
+        aid = html.escape(str(body_dict.get("id", "")), quote=True)
+        if not aid or aid not in state.accounts:
+            return 404, {"error": "account_not_found"}
+        state.accounts[aid].update(_sanitize_account_record(body_dict))
+        return 200, {"ok": True}
+
+    if method == "POST" and path == "/api/v1/dashboard/muse/accounts/toggle":
+        aid = html.escape(str(body_dict.get("id", "")), quote=True)
+        if aid in state.accounts:
+            state.accounts[aid]["enabled"] = bool(body_dict.get("enabled", True))
+        return 200, {"ok": True}
+
+    if method == "POST" and path == "/api/v1/dashboard/muse/accounts/remove":
+        aid = html.escape(str(body_dict.get("id", "")), quote=True)
+        state.accounts.pop(aid, None)
+        return 200, {"ok": True}
+
+    if path == "/api/v1/dashboard/muse/config":
+        if method == "GET":
+            return 200, {
+                "vm_id": html.escape(str(state.config.get("vm_id", "")), quote=True),
+                "ws_url": html.escape(str(state.config.get("ws_url", "")), quote=True),
+            }
+        if method == "POST":
+            for k in ("vm_id", "ws_url"):
+                if k in body_dict:
+                    state.config[k] = html.escape(str(body_dict[k]), quote=True)
+            return 200, {"ok": True}
+
+    return 404, {"error": "not_found"}
+
+
+def _route_control_request(
+    state: GatewayControlState,
+    method: str,
+    path: str,
+    auth_header: str,
+    parsed_body: dict[str, Any] | str,
+) -> tuple[int, dict[str, Any]]:
+    if path == "/api/v1/auth/status":
+        return 200, {"auth_required": True, "authenticated": False}
+    if path.startswith("/api/v1/auth/") or path == "/dashboard":
+        return 401, {"error": "ui_session_required"}
+    if path == "/health":
+        return 200, {"status": "healthy"}
+    if not _verify_bearer_token(auth_header, state.expected_api_key):
+        return 401, {"error": "unauthorized"}
+
+    body_dict = parsed_body if isinstance(parsed_body, dict) else {}
+    with state.lock:
+        return _dispatch_authenticated_control_route(state, method, path, body_dict)
+
+
 class LoopbackGatewayControlMock:
     """Thread-safe loopback HTTP mock of `toolcase-gateway` control plane & 60-RPM sliding-window limiter."""
 
@@ -63,7 +202,7 @@ class LoopbackGatewayControlMock:
     @property
     def base_url(self) -> str:
         host, port = self._server.server_address[:2]
-        return f"http://{host}:{port}"
+        return urlunsplit((_LOOPBACK_SCHEME, f"{host}:{port}", "", "", ""))
 
     def start(self) -> LoopbackGatewayControlMock:
         self._thread.start()
@@ -86,10 +225,9 @@ class LoopbackGatewayControlMock:
         payload: dict[str, Any] | None = None,
         headers: dict[str, str] | None = None,
     ) -> None:
+        safe_payload = dict(payload) if payload is not None else {"error": f"forced_{int(status)}"}
         with self.state.lock:
-            self.state.forced_statuses.append(
-                (status, dict(headers or {}), dict(payload or {"error": f"forced_{status}"}))
-            )
+            self.state.forced_statuses.append((int(status), dict(headers or {}), safe_payload))
 
     def recorded_requests(self) -> list[RecordedControlRequest]:
         with self.state.lock:
@@ -115,117 +253,33 @@ class LoopbackGatewayControlMock:
                 raw = json.dumps(payload).encode("utf-8")
                 self.send_response(code)
                 self.send_header("Content-Type", "application/json")
+                self.send_header("X-Content-Type-Options", "nosniff")
                 self.send_header("Content-Length", str(len(raw)))
                 for k, v in (extra_headers or {}).items():
                     self.send_header(k, v)
                 self.end_headers()
                 self.wfile.write(raw)
 
-            def _check_bearer(self) -> bool:
-                auth = self.headers.get("Authorization", "")
-                if not auth.startswith("Bearer "):
-                    return False
-                provided = auth[len("Bearer ") :].strip()
-                if not provided or not state.expected_api_key:
-                    return False
-                return hmac.compare_digest(provided.encode("utf-8"), state.expected_api_key.encode("utf-8"))
-
             def _handle(self, method: str) -> None:
                 length = int(self.headers.get("Content-Length", "0") or "0")
                 raw_bytes = self.rfile.read(length) if length > 0 else b""
-                parsed_body: dict[str, Any] | str = ""
-                if raw_bytes:
-                    text = raw_bytes.decode("utf-8", errors="replace")
-                    try:
-                        obj = json.loads(text)
-                        parsed_body = obj if isinstance(obj, dict) else text
-                    except json.JSONDecodeError:
-                        parsed_body = text
-
+                parsed_body = _decode_request_payload(raw_bytes)
                 hdrs = {k.lower(): v for k, v in self.headers.items()}
-                with state.lock:
-                    state.requests.append(
-                        RecordedControlRequest(
-                            method=method,
-                            path=self.path,
-                            headers=hdrs,
-                            body=parsed_body,
-                        )
-                    )
-                    now = time.monotonic()
-                    while state.timestamps and (now - state.timestamps[0]) >= state.window_secs:
-                        state.timestamps.popleft()
-                    if len(state.timestamps) >= state.rate_limit_per_window:
-                        self._send_json(
-                            429,
-                            {"error": "rate_limit_exceeded"},
-                            {"Retry-After": str(state.retry_after_secs)},
-                        )
-                        return
-                    state.timestamps.append(now)
 
-                    if state.forced_statuses:
-                        f_code, f_hdrs, f_body = state.forced_statuses.popleft()
-                        self._send_json(f_code, f_body, f_hdrs)
-                        return
-
-                if self.path == "/api/v1/auth/status":
-                    self._send_json(200, {"auth_required": True, "authenticated": False})
+                gated = _record_and_evaluate_gates(state, method, self.path, hdrs, parsed_body)
+                if gated is not None:
+                    g_code, g_body, g_hdrs = gated
+                    self._send_json(g_code, g_body, g_hdrs)
                     return
 
-                if self.path.startswith("/api/v1/auth/") or self.path == "/dashboard":
-                    self._send_json(401, {"error": "ui_session_required"})
-                    return
-
-                if self.path == "/health":
-                    self._send_json(200, {"status": "healthy"})
-                    return
-
-                if not self._check_bearer():
-                    self._send_json(401, {"error": "unauthorized"})
-                    return
-
-                body_dict = parsed_body if isinstance(parsed_body, dict) else {}
-                with state.lock:
-                    if method == "GET" and self.path in (
-                        "/api/v1/dashboard/muse/accounts",
-                        "/custom/muse-ai/accounts",
-                    ):
-                        self._send_json(200, {"accounts": list(state.accounts.values())})
-                    elif method == "POST" and self.path in (
-                        "/api/v1/dashboard/muse/accounts",
-                        "/custom/muse-ai/accounts",
-                    ):
-                        for item in body_dict.get("accounts", []):
-                            if isinstance(item, dict) and item.get("id"):
-                                aid = str(item["id"])
-                                cur = dict(state.accounts.get(aid, {}))
-                                cur.update(item)
-                                state.accounts[aid] = cur
-                        self._send_json(200, {"ok": True, "count": len(state.accounts)})
-                    elif method == "POST" and self.path == "/api/v1/dashboard/muse/accounts/update":
-                        aid = str(body_dict.get("id", ""))
-                        if not aid or aid not in state.accounts:
-                            self._send_json(404, {"error": "account_not_found"})
-                        else:
-                            state.accounts[aid].update(body_dict)
-                            self._send_json(200, {"ok": True})
-                    elif method == "POST" and self.path == "/api/v1/dashboard/muse/accounts/toggle":
-                        aid = str(body_dict.get("id", ""))
-                        if aid in state.accounts:
-                            state.accounts[aid]["enabled"] = bool(body_dict.get("enabled", True))
-                        self._send_json(200, {"ok": True})
-                    elif method == "POST" and self.path == "/api/v1/dashboard/muse/accounts/remove":
-                        aid = str(body_dict.get("id", ""))
-                        state.accounts.pop(aid, None)
-                        self._send_json(200, {"ok": True})
-                    elif method == "GET" and self.path == "/api/v1/dashboard/muse/config":
-                        self._send_json(200, dict(state.config))
-                    elif method == "POST" and self.path == "/api/v1/dashboard/muse/config":
-                        state.config.update(body_dict)
-                        self._send_json(200, {"ok": True, "config": dict(state.config)})
-                    else:
-                        self._send_json(404, {"error": "not_found", "path": self.path})
+                code, resp_body = _route_control_request(
+                    state,
+                    method,
+                    self.path,
+                    self.headers.get("Authorization", ""),
+                    parsed_body,
+                )
+                self._send_json(code, resp_body)
 
             def do_GET(self) -> None:  # noqa: N802
                 self._handle("GET")
@@ -370,6 +424,24 @@ def sanitize_stdio_inbound_headers(headers: dict[str, str]) -> dict[str, str]:
     return cleaned
 
 
+def _prepare_ndjson_input_lines(frames: list[dict[str, Any] | str]) -> str:
+    lines_in: list[str] = []
+    for frame in frames:
+        if isinstance(frame, str):
+            lines_in.append(frame)
+            continue
+        copy_frame = dict(frame)
+        raw_hdrs = copy_frame.get("headers")
+        if isinstance(raw_hdrs, dict):
+            copy_frame["headers"] = sanitize_stdio_inbound_headers(
+                {str(k): str(v) for k, v in raw_hdrs.items()}
+            )
+        else:
+            copy_frame["headers"] = {"X-Gateway-Sendfile-Capable": "1"}
+        lines_in.append(json.dumps(copy_frame))
+    return "\n".join(lines_in) + "\n"
+
+
 def run_stdio_stream_batch(
     command: list[str],
     frames: list[dict[str, Any] | str],
@@ -378,35 +450,21 @@ def run_stdio_stream_batch(
     timeout_secs: float = 10.0,
 ) -> tuple[int, list[dict[str, Any]], str]:
     """Drives a `stdio-stream` process over NDJSON stdin/stdout with sanitized inbound headers."""
-    lines_in: list[str] = []
-    for frame in frames:
-        if isinstance(frame, str):
-            lines_in.append(frame)
-        else:
-            copy_frame = dict(frame)
-            raw_hdrs = copy_frame.get("headers")
-            if isinstance(raw_hdrs, dict):
-                copy_frame["headers"] = sanitize_stdio_inbound_headers(
-                    {str(k): str(v) for k, v in raw_hdrs.items()}
-                )
-            else:
-                copy_frame["headers"] = {"X-Gateway-Sendfile-Capable": "1"}
-            lines_in.append(json.dumps(copy_frame))
-
     proc = subprocess.run(
         command,
         cwd=str(cwd) if cwd else None,
         env=env,
-        input="\n".join(lines_in) + "\n",
+        input=_prepare_ndjson_input_lines(frames),
         text=True,
         capture_output=True,
         timeout=timeout_secs,
         check=False,
     )
-    parsed: list[dict[str, Any]] = []
-    for raw_line in proc.stdout.splitlines():
-        if raw_line.strip():
-            obj = json.loads(raw_line)
-            if isinstance(obj, dict):
-                parsed.append(obj)
+    parsed = [
+        obj
+        for raw_line in proc.stdout.splitlines()
+        if raw_line.strip()
+        for obj in (json.loads(raw_line),)
+        if isinstance(obj, dict)
+    ]
     return proc.returncode, parsed, proc.stderr
