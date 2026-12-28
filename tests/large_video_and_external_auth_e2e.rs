@@ -141,6 +141,7 @@ for raw in sys.stdin:
         doc_url: None,
         doc_content: None,
         database: None,
+        preserve_paths: Vec::new(),
     }
 }
 

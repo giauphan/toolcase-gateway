@@ -79,6 +79,7 @@ for line in sys.stdin:
         doc_url: None,
         doc_content: None,
         database: None,
+        preserve_paths: Vec::new(),
     };
 
     let temp_env = std::env::temp_dir().join(format!("suite_env_{}.env", uuid::Uuid::new_v4()));

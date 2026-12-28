@@ -64,6 +64,7 @@ fn test_example_echo_provider_dispatch_stdio_flow() {
         doc_url: None,
         doc_content: None,
         database: None,
+        preserve_paths: Vec::new(),
     };
 
     let (mut client, mut server) = match create_stream_pair() {
@@ -186,6 +187,7 @@ fn test_personal_module_accepts_structured_json_body() {
         doc_url: None,
         doc_content: None,
         database: None,
+        preserve_paths: Vec::new(),
     };
 
     let (mut client, mut server) = match create_stream_pair() {
@@ -252,6 +254,7 @@ fn test_crashing_module_captures_stderr_message() {
         doc_url: None,
         doc_content: None,
         database: None,
+        preserve_paths: Vec::new(),
     };
 
     let (mut client, mut server) = match create_stream_pair() {
@@ -335,6 +338,7 @@ EOF
         doc_url: None,
         doc_content: None,
         database: None,
+        preserve_paths: Vec::new(),
     };
 
     let (mut client, mut server) = match create_stream_pair() {
@@ -415,6 +419,7 @@ EOF
         doc_url: None,
         doc_content: None,
         database: None,
+        preserve_paths: Vec::new(),
     };
 
     let (mut client, mut server) = match create_stream_pair() {

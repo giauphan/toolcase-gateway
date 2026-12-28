@@ -278,6 +278,7 @@ mod tests {
             doc_url: None,
             doc_content: None,
             database: None,
+            preserve_paths: Vec::new(),
         };
         let registered = HashMap::new();
         let report = validate_module_manifest_direct(&manifest, &registered).expect("valid report");
@@ -307,6 +308,7 @@ mod tests {
             doc_url: None,
             doc_content: None,
             database: None,
+            preserve_paths: Vec::new(),
         };
         let registered = HashMap::new();
         let err = validate_module_manifest_direct(&manifest, &registered).unwrap_err();
@@ -333,6 +335,7 @@ mod tests {
             doc_url: None,
             doc_content: None,
             database: None,
+            preserve_paths: Vec::new(),
         };
         let registered = HashMap::new();
         let err = validate_module_manifest_direct(&manifest, &registered).unwrap_err();
@@ -359,6 +362,7 @@ mod tests {
             doc_url: None,
             doc_content: None,
             database: None,
+            preserve_paths: Vec::new(),
         };
         let mut registered = HashMap::new();
         registered.insert(
@@ -410,6 +414,7 @@ mod tests {
             doc_url: None,
             doc_content: None,
             database: None,
+            preserve_paths: Vec::new(),
         };
         let registered = HashMap::new();
         let report = validate_module_manifest_direct(&manifest, &registered).unwrap();

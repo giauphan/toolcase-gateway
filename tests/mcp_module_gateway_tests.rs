@@ -76,6 +76,7 @@ fn test_mcp_module_gateway_tools_and_resources_stdio() {
         doc_url: None,
         doc_content: None,
         database: None,
+        preserve_paths: Vec::new(),
     };
 
     {
@@ -185,6 +186,7 @@ fn test_mcp_module_gateway_subprovider_tools_and_capabilities_synthesis() {
         doc_url: None,
         doc_content: None,
         database: None,
+        preserve_paths: Vec::new(),
     };
 
     {
@@ -268,6 +270,7 @@ fn test_mcp_module_tool_call_over_streamable_http() {
         doc_url: None,
         doc_content: None,
         database: None,
+        preserve_paths: Vec::new(),
     };
 
     {
@@ -337,6 +340,7 @@ fn test_mcp_module_tool_call_over_sse_transport() {
         doc_url: None,
         doc_content: None,
         database: None,
+        preserve_paths: Vec::new(),
     };
 
     {
@@ -458,6 +462,7 @@ fn test_mcp_module_gateway_local_http_tool_execution() {
         doc_url: None,
         doc_content: None,
         database: None,
+        preserve_paths: Vec::new(),
     };
 
     {

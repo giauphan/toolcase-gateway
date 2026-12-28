@@ -193,6 +193,7 @@ pub fn parse_or_synthesize_manifest_non_destructive(
                 doc_url: cat.doc_url,
                 doc_content: cat.doc_content,
                 database: None,
+                preserve_paths: Vec::new(),
             });
         }
     }
@@ -244,6 +245,7 @@ pub fn parse_or_synthesize_manifest_non_destructive(
         doc_url: None,
         doc_content: None,
         database: None,
+        preserve_paths: Vec::new(),
     })
 }
 

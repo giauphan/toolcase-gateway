@@ -99,6 +99,7 @@ impl MockStdioModuleFixture {
             doc_url: None,
             doc_content: None,
             database: None,
+            preserve_paths: Vec::new(),
         };
 
         Self {
