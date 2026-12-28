@@ -235,6 +235,7 @@ fn test_dashboard_upgrade_module_resolves_catalog_and_addon_source() {
             doc_url: None,
             doc_content: None,
             database: None,
+            preserve_paths: Vec::new(),
         };
         guard.register_personal_module(manifest).unwrap();
         let installed_dir = toolcase_gateway::gateway::installer::get_state_dir()
@@ -345,6 +346,7 @@ fn test_dashboard_upgrade_module_with_nonexistent_local_dir() {
             doc_url: None,
             doc_content: None,
             database: None,
+            preserve_paths: Vec::new(),
         };
         guard.register_personal_module(manifest).unwrap();
     }

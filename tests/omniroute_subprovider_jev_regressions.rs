@@ -178,6 +178,7 @@ fn subprovider_disablement_enforced_across_all_v1_and_alias_routes() {
         doc_url: None,
         doc_content: None,
         database: None,
+        preserve_paths: Vec::new(),
     };
     reg.register_personal_module(manifest).unwrap();
     let (_, _, sub_prov) = reg

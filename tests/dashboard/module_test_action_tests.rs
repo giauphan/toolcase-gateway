@@ -236,6 +236,7 @@ fn test_dashboard_test_module_local_http() {
         doc_url: None,
         doc_content: None,
         database: None,
+        preserve_paths: Vec::new(),
     };
     {
         let reg = store.module_registry();
@@ -321,6 +322,7 @@ fn test_dashboard_test_module_facebook_suite_healthy() {
         doc_url: None,
         doc_content: None,
         database: None,
+        preserve_paths: Vec::new(),
     };
     {
         let reg = store.module_registry();

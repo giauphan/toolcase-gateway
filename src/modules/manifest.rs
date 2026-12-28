@@ -162,6 +162,8 @@ pub struct PersonalManifest {
     pub doc_content: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub database: Option<ModuleDatabaseSchema>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preserve_paths: Vec<String>,
 }
 
 impl Default for PersonalManifest {
@@ -184,6 +186,7 @@ impl Default for PersonalManifest {
             doc_url: None,
             doc_content: None,
             database: None,
+            preserve_paths: Vec::new(),
         }
     }
 }

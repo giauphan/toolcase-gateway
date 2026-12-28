@@ -565,6 +565,7 @@ for line in sys.stdin:
         doc_url: None,
         doc_content: None,
         database: None,
+        preserve_paths: Vec::new(),
     };
 
     let temp_env = temp_dir.join("gw.env");
@@ -675,6 +676,7 @@ for line in sys.stdin:
         doc_url: None,
         doc_content: None,
         database: None,
+        preserve_paths: Vec::new(),
     };
 
     let store = ConfigStore::new(Config::default(), temp_dir.join("gw.env"));

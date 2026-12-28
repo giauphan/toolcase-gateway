@@ -104,9 +104,10 @@ pub fn upgrade_module(
         &staged_manifest.entrypoint,
     )?;
 
-    // Preserve existing config.json and custom configuration files
+    // Preserve existing config.json, runtime/cache/settings/oauth files, and manifest preserve_paths
     if let Some(ref prev_dir) = existing_dir {
-        preserve_module_configuration(prev_dir, &staging_dir)?;
+        let extra_preserve_paths = collect_preserve_paths(prev_dir, &manifest.preserve_paths);
+        preserve_module_configuration(prev_dir, &staging_dir, &extra_preserve_paths)?;
     }
 
     // Atomic directory replacement with rollback
@@ -140,56 +141,189 @@ fn find_existing_module_dir(clean_id: &str, target_dir: &Path) -> Option<PathBuf
     None
 }
 
-/// Preserves runtime `config.json` and persistent data files from the previous module directory.
-fn preserve_module_configuration(prev_dir: &Path, staging_dir: &Path) -> Result<(), ModuleError> {
-    let prev_config = prev_dir.join("config.json");
-    if prev_config.is_file() {
-        fs::copy(&prev_config, staging_dir.join("config.json")).map_err(|e| {
-            ModuleError::InvalidManifest(format!("Failed to preserve config.json: {e}"))
-        })?;
+/// Built-in top-level file and directory names preserved across in-place module upgrades.
+const BUILTIN_PRESERVE_NAMES: &[&str] = &[
+    "config.json",
+    ".env",
+    "oauth_config.json",
+    "settings.json",
+    ".state",
+    "data",
+    "cache",
+    "runtime",
+];
+
+/// Collects deduplicated `preserve_paths` from both the installed module's `module.json`
+/// (if readable) and the incoming manifest.
+fn collect_preserve_paths(prev_dir: &Path, incoming_paths: &[String]) -> Vec<String> {
+    let mut combined = Vec::new();
+    let prev_manifest_path = prev_dir.join("module.json");
+    if let Ok(raw) = fs::read_to_string(&prev_manifest_path) {
+        if let Ok(prev_manifest) = serde_json::from_str::<PersonalManifest>(&raw) {
+            for p in prev_manifest.preserve_paths {
+                if !combined.contains(&p) {
+                    combined.push(p);
+                }
+            }
+        }
+    }
+    for p in incoming_paths {
+        if !combined.contains(p) {
+            combined.push(p.clone());
+        }
+    }
+    combined
+}
+
+/// Validates that a manifest-declared preserve path is a safe relative path inside the module root.
+fn validate_safe_preserve_rel_path(raw: &str) -> Result<PathBuf, ModuleError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\\') || trimmed.chars().any(|c| c.is_control()) {
+        return Err(ModuleError::InvalidManifest(format!(
+            "Unsafe preserve_paths entry '{raw}'"
+        )));
+    }
+    let rel = Path::new(trimmed);
+    if rel.is_absolute() {
+        return Err(ModuleError::InvalidManifest(format!(
+            "Absolute path not allowed in preserve_paths: '{raw}'"
+        )));
+    }
+    let mut normalized = PathBuf::new();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(seg) => normalized.push(seg),
+            _ => {
+                return Err(ModuleError::InvalidManifest(format!(
+                    "Path traversal or special component not allowed in preserve_paths: '{raw}'"
+                )));
+            }
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        return Err(ModuleError::InvalidManifest(format!(
+            "Empty normalized preserve_paths entry '{raw}'"
+        )));
+    }
+    Ok(normalized)
+}
+
+fn is_builtin_preserved_name(name_str: &str) -> bool {
+    BUILTIN_PRESERVE_NAMES.contains(&name_str)
+        || name_str.ends_with(".db")
+        || name_str.ends_with(".db-wal")
+        || name_str.ends_with(".db-shm")
+        || name_str.ends_with(".sqlite")
+        || name_str.ends_with(".sqlite-wal")
+        || name_str.ends_with(".sqlite-shm")
+        || name_str.ends_with(".sqlite3")
+        || name_str.ends_with(".sqlite3-wal")
+        || name_str.ends_with(".sqlite3-shm")
+}
+
+/// Verifies that no component along `rel` under `base_dir` is a symlink.
+fn reject_symlink_chain(base_dir: &Path, rel: &Path) -> Result<(), ModuleError> {
+    let mut cursor = base_dir.to_path_buf();
+    for comp in rel.components() {
+        cursor.push(comp);
+        if let Ok(meta) = fs::symlink_metadata(&cursor) {
+            if meta.file_type().is_symlink() {
+                return Err(ModuleError::InvalidManifest(format!(
+                    "Refusing to preserve symlink path '{}'",
+                    rel.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Copies a single file or directory from `prev_dir/rel` to `staging_dir/rel`, rejecting symlinks
+/// and preserving Unix file permissions.
+fn copy_preserved_entry(
+    prev_dir: &Path,
+    staging_dir: &Path,
+    rel: &Path,
+) -> Result<(), ModuleError> {
+    reject_symlink_chain(prev_dir, rel)?;
+    let src = prev_dir.join(rel);
+    let meta = match fs::symlink_metadata(&src) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(ModuleError::InvalidManifest(format!(
+                "Failed to inspect preserved path '{}': {e}",
+                rel.display()
+            )));
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return Err(ModuleError::InvalidManifest(format!(
+            "Refusing to preserve symlink '{}'",
+            rel.display()
+        )));
     }
 
+    let dest = staging_dir.join(rel);
+    if meta.is_dir() {
+        copy_dir_all(&src, &dest).map_err(|e| {
+            ModuleError::InvalidManifest(format!(
+                "Failed to preserve directory '{}': {e}",
+                rel.display()
+            ))
+        })?;
+    } else if meta.is_file() {
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent).map_err(|e| {
+                ModuleError::InvalidManifest(format!(
+                    "Failed to create parent directory for '{}': {e}",
+                    rel.display()
+                ))
+            })?;
+        }
+        fs::copy(&src, &dest).map_err(|e| {
+            ModuleError::InvalidManifest(format!(
+                "Failed to preserve file '{}': {e}",
+                rel.display()
+            ))
+        })?;
+        #[cfg(unix)]
+        {
+            let _ = fs::set_permissions(&dest, meta.permissions());
+        }
+    }
+    Ok(())
+}
+
+/// Preserves runtime `config.json`, persistent data/runtime/cache directories,
+/// OAuth/settings files, SQLite databases, and manifest-declared `preserve_paths`
+/// from the previous module directory.
+fn preserve_module_configuration(
+    prev_dir: &Path,
+    staging_dir: &Path,
+    extra_preserve_paths: &[String],
+) -> Result<(), ModuleError> {
     let entries = fs::read_dir(prev_dir).map_err(|e| {
         ModuleError::InvalidManifest(format!("Failed to read previous module directory: {e}"))
     })?;
     for entry in entries.flatten() {
-        let path = entry.path();
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-
-        // Preserve secrets, environment files, and local sqlite databases (including WAL sidecars)
-        let is_user_data = name_str == ".env"
-            || name_str.ends_with(".db")
-            || name_str.ends_with(".db-wal")
-            || name_str.ends_with(".db-shm")
-            || name_str.ends_with(".sqlite")
-            || name_str.ends_with(".sqlite-wal")
-            || name_str.ends_with(".sqlite-shm")
-            || name_str.ends_with(".sqlite3")
-            || name_str.ends_with(".sqlite3-wal")
-            || name_str.ends_with(".sqlite3-shm")
-            || name_str == ".state"
-            || name_str == "data";
-
-        if is_user_data {
-            let dest = staging_dir.join(&name);
-            if path.is_dir() {
-                copy_dir_all(&path, &dest).map_err(|e| {
-                    ModuleError::InvalidManifest(format!(
-                        "Failed to preserve directory {}: {e}",
-                        name_str
-                    ))
-                })?;
-            } else if path.is_file() {
-                fs::copy(&path, &dest).map_err(|e| {
-                    ModuleError::InvalidManifest(format!(
-                        "Failed to preserve file {}: {e}",
-                        name_str
-                    ))
-                })?;
+        if is_builtin_preserved_name(&name_str) {
+            if let Ok(ft) = entry.file_type() {
+                if ft.is_symlink() {
+                    continue;
+                }
             }
+            copy_preserved_entry(prev_dir, staging_dir, Path::new(&name))?;
         }
     }
+
+    for raw_rel in extra_preserve_paths {
+        let rel = validate_safe_preserve_rel_path(raw_rel)?;
+        copy_preserved_entry(prev_dir, staging_dir, &rel)?;
+    }
+
     Ok(())
 }
 
@@ -507,3 +641,7 @@ mod tests {
         let _ = fs::remove_dir_all(&temp_state);
     }
 }
+
+#[cfg(test)]
+#[path = "upgrade_preserve_tests.rs"]
+mod preserve_tests;

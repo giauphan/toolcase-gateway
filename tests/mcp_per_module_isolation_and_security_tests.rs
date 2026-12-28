@@ -77,6 +77,7 @@ fn register_two_modules(store: &ConfigStore, dir: &std::path::Path) {
         doc_url: None,
         doc_content: None,
         database: None,
+        preserve_paths: Vec::new(),
     };
 
     let muse = PersonalManifest {
@@ -105,6 +106,7 @@ fn register_two_modules(store: &ConfigStore, dir: &std::path::Path) {
         doc_url: None,
         doc_content: None,
         database: None,
+        preserve_paths: Vec::new(),
     };
 
     let reg = store.module_registry();

@@ -232,6 +232,7 @@ fn non_ui_api_mcp_and_unowned_routes_bypass_ui_auth_middleware() {
                 doc_url: None,
                 doc_content: None,
                 database: None,
+                preserve_paths: Vec::new(),
             })
             .expect("register personal module");
     }

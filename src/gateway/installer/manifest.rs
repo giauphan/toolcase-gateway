@@ -162,6 +162,7 @@ fn auto_synthesize_manifest(
         doc_url: None,
         doc_content: None,
         database: None,
+        preserve_paths: Vec::new(),
     })
 }
 

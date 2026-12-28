@@ -49,6 +49,7 @@ fn test_sqlite_storage_lifecycle_and_migration() {
         doc_url: None,
         doc_content: None,
         database: None,
+        preserve_paths: Vec::new(),
     };
     storage.save_module(&manifest).unwrap();
     let modules = storage.get_modules().unwrap();
@@ -146,6 +147,7 @@ fn test_sqlite_module_enabled_status_lifecycle() {
         doc_url: None,
         doc_content: None,
         database: None,
+        preserve_paths: Vec::new(),
     };
 
     // 1. Save module with status false (disabled)
@@ -546,6 +548,7 @@ fn test_module_tables_create_upsert_query_delete_and_manifest_provisioning() {
                 ],
             }],
         }),
+        preserve_paths: Vec::new(),
     };
     storage.save_module(&manifest).unwrap();
 

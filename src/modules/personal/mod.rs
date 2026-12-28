@@ -122,6 +122,7 @@ mod tests {
             doc_url: None,
             doc_content: None,
             database: None,
+            preserve_paths: Vec::new(),
         };
         let cmd_sh = build_fallback_interpreter_command(&manifest_sh, None).expect("sh fallback");
         assert_eq!(cmd_sh.get_program(), "/bin/sh");
@@ -162,6 +163,7 @@ mod tests {
             doc_url: None,
             doc_content: None,
             database: None,
+            preserve_paths: Vec::new(),
         };
 
         let _cmd = build_command(&manifest, None);

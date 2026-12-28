@@ -195,6 +195,7 @@ fn test_tiktok_creator_studio_adapter_alias_and_config_sync() {
         doc_url: None,
         doc_content: None,
         database: None,
+        preserve_paths: Vec::new(),
     };
 
     store
