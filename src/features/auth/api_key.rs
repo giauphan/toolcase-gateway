@@ -306,6 +306,19 @@ fn extract_api_key_candidate(headers: &[(String, String)]) -> Option<&str> {
     header_value(headers, "x-api-key").map(str::trim)
 }
 
+/// Returns true only for inbound Muse upstream webhook POST callbacks, which perform
+/// their own fail-closed constant-time `X-Webhook-Secret` verification inside `muse-ai`.
+fn is_muse_upstream_webhook_passthrough(request: &Request, clean_path: &str) -> bool {
+    request.method.eq_ignore_ascii_case("POST")
+        && matches!(
+            clean_path,
+            "/custom/muse-ai/v1/webhooks/upstream"
+                | "/custom/muse-ai/webhooks/upstream"
+                | "/muse-ai/v1/webhooks/upstream"
+                | "/muse-ai/webhooks/upstream"
+        )
+}
+
 /// Enforces global `GW_API_KEY` / `GW_API_KEYS`, least-privilege per-module `GW_MCP_MODULE_KEYS`,
 /// and external/reverse-proxied authentication on media & personal-module routes.
 pub fn enforce_api_key(
@@ -314,6 +327,9 @@ pub fn enforce_api_key(
     store: &ConfigStore,
     clean_path: &str,
 ) -> io::Result<Option<u16>> {
+    if is_muse_upstream_webhook_passthrough(request, clean_path) {
+        return Ok(None);
+    }
     let guard = store.api_key_guard();
     let parsed_mcp = parse_mcp_http_route(clean_path);
     let path_token = parsed_mcp.as_ref().and_then(|r| r.path_token.as_deref());
@@ -442,5 +458,35 @@ mod tests {
         assert!(!is_protected_api_route("/dashboard"));
         assert!(!is_protected_api_route("/omniroute/dashboard"));
         assert!(!is_protected_api_route("/login"));
+    }
+
+    #[test]
+    fn muse_upstream_webhook_passthrough_is_strictly_scoped() {
+        let make_req = |method: &str, path: &str| Request {
+            method: method.to_string(),
+            path: path.to_string(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+        assert!(is_muse_upstream_webhook_passthrough(
+            &make_req("POST", "/custom/muse-ai/v1/webhooks/upstream"),
+            "/custom/muse-ai/v1/webhooks/upstream"
+        ));
+        assert!(is_muse_upstream_webhook_passthrough(
+            &make_req("POST", "/muse-ai/v1/webhooks/upstream"),
+            "/muse-ai/v1/webhooks/upstream"
+        ));
+        assert!(!is_muse_upstream_webhook_passthrough(
+            &make_req("GET", "/custom/muse-ai/v1/webhooks/upstream"),
+            "/custom/muse-ai/v1/webhooks/upstream"
+        ));
+        assert!(!is_muse_upstream_webhook_passthrough(
+            &make_req("POST", "/custom/muse-ai/v1/create-video"),
+            "/custom/muse-ai/v1/create-video"
+        ));
+        assert!(!is_muse_upstream_webhook_passthrough(
+            &make_req("POST", "/custom/muse-ai/v1/webhooks/upstream/extra"),
+            "/custom/muse-ai/v1/webhooks/upstream/extra"
+        ));
     }
 }
