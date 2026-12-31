@@ -195,3 +195,95 @@ fn test_stalled_stdin_and_eof_and_heavy_stderr_and_generation() {
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn test_daemon_worker_survives_idle_reaper_while_regular_worker_expires() {
+    let temp_dir = std::env::temp_dir().join(format!("tg_daemon_idle_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let script_path = temp_dir.join("echo.py");
+    let script = "#!/usr/bin/env python3\nimport sys, json\nfor line in sys.stdin:\n    if line.strip():\n        print(json.dumps({'status': 200}), flush=True)\n";
+    std::fs::write(&script_path, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700));
+    }
+
+    let daemon_manifest = PersonalManifest {
+        id: format!("daemon-test-{}", uuid::Uuid::new_v4()),
+        name: "Daemon Test".to_string(),
+        namespace: "/custom/daemon-test".to_string(),
+        entrypoint: script_path.to_string_lossy().to_string(),
+        protocol: "stdio-stream".to_string(),
+        capabilities: vec!["persistent_stdio".to_string(), "video".to_string()],
+        ..Default::default()
+    };
+    let regular_manifest = PersonalManifest {
+        id: format!("regular-test-{}", uuid::Uuid::new_v4()),
+        name: "Regular Test".to_string(),
+        namespace: "/custom/regular-test".to_string(),
+        entrypoint: script_path.to_string_lossy().to_string(),
+        protocol: "stdio-stream".to_string(),
+        capabilities: vec!["persistent_stdio".to_string()],
+        ..Default::default()
+    };
+
+    assert!(is_long_lived_daemon_module(&daemon_manifest));
+    assert!(!is_long_lived_daemon_module(&regular_manifest));
+
+    let mut daemon_w = WarmWorker::spawn(
+        &daemon_manifest,
+        None,
+        current_generation(&daemon_manifest.id),
+    )
+    .unwrap();
+    let mut regular_w = WarmWorker::spawn(
+        &regular_manifest,
+        None,
+        current_generation(&regular_manifest.id),
+    )
+    .unwrap();
+    let old_instant = Instant::now() - WORKER_IDLE_TTL - Duration::from_secs(10);
+    daemon_w.last_used = old_instant;
+    regular_w.last_used = old_instant;
+
+    assert!(
+        daemon_w.is_alive(),
+        "daemon worker must not expire on idle TTL"
+    );
+    assert!(
+        !regular_w.is_alive(),
+        "regular worker must expire after idle TTL"
+    );
+
+    let daemon_key = WorkerKey::from_manifest(&daemon_manifest, None);
+    let regular_key = WorkerKey::from_manifest(&regular_manifest, None);
+    {
+        let mut guard = global_pool().lock().unwrap();
+        guard
+            .workers
+            .entry(daemon_key.clone())
+            .or_default()
+            .push_back(daemon_w);
+        guard
+            .workers
+            .entry(regular_key.clone())
+            .or_default()
+            .push_back(regular_w);
+    }
+
+    prune_expired_workers();
+
+    assert!(
+        pop_warm_worker(&daemon_key).0.is_some(),
+        "daemon worker must survive idle reaper sweep"
+    );
+    assert!(
+        pop_warm_worker(&regular_key).0.is_none(),
+        "regular idle worker must be evicted by reaper sweep"
+    );
+
+    evict_personal_workers(&daemon_manifest.id);
+    evict_personal_workers(&regular_manifest.id);
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
