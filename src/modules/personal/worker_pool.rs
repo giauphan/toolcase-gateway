@@ -17,8 +17,22 @@ use std::time::{Duration, Instant};
 const MAX_IDLE_WORKERS_PER_KEY: usize = 4;
 const WORKER_IDLE_TTL: Duration = Duration::from_secs(60);
 const REAPER_INTERVAL: Duration = Duration::from_secs(30);
+const DAEMON_SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
 const MAX_STDERR_DIAG_BYTES: usize = 4096;
 pub(crate) const MAX_STDOUT_LINE_BYTES: usize = 96 * 1024 * 1024;
+
+/// Returns true when a persistent `stdio-stream` module runs long-lived background workers
+/// (such as async video renderers, cleanup daemons, or scheduled jobs) that must NOT be
+/// killed by the 60s idle-stdin reaper while background work is still in flight.
+fn is_long_lived_daemon_module(manifest: &PersonalManifest) -> bool {
+    manifest.id.eq_ignore_ascii_case("muse-ai")
+        || manifest.capabilities.iter().any(|cap| {
+            matches!(
+                cap.trim().to_ascii_lowercase().as_str(),
+                "daemon" | "keep_alive" | "cron" | "video" | "async_jobs"
+            )
+        })
+}
 
 pub(crate) fn read_bounded_line<R: BufRead>(
     reader: &mut R,
@@ -111,6 +125,7 @@ pub(crate) fn spawn_draining_stderr_reader(
 struct WarmWorker {
     child: Child,
     generation: u64,
+    keep_alive: bool,
     stdin_tx: Option<mpsc::SyncSender<Vec<u8>>>,
     stdout_rx: mpsc::Receiver<io::Result<String>>,
     stderr_rx: mpsc::Receiver<String>,
@@ -126,6 +141,7 @@ impl WarmWorker {
         sub_provider_id: Option<&str>,
         generation: u64,
     ) -> Result<Self, (u16, String)> {
+        let keep_alive = is_long_lived_daemon_module(manifest);
         let mut child = spawn_module_child(manifest, sub_provider_id)?;
         let mut stdin = match child.stdin.take() {
             Some(s) => s,
@@ -191,6 +207,7 @@ impl WarmWorker {
         Ok(Self {
             child,
             generation,
+            keep_alive,
             stdin_tx: Some(stdin_tx),
             stdout_rx,
             stderr_rx,
@@ -202,7 +219,7 @@ impl WarmWorker {
     }
 
     fn is_alive(&mut self) -> bool {
-        if self.last_used.elapsed() > WORKER_IDLE_TTL {
+        if !self.keep_alive && self.last_used.elapsed() > WORKER_IDLE_TTL {
             return false;
         }
         if !matches!(self.stdout_rx.try_recv(), Err(mpsc::TryRecvError::Empty)) {
@@ -285,6 +302,33 @@ impl WarmWorker {
     fn shutdown_graceful(mut self) {
         self.stdin_tx.take();
         let writer_handle = self.writer_handle.take();
+        if self.keep_alive {
+            let mut child = self.child;
+            let _ = std::thread::Builder::new()
+                .name("daemon-worker-drain".to_string())
+                .spawn(move || {
+                    let deadline = Instant::now() + DAEMON_SHUTDOWN_GRACE;
+                    let mut exited = false;
+                    loop {
+                        if writer_handle.as_ref().map_or(true, JoinHandle::is_finished)
+                            && matches!(child.try_wait(), Ok(Some(_)))
+                        {
+                            exited = true;
+                            break;
+                        }
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        std::thread::sleep(remaining.min(Duration::from_millis(50)));
+                    }
+                    if !exited {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
+                });
+            return;
+        }
         let deadline = Instant::now() + Duration::from_millis(200);
         let mut step_us = 250_u64;
         let mut exited = false;
@@ -349,7 +393,12 @@ fn prune_expired_workers() {
         guard.workers.retain(|_, queue| {
             let mut idx = 0;
             while idx < queue.len() {
-                if now.duration_since(queue[idx].last_used) > WORKER_IDLE_TTL {
+                let expired = if queue[idx].keep_alive {
+                    !matches!(queue[idx].child.try_wait(), Ok(None))
+                } else {
+                    now.duration_since(queue[idx].last_used) > WORKER_IDLE_TTL
+                };
+                if expired {
                     if let Some(w) = queue.remove(idx) {
                         stale.push(w);
                     }
@@ -412,9 +461,9 @@ fn push_warm_worker(key: WorkerKey, mut worker: WarmWorker) {
         } else {
             let queue = guard.workers.entry(key).or_default();
             while let Some(front) = queue.front() {
-                if now.duration_since(front.last_used) > WORKER_IDLE_TTL
-                    || queue.len() >= MAX_IDLE_WORKERS_PER_KEY
-                {
+                let front_expired =
+                    !front.keep_alive && now.duration_since(front.last_used) > WORKER_IDLE_TTL;
+                if front_expired || queue.len() >= MAX_IDLE_WORKERS_PER_KEY {
                     if let Some(old) = queue.pop_front() {
                         retired.push(old);
                     }
